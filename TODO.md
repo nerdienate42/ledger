@@ -1,0 +1,24 @@
+# To do
+
+## Before real data goes in
+- [ ] Daily backups, and a tested restore
+- [ ] Try it on a real phone, iPad and laptop
+- [ ] Release to production (the release script's web server step has never run for real)
+
+## Before opening it outside the home network
+- [ ] Two-factor sign-in
+- [ ] Test behind the real Caddy server
+
+## Before GitHub
+- [ ] Move this server's address out of ops/*.caddy, ops/Caddyfile and README.md
+- [ ] Install instructions for other people
+- [ ] Check the whole history for secrets; decide whether to publish it or start fresh
+- [ ] Decide on author details and co-author credits in commits
+
+## Known limits
+- A budget has one amount for every month, so changing it changes how past months look
+- Deleting can't be undone
+- Removing a member from a shared budget doesn't change its encryption key
+- Browser behavior isn't covered by the automated tests, only the server
+
+## Ideas

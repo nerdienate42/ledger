@@ -1,0 +1,34 @@
+# Changelog
+
+Newest first. Every build is a git tag; "released" means it went to production.
+
+## v0.1 (build 7)
+- Project management: automated tests, this changelog, a to-do list, and a branch workflow.
+- `ledger-deploy` refuses to release anything that isn't on `main` or fails its tests.
+- No changes to the app itself.
+
+## v0.1 (build 6)
+- People choose a name at signup; the app shows it instead of the username.
+
+## v0.1 (build 5)
+- Data encryption is off unless chosen.
+
+## v0.1 (build 4)
+- HTTPS is off by default, with a checkbox at first setup.
+- Data encryption is optional per account; the administrator can reset unencrypted accounts' passwords.
+- Support for running behind another reverse proxy.
+- Licensed under AGPL 3.
+
+## v0.1 (build 3)
+- Optional shared budgets.
+- HTTPS can be made optional.
+- Build numbers.
+
+## v0.1 (build 2)
+- Redesign for laptop, iPad and phone, with light and dark modes.
+- Accounts, sign-in, encryption and HTTPS.
+- First-time setup instead of sample data.
+- Settings, spending budget and sub-categories.
+
+## v0.1 (released)
+- First mockup.
