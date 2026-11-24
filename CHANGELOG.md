@@ -2,7 +2,15 @@
 
 Newest first. Every build is a git tag; "released" means it went to production.
 
-## v0.3 (build 11, in progress)
+## v0.3 (build 13, in progress)
+- Gas pumps: photograph the display to add the purchase. The sale, gallons and price check each other.
+- Optional second opinion on receipt categories: you're asked when two models disagree.
+- Clear messages when a chosen model is no longer on the Ollama server.
+
+## v0.3 (build 12)
+- Budget history: changing a budget no longer changes past months. Choose whether it applies from this month, from next month, or to every month.
+
+## v0.3 (build 11)
 - Receipt progress: a live bar with stages and time left, on every page.
 - Receipts can be entered by hand, item by item, without AI.
 - Photos are kept 14 days after scanning, saved or not; the items are kept for good.

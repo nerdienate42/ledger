@@ -253,3 +253,6 @@ dialog.wide{max-width:620px}
 #pill:hover{background:var(--hover)}
 @media(max-width:640px){#pill{right:16px;bottom:calc(88px + env(safe-area-inset-bottom))}}
 @media(prefers-reduced-motion:reduce){.meter.work i{animation:none}}
+
+@media(max-width:640px){.pick:has(#pump) .scanbtn{flex-direction:column;gap:4px;padding:8px 4px;font-size:13px;min-height:64px}}
+.l2{flex-wrap:wrap}.l2 select{min-width:180px}

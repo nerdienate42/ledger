@@ -269,7 +269,72 @@ class Budgets(Base):
         body = {"budget_cents": 1000, "categories": [{"name": "A", "icon": "", "limit_cents": 5}]}
         self.status(u("POST", "onboard", body), 200)
         self.status(u("POST", "onboard", body), 400)
-        self.assertEqual(u.month()[1]["settings"], {"budget_cents": 1000, "onboarded": True})
+        self.assertEqual(u.month()[1]["settings"], {"budget_cents": 1000, "budget_now": 1000, "budget_next": 1000, "onboarded": True})
+
+
+class History(Base):
+    def setUp(self):
+        t = dt.date.today()
+        at = lambda n: f"{(t.year * 12 + t.month - 1 + n) // 12:04}-{(t.year * 12 + t.month - 1 + n) % 12 + 1:02}"
+        self.past, self.this, self.next, self.later = at(-1), at(0), at(1), at(2)
+
+    def see(self, u, m, cat=None):
+        x = self.status(u("GET", "month?m=" + m), 200)
+        return x["settings"]["budget_cents"], next((c["limit_cents"] for c in x["categories"] if c["id"] == cat), None)
+
+    def start(self, name):
+        u = self.register(name)
+        self.status(u("POST", "onboard", {"budget_cents": 1000, "categories": [{"name": "A", "icon": "", "limit_cents": 400}]}), 200)
+        return u, u.month()[1]["categories"][0]["id"]
+
+    def all(self, u, cat):
+        return [self.see(u, m, cat) for m in (self.past, self.this, self.next, self.later)]
+
+    def test_past_months_keep_their_budget(self):
+        u, cat = self.start("una")
+        self.assertEqual(self.all(u, cat), [(1000, 400)] * 4)
+        self.status(u("PUT", "settings", {"budget_cents": 2000}), 200)
+        self.status(u("PUT", "categories/" + cat, {"name": "A", "limit_cents": 500}), 200)
+        self.assertEqual(self.all(u, cat), [(1000, 400)] + [(2000, 500)] * 3)
+        # twice in a month: the last one counts
+        self.status(u("PUT", "settings", {"budget_cents": 2500}), 200)
+        self.assertEqual([x[0] for x in self.all(u, cat)], [1000, 2500, 2500, 2500])
+
+    def test_next_month_and_all_months(self):
+        u, cat = self.start("vic")
+        self.status(u("PUT", "settings", {"budget_cents": 3000, "when": "next"}), 200)
+        self.status(u("PUT", "categories/" + cat, {"name": "A", "limit_cents": 700, "when": "next"}), 200)
+        self.assertEqual(self.all(u, cat), [(1000, 400)] * 2 + [(3000, 700)] * 2)
+        x = u.month()[1]
+        self.assertEqual((x["settings"]["budget_now"], x["settings"]["budget_next"], x["categories"][0]["limit_next"]), (1000, 3000, 700))
+        # a later "from now on" replaces the planned change
+        self.status(u("PUT", "settings", {"budget_cents": 1000}), 200)
+        self.assertEqual([x[0] for x in self.all(u, cat)], [1000] * 4)
+        self.status(u("PUT", "categories/" + cat, {"name": "A", "limit_cents": 9, "when": "all"}), 200)
+        self.assertEqual([x[1] for x in self.all(u, cat)], [9] * 4)
+        self.status(u("PUT", "settings", {"budget_cents": 1, "when": "never"}), 400)
+
+    def test_new_and_removed_categories(self):
+        u, cat = self.start("wes")
+        new = self.category(u, limit_cents=800)
+        self.assertEqual([self.see(u, m, new)[1] for m in (self.past, self.this)], [0, 800])
+        self.status(u("DELETE", "categories/" + cat), 200)
+        x = next(c for c in u.month()[1]["categories"] if c["id"] == cat)
+        self.assertEqual((x["archived"], x["archived_m"]), (True, self.this))
+        self.assertEqual(self.see(u, self.past, cat)[1], 400)
+
+    def test_records_from_before_history(self):
+        sys.path.insert(0, str(ROOT))
+        sys.dont_write_bytecode = True
+        import server as s
+        day = dt.date(2026, 12, 5)
+        old = {"name": "A", "limit_cents": 400}
+        h = s.change_amount(s.history(old, "limits", "limit_cents"), 500, "now", day)
+        self.assertEqual([s.amount_in(h, m) for m in ("2020-01", "2026-11", "2026-12", "2027-06")], [400, 400, 500, 500])
+        h = s.change_amount(h, 600, "next", day)  # into a new year
+        self.assertEqual([s.amount_in(h, m) for m in ("2026-12", "2027-01")], [500, 600])
+        self.assertEqual(s.change_amount({s.ALWAYS: 5}, 5, "now", day), {s.ALWAYS: 5})
+        self.assertEqual(s.settings_out({"budget_cents": 7, "onboarded": True}, "2026-01", day)["budget_cents"], 7)
 
 
 class Shared(Base):
@@ -583,7 +648,10 @@ class FakeOllama(http.server.BaseHTTPRequestHandler):
             return self.answer({"capabilities": {"eyes:7b": ["completion", "vision"], "words:3b": ["completion"], "embed": ["embedding"]}[b["model"]]})
         type(self).seen.append(b)
         time.sleep(type(self).delay)
-        got = type(self).reply["read" if "images" in b["messages"][0] else "sort"](b)
+        if b["model"] == "gone":
+            return self.answer({"error": "model 'gone' not found"}, 404)
+        pump = "fuel pump" in b["messages"][0]["content"]
+        got = type(self).reply["pump" if pump else "read" if "images" in b["messages"][0] else "sort2" if b["model"] == "eyes:7b" and "sort2" in self.reply else "sort"](b)
         if "error" in got:
             return self.answer(got, 500)
         text = got if isinstance(got, str) else json.dumps(got)
@@ -822,6 +890,83 @@ class Receipts(Base):
         body = {"merchant": "Mart", "date": "2026-11-10", "extra_cents": 0, "items": [{"k": -1, "name": "Milk", "amount_cents": 300, "category_id": u.food}]}
         self.status(u("PUT", "receipts/" + id_, body), 200)
         self.assertEqual([t["amount_cents"] for t in u.month()[1]["transactions"]], [300])
+
+    def models(self, **kw):
+        self.status(self.admin("PUT", "scanning", {"url": self.url, "model": "eyes:7b", "text_model": "words:3b", **kw}), 200)
+
+    def test_second_opinion(self):
+        u = self.user("kai")
+        self.addCleanup(self.models)
+        self.models(check_model="eyes:7b")
+        self.assertEqual(self.admin("GET", "scanning")[1]["check_model"], "eyes:7b")
+
+        def answers(milk, paper, other):
+            def f(b):
+                number = {m[2]: int(m[1]) for m in re.finditer(r"(?m)^(\d+)\. (.+)$", b["messages"][0]["content"])}
+                return {"items": [{"item": k, "means": "x", "understood": "clear" if sure else "unknown", "category": number[c], "other": 0}
+                                  for k, (c, sure) in enumerate((milk, paper, other))]}
+            return f
+        FakeOllama.reply["sort"] = answers(("Food", True), ("Food", True), ("Home", False))
+        FakeOllama.reply["sort2"] = answers(("Food", True), ("Home", True), ("Home", False))
+        x = self.scan(u)[1]
+        self.assertEqual([i["category_id"] for i in x["items"]], [u.food, None, None])  # agree; disagree; both unsure
+        self.assertEqual([(i["guess"], i.get("guess2")) for i in x["items"][1:]], [(u.food, u.home), (u.home, None)])
+        self.assertEqual([b["model"] for b in FakeOllama.seen], ["eyes:7b", "words:3b", "eyes:7b"])
+        self.models(check_model="gone")
+        x = self.scan(u)[1]  # falls back to one opinion, and says so
+        self.assertEqual((x["status"], x["items"][0]["category_id"]), ("review", u.food))
+        self.assertIn("gone isn't on the Ollama server", x["note"])
+
+    def test_missing_models(self):
+        u = self.user("lou")
+        self.addCleanup(self.models)
+        self.models(text_model="gone")
+        x = self.scan(u)[1]
+        self.assertEqual((x["status"], [i["category_id"] for i in x["items"]]), ("review", [None] * 3))
+        self.assertIn("gone isn't on the Ollama server", x["note"])
+        self.models(model="gone")
+        x = self.scan(u)[1]
+        self.assertEqual(x["status"], "failed")
+        self.assertIn("gone isn't on the Ollama server", x["error"])
+
+    def pump(self, u, taken="", **kw):
+        FakeOllama.reply["pump"] = lambda b: {"station": "", "total": 47.83, "quantity": 14.498, "unit": "gallons", "prices": [3.299], "grade": "87", **kw}
+        id_ = self.status(u("POST", "receipts", {"images": [self.JPEG], "kind": "pump", "taken": taken}), 200)["id"]
+        return id_, self.ready(u, id_)
+
+    def test_gas_pump(self):
+        u = self.user("mel")
+        gas = self.category(u, name="Gas")
+        yesterday = (dt.date.today() - dt.timedelta(days=1)).isoformat()
+        id_, x = self.pump(u, yesterday)
+        self.assertEqual((x["status"], x["kind"], x["date"], x["fuel"]["checked"]), ("review", "pump", yesterday, True))
+        self.assertEqual([(i["name"], i["amount_cents"], i["category_id"], i["guess"]) for i in x["items"]], [("Fuel", 4783, None, gas)])
+        self.assertEqual(len(FakeOllama.seen), 1)
+        self.status(u("PUT", "receipts/" + id_, self.body(x, gas)), 200)
+        t = u("GET", "search?q=fuel")[1]["transactions"][0]
+        self.assertEqual((t["amount_cents"], t["note"], t["date"], t["fuel"]["quantity"]), (4783, "Gas", yesterday, 14.498))
+        id2, x = self.pump(u, "2999-01-01", station="FuelMart")  # impossible date: today
+        self.assertEqual((x["items"][0]["category_id"], x["items"][0]["by"], x["date"]), (gas, "memory", dt.date.today().isoformat()))
+        # editing keeps the fuel details; reading again keeps it a pump
+        self.status(u("PUT", "receipts/" + id2, self.body(x, gas)), 200)
+        self.status(u("PUT", "receipts/" + id2, self.body(x, gas)), 200)
+        self.assertEqual(u("GET", "receipts/" + id2)[1]["fuel"]["price"], 3.299)
+        id3, x = self.pump(u, total=0, quantity=0)
+        self.assertEqual(x["status"], "failed")
+        FakeOllama.reply["pump"] = lambda b: {"station": "", "total": 10, "quantity": 0, "unit": "unknown", "prices": [], "grade": ""}
+        self.status(u("POST", f"receipts/{id3}/scan"), 200)
+        x = self.ready(u, id3)
+        self.assertEqual((x["kind"], x["fuel"]["checked"], x["items"][0]["amount_cents"]), ("pump", None, 1000))
+
+    def test_pump_numbers_check_each_other(self):
+        u = self.user("ned")
+        for kw, checked, cents, price in (({"prices": [3.29]}, True, 4783, 3.299), ({"prices": [3.29, 3.49, 3.69]}, True, 4783, 3.299),
+                                          ({"total": 41.83}, False, 4183, 3.299), ({"quantity": 14.408}, False, 4783, 3.299),
+                                          ({"total": 0}, None, 4783, 3.299), ({"prices": []}, None, 4783, 0), ({"prices": [True, "x"]}, None, 4783, 0),
+                                          ({"total": 38.06, "quantity": 11.905, "prices": [3.197]}, None, 3806, 3.197),  # divided, not read
+                                          ({"prices": "3.299"}, None, 4783, 0)):
+            x = self.pump(u, **kw)[1]
+            self.assertEqual((x["fuel"]["checked"], x["items"][0]["amount_cents"], x["fuel"]["price"]), (checked, cents, price), kw)
 
     def test_uploads(self):
         u = self.user("ed")

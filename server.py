@@ -44,7 +44,7 @@ HOSTS = set(os.environ.get("LEDGER_HOSTS", "localhost,ledger,ledger.local,ledger
 HTTPS_PORT = os.environ.get("LEDGER_HTTPS_PORT", "443")
 PROXY_IP = os.environ.get("LEDGER_PROXY_IP", "")  # an outer reverse proxy, if any
 HOSTS |= {h for h in re.split(r"[ ,]+", os.environ.get("LEDGER_DOMAIN", "").lower()) if h}
-VERSION, BUILD = "0.3", 11  # bump BUILD for every build handed over for review
+VERSION, BUILD = "0.3", 13  # bump BUILD for every build handed over for review
 SESSION_DAYS = 30
 INVITE_DAYS = 7
 TRASH_DAYS = 30
@@ -701,18 +701,64 @@ def put_cat(c, u, obj, id_=None):
     return id_
 
 
+# ---------- budget history ----------
+# Amounts are kept as {month: cents}, each applying from that month until the next entry.
+# ALWAYS is the amount before any change. Records from before history existed hold one amount.
+ALWAYS = "0000-00"
+
+
+def history(x, key, old):
+    return x[key] if isinstance(x.get(key), dict) else {ALWAYS: x.get(old, 0)}
+
+
+def amount_in(h, month):
+    return h[max((m for m in h if m <= month), default=None)] if any(m <= month for m in h) else 0
+
+
+def next_month(month):
+    y, m = map(int, month.split("-"))
+    return f"{y + m // 12:04}-{m % 12 + 1:02}"
+
+
+def change_amount(h, v, when, today):
+    """when: now (this month on), next (next month on), or all (every month, past ones too)."""
+    if when not in ("now", "next", "all"):
+        raise Bad("Choose when the change applies.")
+    this = today.isoformat()[:7]
+    if when == "all":
+        return {ALWAYS: v}
+    start = this if when == "now" else next_month(this)
+    if amount_in(h, start) == v and not any(m > start for m in h):
+        return h
+    h = {m: a for m, a in h.items() if m < start}
+    return h if amount_in(h, start) == v else {**h, start: v}
+
+
+def cat_out(x, month, today):
+    h, this = history(x, "limits", "limit_cents"), today.isoformat()[:7]
+    return {**{k: v for k, v in x.items() if k != "limits"}, "limit_cents": amount_in(h, month), "limit_now": amount_in(h, this),
+            "limit_next": amount_in(h, next_month(this))}
+
+
+def settings_out(v, month, today):
+    h, this = history(v, "budgets", "budget_cents"), today.isoformat()[:7]
+    return {**{k: x for k, x in v.items() if k != "budgets"}, "budget_cents": amount_in(h, month), "budget_now": amount_in(h, this),
+            "budget_next": amount_in(h, next_month(this))}
+
+
 def parse_cat(b, parent):
     return {"name": text(b.get("name"), 40, True), "icon": text(b.get("icon"), 16),
-            "limit_cents": cents(b.get("limit_cents", 0)), "parent": parent, "archived": False}
+            "limits": {ALWAYS: cents(b.get("limit_cents", 0))}, "parent": parent, "archived": False}
 
 
-def add_cat(c, u, b):
+def add_cat(c, u, b, today):
     parent = b.get("parent")
     if parent is not None:
         p = get_row(c, u, "categories", parent if isinstance(parent, str) else "")
         if p["parent"] or p["archived"]:
             raise Bad("Sub-categories can't be nested further.")
-    return put_cat(c, u, parse_cat(b, parent))
+    x, this = parse_cat(b, parent), today.isoformat()[:7]
+    return put_cat(c, u, {**x, "limits": {this: x["limits"][ALWAYS]}, "created_m": this})  # past months didn't have it
 
 
 def parse_tx(c, u, b, current=None):
@@ -871,7 +917,7 @@ def trends(c, bd, q, today):
 
 # ---------- receipts ----------
 SCANNING, SCAN_LOCK = {}, threading.Lock()  # receipt id -> progress
-STAGES = {"looking": 60, "reading": 45, "sorting": 60}  # seconds to expect until we've measured this server
+STAGES = {"looking": 60, "reading": 45, "sorting": 60, "checking": 70}  # seconds to expect until we've measured this server
 OLLAMA_SLOT = threading.Semaphore(1)  # one photo at a time, so a home server isn't overwhelmed
 
 
@@ -892,6 +938,10 @@ def put_receipt(c, bd, id_, status, data):
 def scan_times(c):
     r = c.execute("SELECT value FROM config WHERE key='scan_times'").fetchone()
     return {**STAGES, **(json.loads(r["value"]) if r else {})}
+
+
+def stages_for(kind, config):
+    return ["looking", "reading"] + (["sorting"] + (["checking"] if config.get("check_model") else []) if kind != "pump" else [])
 
 
 def track(id_):
@@ -916,16 +966,22 @@ def progress_out(id_, times):
     if not p:
         return None
     if p["stage"] == "queued":
-        return {"stage": "queued", "percent": 0, "n": 0, "of": 0, "left": None}
-    total, order = sum(times[k] for k in STAGES), list(STAGES)
+        return {"stage": "queued", "percent": 0, "n": 0, "of": 0, "left": None, "kind": p["kind"]}
+    order = p["stages"] if p["stage"] in p["stages"] else list(STAGES)
+    total = sum(times[k] for k in order)
     before = sum(times[k] for k in order[:order.index(p["stage"])])
     here = min(time.monotonic() - p["since"], times[p["stage"]] * .95)
     if p["of"]:
         here = max(here, times[p["stage"]] * .95 * p["n"] / p["of"])
-    return {"stage": p["stage"], "percent": round(100 * (before + here) / total), "n": p["n"], "of": p["of"], "left": round(total - before - here)}
+    return {"stage": p["stage"], "percent": round(100 * (before + here) / total), "n": p["n"], "of": p["of"], "left": round(total - before - here), "kind": p["kind"]}
 
 
-def scan_job(bd, id_, config, today):
+def about_of(x):
+    """What a receipt keeps when it's read again."""
+    return {k: x[k] for k in ("by", "by_id", "kind", "taken") if k in x}
+
+
+def scan_job(bd, id_, config, today, about):
     """Runs in the background, holding the budget's key only until it finishes."""
     try:
         with OLLAMA_SLOT, closing(connect()) as c:
@@ -935,19 +991,24 @@ def scan_job(bd, id_, config, today):
             try:
                 if not images:
                     raise receipts.ScanError("The photo has been erased.")
-                status, data = "review", receipts.read(config["url"], config["model"], images, today, progress)
-                cats, memory = category_choices(c, bd), list_rows(c, bd, "memory")
-                try:
-                    receipts.categorize(config["url"], config["text_model"] or config["model"], data, cats, memory, progress)
-                except receipts.ScanError:
-                    data["note"] = "Categories couldn't be suggested this time."
+                status, cats, memory = "review", category_choices(c, bd), list_rows(c, bd, "memory")
+                if about.get("kind") == "pump":
+                    data = receipts.read_pump(config["url"], config["model"], images, dt.date.fromisoformat(about["taken"]), progress)
+                    receipts.fuel_category(data, cats, memory)
+                else:
+                    data = receipts.read(config["url"], config["model"], images, today, progress)
+                    try:
+                        receipts.categorize(config["url"], config["text_model"] or config["model"], data, cats, memory, progress, config.get("check_model", ""))
+                    except receipts.ScanError as e:
+                        data["note"] = f"Categories couldn't be suggested this time. {e}"
                 with SCAN_LOCK:
                     p = SCANNING[id_]
                     p["took"][p["stage"]] = time.monotonic() - p["since"]
                     took = p["took"]
                 old = scan_times(c)
-                c.execute("INSERT OR REPLACE INTO config VALUES('scan_times',?)",
-                          (json.dumps({k: round((old[k] + took[k]) / 2 if k in took else old[k], 1) for k in STAGES}),))
+                if about.get("kind") != "pump":  # quicker, so it would skew the estimates
+                    c.execute("INSERT OR REPLACE INTO config VALUES('scan_times',?)",
+                              (json.dumps({k: round((old[k] + took[k]) / 2 if k in took else old[k], 1) for k in STAGES}),))
             except receipts.Cancelled:
                 return
             except receipts.ScanError as e:
@@ -959,7 +1020,7 @@ def scan_job(bd, id_, config, today):
                 r = c.execute("SELECT data FROM receipts WHERE id=? AND deleted IS NULL AND status='reading'", (id_,)).fetchone()
                 if r:
                     old = open_json(bd["dek"], r["data"], aad("receipts", bd, id_))
-                    put_receipt(c, bd, id_, status, {**{k: old[k] for k in ("by", "by_id")}, **data})
+                    put_receipt(c, bd, id_, status, {**about_of(old), **data})
     except Exception as e:
         print("Scan failed:", repr(e), file=sys.stderr, flush=True)
     finally:
@@ -967,12 +1028,13 @@ def scan_job(bd, id_, config, today):
             SCANNING.pop(id_, None)
 
 
-def start_scan(bd, id_, config, today):
+def start_scan(bd, id_, config, today, about):
     with SCAN_LOCK:
         if id_ in SCANNING:
             return
-        SCANNING[id_] = {"stage": "queued", "since": time.monotonic(), "n": 0, "of": 0, "took": {}}
-    threading.Thread(target=scan_job, args=(bd, id_, config, today), daemon=True).start()
+        SCANNING[id_] = {"stage": "queued", "since": time.monotonic(), "n": 0, "of": 0, "took": {},
+                         "kind": about.get("kind", ""), "stages": stages_for(about.get("kind"), config)}
+    threading.Thread(target=scan_job, args=(bd, id_, config, today, about), daemon=True).start()
 
 
 def receipt_out(r, x):
@@ -984,7 +1046,7 @@ def receipt_out(r, x):
 
 def pending_receipts(c, bd):
     times = scan_times(c)
-    return [{**{k: x.get(k) for k in ("id", "status", "created", "merchant", "by")}, "progress": progress_out(x["id"], times)} for x in (
+    return [{**{k: x.get(k) for k in ("id", "status", "created", "merchant", "by", "kind")}, "progress": progress_out(x["id"], times)} for x in (
         receipt_out(r, open_json(bd["dek"], r["data"], aad("receipts", bd, r["id"]))) for r in c.execute(
             "SELECT * FROM receipts WHERE budget_id=? AND deleted IS NULL AND status<>'saved' ORDER BY created", (bd["id"],)).fetchall())]
 
@@ -1044,17 +1106,18 @@ def save_receipt(c, bd, u, id_, b):
     for k, x in enumerate(items):
         x["k"] = k
     by = {"by": old["by"], "by_id": old["by_id"]}
+    pump = {k: old[k] for k in ("kind", "fuel") if k in old}
     for t in old.get("tx", ()):
         c.execute("DELETE FROM transactions WHERE id=? AND budget_id=?", (t, bd["id"]))
     tx = []
     for cat, v in totals.items():
         tid = hashlib.sha256(f"{id_}:{cat}".encode()).hexdigest()[:16]
-        t = {"date": date, "kind": "expense", "amount_cents": v, "category_id": cat, "note": store or "Receipt", **by, "receipt": id_,
+        t = {"date": date, "kind": "expense", "amount_cents": v, "category_id": cat, "note": store or ("Gas" if pump.get("kind") else "Receipt"), **by, **pump, "receipt": id_,
              "items": [{"name": x["name"], "amount_cents": x["amount_cents"]} for x in items if x["category_id"] == cat]}
         c.execute("INSERT INTO transactions(id,budget_id,month,data) VALUES(?,?,?,?)",
                   (tid, bd["id"], date[:7], seal_json(bd["dek"], t, aad("transactions", bd, tid))))
         tx.append(tid)
-    put_receipt(c, bd, id_, "saved", {"merchant": store, "date": date, "items": items, "extra_cents": extra, "tx": tx, **by})
+    put_receipt(c, bd, id_, "saved", {"merchant": store, "date": date, "items": items, "extra_cents": extra, "tx": tx, **by, **pump})
 
 
 def route_receipts(h, c, u, bd, method, path, b, today):
@@ -1066,15 +1129,22 @@ def route_receipts(h, c, u, bd, method, path, b, today):
             images = receipts.decode_images(b.get("images"))
         except receipts.ScanError as e:
             raise Bad(str(e))
+        about = {"by": u["name"], "by_id": u["id"]}
+        if b.get("kind") == "pump":
+            try:
+                taken = dt.date.fromisoformat(b.get("taken") or "")
+            except (TypeError, ValueError):
+                taken = today
+            about.update(kind="pump", taken=(taken if today - dt.timedelta(days=730) <= taken <= today else today).isoformat())
         with writing(c):
             if c.execute("SELECT count(*) FROM receipts WHERE budget_id=? AND deleted IS NULL AND status<>'saved'", (bd["id"],)).fetchone()[0] >= 20:
                 raise Bad("Review or delete some waiting receipts first.")
             id_ = new_id()
             c.execute("INSERT INTO receipts(id,budget_id,status,created,data) VALUES(?,?,'reading',?,?)",
-                      (id_, bd["id"], int(time.time()), seal_json(bd["dek"], {"by": u["name"], "by_id": u["id"]}, aad("receipts", bd, id_))))
+                      (id_, bd["id"], int(time.time()), seal_json(bd["dek"], about, aad("receipts", bd, id_))))
             for n, raw in enumerate(images):
                 c.execute("INSERT INTO receipt_images VALUES(?,?,?)", (id_, n, seal(bd["dek"], raw, f"image:{bd['id']}:{id_}:{n}")))
-        start_scan(bd, id_, config, today)
+        start_scan(bd, id_, config, today, about)
         return {"id": id_}
     if (method, path) == ("GET", "/api/receipts"):
         return {"receipts": pending_receipts(c, bd)}
@@ -1112,8 +1182,8 @@ def route_receipts(h, c, u, bd, method, path, b, today):
         if not c.execute("SELECT 1 FROM receipt_images WHERE receipt_id=?", (id_,)).fetchone():
             raise Bad("The photo has been erased.")
         with writing(c):
-            put_receipt(c, bd, id_, "reading", {k: x[k] for k in ("by", "by_id")})
-        start_scan(bd, id_, config, today)
+            put_receipt(c, bd, id_, "reading", about_of(x))
+        start_scan(bd, id_, config, today, about_of(x))
         return {"ok": True}
     if (method, what) == ("PUT", None):
         with writing(c):
@@ -1136,7 +1206,7 @@ def route_scanning(c, method, path, b):
     """Administrator only: where Ollama is and which models to use."""
     try:
         if (method, path) == ("GET", "/api/scanning"):
-            return scan_config(c) or {"url": "", "model": "", "text_model": ""}
+            return {"url": "", "model": "", "text_model": "", "check_model": "", **(scan_config(c) or {})}
         if (method, path) == ("POST", "/api/scanning/models"):
             url = receipts.clean_url(b.get("url"))
             return {"url": url, "models": receipts.models(url)}
@@ -1145,7 +1215,8 @@ def route_scanning(c, method, path, b):
                 with writing(c):
                     c.execute("DELETE FROM config WHERE key='scanning'")
                 return {"ok": True}
-            v = {"url": receipts.clean_url(b["url"]), "model": text(b.get("model"), 120, True), "text_model": text(b.get("text_model"), 120)}
+            v = {"url": receipts.clean_url(b["url"]), "model": text(b.get("model"), 120, True), "text_model": text(b.get("text_model"), 120),
+                 "check_model": text(b.get("check_model"), 120)}
             with writing(c):
                 c.execute("INSERT OR REPLACE INTO config VALUES('scanning',?)", (json.dumps(v),))
             return {"ok": True}
@@ -1286,14 +1357,15 @@ def route(h, c, method, path, q, b):
         if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", m):
             raise Bad("Invalid month.")
         txs = list_rows(c, bd, "transactions", "AND month=?", (m,))
-        return {"settings": bd["settings"], "categories": list_rows(c, bd, "categories"),
+        return {"settings": settings_out(bd["settings"], m, today), "categories": [cat_out(x, m, today) for x in list_rows(c, bd, "categories")],
                 "receipts": pending_receipts(c, bd),
                 "recurring": [{**x, "next": next_date(x)} for x in list_rows(c, bd, "recurring")],
                 "transactions": sorted(txs[::-1], key=lambda t: t["date"], reverse=True)}
     if key == ("PUT", "/api/settings"):
         with writing(c):
             bd = open_budget(c, session_user(h, c), q.get("b"))
-            save_settings(c, bd, budget_cents=cents(b.get("budget_cents")))
+            h = history(bd["settings"], "budgets", "budget_cents")
+            save_settings(c, bd, budgets=change_amount(h, cents(b.get("budget_cents")), b.get("when", "now"), today))
         return {"ok": True}
     if key == ("POST", "/api/onboard"):
         cats = b.get("categories")
@@ -1305,7 +1377,7 @@ def route(h, c, method, path, q, b):
                 raise Bad("Setup is already complete.")
             for x in cats:
                 put_cat(c, bd, parse_cat(x, None))
-            save_settings(c, bd, budget_cents=cents(b.get("budget_cents")), onboarded=True)
+            save_settings(c, bd, budgets={ALWAYS: cents(b.get("budget_cents"))}, onboarded=True)
         return {"ok": True}
     if key == ("POST", "/api/transactions"):
         with writing(c):
@@ -1315,7 +1387,7 @@ def route(h, c, method, path, q, b):
         return {"id": id_}
     if key == ("POST", "/api/categories"):
         with writing(c):
-            return {"id": add_cat(c, bd, b)}
+            return {"id": add_cat(c, bd, b, today)}
 
     if key == ("POST", "/api/recurring"):
         with writing(c):
@@ -1378,12 +1450,14 @@ def route(h, c, method, path, q, b):
                 if old["paused"] and not rule["paused"]:
                     skip_missed(c, bd, rule, id_, today)
             elif method == "PUT":
-                put_cat(c, bd, {**old, **parse_cat(b, old["parent"]), "archived": old["archived"]}, id_)
+                new, h = parse_cat(b, old["parent"]), history(old, "limits", "limit_cents")
+                put_cat(c, bd, {**old, **new, "archived": old["archived"],
+                                "limits": change_amount(h, new["limits"][ALWAYS], b.get("when", "now"), today)}, id_)
             else:  # archive, so past transactions keep their category
                 now = time.time()
                 for x in list_rows(c, bd, "categories"):
                     if id_ in (x["id"], x["parent"]) and not x["archived"]:
-                        put_cat(c, bd, {**x, "archived": True, "archived_at": now}, x["id"])
+                        put_cat(c, bd, {**x, "archived": True, "archived_at": now, "archived_m": today.isoformat()[:7]}, x["id"])
         return {"ok": True}
 
     raise Bad("Not found.", 404)
