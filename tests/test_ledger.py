@@ -61,7 +61,7 @@ class Client:
         return r, data
 
     def __call__(self, method, path, body=None):
-        r, data = self.raw(method, "/api/" + path, json.dumps(body or {}))
+        r, data = self.raw(method, "/api/" + path, None if method == "GET" else json.dumps(body or {}))
         if r.getheader("Set-Cookie"):
             self.set_cookie = r.getheader("Set-Cookie")
             self.cookie = self.set_cookie.split(";")[0]
@@ -232,6 +232,8 @@ class Budgets(Base):
         cat = self.category(u)
         tx = self.spend(u, cat)
         self.assertEqual(self.admin.month()[1]["transactions"], [])
+        self.status(self.admin("GET", "transactions/" + tx), 404)
+        self.assertEqual(self.status(u("GET", "transactions/" + tx), 200)["note"], "lunch")
         self.status(self.admin("DELETE", "transactions/" + tx), 404)
         self.status(self.admin("PUT", "categories/" + cat, {"name": "x", "limit_cents": 0}), 404)
         self.status(self.admin("POST", "transactions", {"kind": "expense", "amount_cents": 1, "category_id": cat, "date": "2026-11-01"}), 400)
@@ -422,6 +424,34 @@ class Connections(Base):
         self.assertEqual(c.raw("GET", "/../server.py")[0].status, 401)  # not served; unknown paths need a sign-in
         r, _ = c.raw("GET", "/")
         self.assertIn("default-src 'self'", r.getheader("Content-Security-Policy"))
+
+    def raw_responses(self, data):
+        s = socket.create_connection(("127.0.0.1", self.port))
+        s.settimeout(5)
+        s.sendall(data)
+        got = b""
+        try:
+            while x := s.recv(65536):
+                got += x
+        except TimeoutError:
+            pass
+        s.close()
+        return got
+
+    def test_hidden_second_requests_are_ignored(self):
+        hidden = b"GET /api/health HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        for head in (b"POST /api/login HTTP/1.1\r\nHost: localhost\r\nX-Ledger: 1\r\nTransfer-Encoding: chunked\r\n\r\n",
+                     b"GET /api/health HTTP/1.1\r\nHost: localhost\r\nContent-Length: %d\r\n\r\n" % len(hidden),
+                     b"POST /api/login HTTP/1.1\r\nHost: localhost\r\nX-Ledger: 1\r\nContent-Length: 1_0\r\n\r\n",
+                     b"POST /api/login HTTP/1.1\r\nHost: localhost\r\nContent-Length: %d\r\n\r\n" % len(hidden),
+                     b"PATCH /api/login HTTP/1.1\r\nHost: localhost\r\nContent-Length: %d\r\n\r\n" % len(hidden)):
+            got = self.raw_responses(head + hidden)
+            self.assertEqual(got.count(b"HTTP/1."), 1, head)
+        # ordinary requests still share a connection
+        ok = b"GET /api/health HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        bad = b"POST /api/login HTTP/1.1\r\nHost: localhost\r\nX-Ledger: 1\r\nContent-Length: 2\r\n\r\n{}"
+        got = self.raw_responses(ok + bad + ok.replace(b"\r\n\r\n", b"\r\nConnection: close\r\n\r\n"))
+        self.assertEqual(got.count(b"HTTP/1."), 3)
 
     def test_source_is_offered(self):
         r, data = Client(self.port).raw("GET", "/source.tar.gz")
@@ -627,7 +657,7 @@ class SearchAndTrends(Base):
 
 class FakeOllama(http.server.BaseHTTPRequestHandler):
     """Answers like Ollama. `reply` is a list of functions taking the request body."""
-    seen, reply, delay, drip = [], {}, 0, 0
+    seen, reply, delay, drip, pulling, hung_up = [], {}, 0, 0, [], False
 
     def log_message(self, *a):
         pass
@@ -644,6 +674,19 @@ class FakeOllama(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         b = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path == "/api/pull":
+            if b["model"] == "nope":
+                return self.answer({"error": "pull model manifest: file does not exist"}, 500)
+            self.send_response(200)
+            self.end_headers()
+            try:
+                for part in type(self).pulling:
+                    self.wfile.write(json.dumps(part).encode() + b"\n")
+                    self.wfile.flush()
+                    time.sleep(type(self).drip)
+            except (BrokenPipeError, ConnectionResetError):
+                type(self).hung_up = True
+            return
         if self.path == "/api/show":
             return self.answer({"capabilities": {"eyes:7b": ["completion", "vision"], "words:3b": ["completion"], "embed": ["embedding"]}[b["model"]]})
         type(self).seen.append(b)
@@ -746,6 +789,27 @@ class Receipts(Base):
         self.assertEqual(u("GET", "search?q=xqz")[1]["count"], 1)
         self.assertEqual(u.month()[1]["receipts"], [])
         self.assertEqual(u.raw("GET", f"/api/receipts/{id_}/image/0")[0].status, 200)  # kept for a while
+
+    def test_accounts_on_receipts(self):
+        u = self.user("pia")
+        visa = self.status(u("POST", "accounts", {"name": "Visa", "type": "credit", "last4": "4242"}), 200)["id"]
+        cash = self.status(u("POST", "accounts", {"name": "Cash", "type": "cash", "default": True}), 200)["id"]
+        for shown, want in (("VISA ****4242", visa), ("XXXX-XXXX-XXXX-4242", visa), ("9999", None), ("", cash), (5, cash)):
+            FakeOllama.reply["read"] = lambda b: {**self.RECEIPT, "card_last4": shown}
+            id_, x = self.scan(u)
+            self.assertEqual(x["account_id"], want, shown)
+            self.status(u("DELETE", "receipts/" + id_), 200)
+        # chosen up front beats what's printed, and stays through a retry
+        id_ = self.status(u("POST", "receipts", {"images": [self.JPEG], "account_id": visa}), 200)["id"]
+        self.assertEqual(self.ready(u, id_)["account_id"], visa)
+        self.status(u("POST", f"receipts/{id_}/scan"), 200)
+        x = self.ready(u, id_)
+        self.assertEqual(x["account_id"], visa)
+        self.status(u("POST", "receipts", {"images": [self.JPEG], "account_id": "0" * 16}), 400)
+        body = {**self.body(x, u.food, u.home, u.home), "account_id": cash}
+        self.status(u("PUT", "receipts/" + id_, body), 200)
+        got = u("GET", "search?account=" + cash)[1]["transactions"]
+        self.assertEqual((len(got), u("GET", "receipts/" + id_)[1]["account_id"]), (2, cash))
 
     def test_memory(self):
         u = self.user("cy")
@@ -929,6 +993,51 @@ class Receipts(Base):
         self.assertEqual(x["status"], "failed")
         self.assertIn("gone isn't on the Ollama server", x["error"])
 
+    def pulls(self, model, want, stop=lambda p: False):
+        for _ in range(200):
+            p = next((p for p in self.admin("GET", "scanning/pulls")[1]["pulls"] if p["model"] == model), None)
+            if (p["state"] if p else None) == want or (p and stop(p)):
+                return p
+            time.sleep(.03)
+        self.fail(f"never {want}: {p}")
+
+    def test_installing_models(self):
+        u = self.register("oz")
+        for method, path in (("GET", "pulls"), ("POST", "pull"), ("POST", "pull/cancel")):
+            self.status(u(method, "scanning/" + path, {"url": self.url, "model": "x"}), 403)
+        a = self.admin
+        self.assertIn("qwen3.5:9b", [m["name"] for m in a("POST", "scanning/models", {"url": self.url})[1]["recommended"]])
+        for bad in ("", "-x", "a b", "../x", "a;b", "x" * 130, 5):
+            self.status(a("POST", "scanning/pull", {"url": self.url, "model": bad}), 400)
+        layer = lambda d, n: {"status": "pulling " + d, "digest": d, "total": 100, "completed": n}
+        FakeOllama.pulling = [{"status": "pulling manifest"}, layer("a", 50), layer("a", 100), layer("b", 10), layer("b", 100), {"status": "success"}]
+        FakeOllama.drip = .1
+        self.status(a("POST", "scanning/pull", {"url": self.url, "model": "good:1b"}), 200)
+        p = self.pulls("good:1b", "", lambda p: p["of"] == 200)
+        self.assertGreaterEqual(p["n"], 110)
+        self.assertEqual(self.pulls("good:1b", "done")["n"], 200)
+        # cancelling hangs up on Ollama, and it can be started again
+        FakeOllama.pulling, FakeOllama.hung_up = [layer("a", i) for i in range(100)], False
+        self.status(a("POST", "scanning/pull", {"url": self.url, "model": "slow:1b"}), 200)
+        self.pulls("slow:1b", "", lambda p: p["n"] > 1)
+        self.status(a("POST", "scanning/pull/cancel", {"url": self.url, "model": "slow:1b"}), 200)
+        self.pulls("slow:1b", None)
+        for _ in range(50):
+            if FakeOllama.hung_up:
+                break
+            time.sleep(.1)
+        self.assertTrue(FakeOllama.hung_up)
+        FakeOllama.drip, FakeOllama.pulling = 0, [layer("a", 100), {"status": "success"}]
+        self.status(a("POST", "scanning/pull", {"url": self.url, "model": "slow:1b"}), 200)
+        self.pulls("slow:1b", "done")
+        # failures: refused, reported midway, cut short
+        self.status(a("POST", "scanning/pull", {"url": self.url, "model": "nope"}), 200)
+        self.assertIn("file does not exist", self.pulls("nope", "failed")["error"])
+        for n, parts in enumerate(([layer("a", 1), {"error": "no space left on device"}], [layer("a", 1)])):
+            FakeOllama.pulling = parts
+            self.status(a("POST", "scanning/pull", {"url": self.url, "model": f"bad{n}"}), 200)
+            self.assertIn(("no space", "stopped early")[n], self.pulls(f"bad{n}", "failed")["error"])
+
     def pump(self, u, taken="", **kw):
         FakeOllama.reply["pump"] = lambda b: {"station": "", "total": 47.83, "quantity": 14.498, "unit": "gallons", "prices": [3.299], "grade": "87", **kw}
         id_ = self.status(u("POST", "receipts", {"images": [self.JPEG], "kind": "pump", "taken": taken}), 200)["id"]
@@ -1032,6 +1141,92 @@ class Receipts(Base):
         self.assertEqual(m.clean_url("192.168.1.50"), "http://192.168.1.50:11434")
 
 
+class PaymentAccounts(Base):
+    def account(self, u, name="Visa", **kw):
+        return self.status(u("POST", "accounts", {"name": name, "type": "credit", "last4": "1111", **kw}), 200)["id"]
+
+    def live(self, u):
+        return {a["id"]: a for a in u.month()[1]["accounts"] if not a["archived"]}
+
+    def test_managing(self):
+        u = self.register("amy")
+        for bad in ({"type": "x"}, {"last4": "12"}, {"last4": "12345"}, {"last4": 1111}, {"name": " "}):
+            self.status(u("POST", "accounts", {"name": "A", "type": "credit", "last4": "", **bad}), 400)
+        a, b = self.account(u, default=True), self.account(u, "Cash", type="cash", last4="", default=True)
+        self.assertEqual({x["name"]: x["default"] for x in self.live(u).values()}, {"Visa": False, "Cash": True})  # one default
+        self.status(u("PUT", "accounts/" + a, {"name": "Visa Gold", "type": "credit", "last4": "2222", "default": False}), 200)
+        self.assertEqual(self.live(u)[a]["last4"], "2222")
+        self.status(self.admin("PUT", "accounts/" + a, {"name": "x", "type": "cash"}), 404)
+        self.status(self.admin("DELETE", "accounts/" + a), 404)
+        cat = self.category(u)
+        tx = self.spend(u, cat, account_id=a)
+        self.status(u("DELETE", "accounts/" + a), 200)
+        self.assertNotIn(a, self.live(u))
+        body = {"kind": "expense", "amount_cents": 5, "category_id": cat, "date": "2026-11-01", "account_id": a}
+        self.status(u("POST", "transactions", body), 400)  # not for new ones
+        self.status(u("PUT", "transactions/" + tx, body), 200)  # but the old one can keep it
+        self.assertEqual([x["id"] for x in u("GET", "trash")[1]["accounts"]], [a])
+        self.status(u("POST", "restore/accounts/" + a), 200)
+        self.assertIn(a, self.live(u))
+        self.status(self.admin("POST", "transactions", {**body, "category_id": self.category(self.admin)}), 400)  # someone else's account
+
+    def test_transactions_recurring_and_search(self):
+        u, today = self.register("bud"), dt.date.today().isoformat()
+        cat, a = self.category(u), self.account(u)
+        self.spend(u, cat, account_id=a, note="card")
+        self.spend(u, cat, note="none")
+        self.status(u("POST", "transactions", {"kind": "income", "amount_cents": 9, "date": today, "account_id": a, "note": "pay"}), 200)
+        self.status(u("POST", "recurring", {"kind": "expense", "amount_cents": 7, "category_id": cat, "note": "auto", "date": today, "freq": "monthly", "account_id": a}), 200)
+        find = lambda q: {t["note"] for t in u("GET", "search?" + q)[1]["transactions"]}
+        self.assertEqual(find("account=" + a), {"card", "pay", "auto"})
+        self.assertEqual(find("account=none"), {"none"})
+
+
+class Statistics(Base):
+    def test_figures(self):
+        u = self.register("cal")
+        food = self.category(u, name="Food")
+        fruit, home = self.category(u, name="Fruit", parent=food), self.category(u, name="Home")
+        visa = self.status(u("POST", "accounts", {"name": "Visa", "type": "credit"}), 200)["id"]
+        self.spend(u, food, amount_cents=1000, date="2026-03-02", note="Mart #12", account_id=visa)  # a Monday
+        self.spend(u, fruit, amount_cents=500, date="2026-03-03", note="MART 34")
+        self.spend(u, home, amount_cents=250, date="2026-02-10", note="Old")
+        self.status(u("POST", "transactions", {"kind": "income", "amount_cents": 9000, "date": "2026-03-05", "note": "Pay", "account_id": visa}), 200)
+        self.status(u("POST", "receipts/manual", {"merchant": "Mart", "date": "2026-03-31", "extra_cents": 100, "account_id": visa, "items": [
+            {"k": -1, "name": "Milk", "amount_cents": 300, "category_id": food}, {"k": -1, "name": "MILK", "amount_cents": 350, "category_id": food},
+            {"k": -1, "name": "Soap", "amount_cents": 350, "category_id": home}]}), 200)
+        get = lambda q: self.status(u("GET", "statistics?" + q), 200)
+        x = get("from=2026-03-01&to=2026-03-31")
+        self.assertEqual((x["total"], x["count"], x["days"], x["previous"]), (2600, 3, 31, 250))  # the split receipt is one purchase
+        self.assertEqual([(g["key"], g["total"]) for g in x["categories"]], [(food, 2215), (home, 385)])
+        self.assertEqual([(g["label"], g["total"], g["count"]) for g in x["stores"]], [("Mart", 2600, 3)])
+        self.assertEqual([(g["key"], g["total"], g["count"], g["price"]) for g in x["items"]], [("milk", 650, 2, 350), ("soap", 350, 1, 350)])
+        self.assertEqual((x["weekday"][0], x["weekday"][1], sum(x["weekday"])), (1000, 1600, 2600))
+        self.assertEqual([p["amount_cents"] for p in x["largest"]], [1100, 1000, 500])
+        acc = {a["id"]: a for a in x["accounts"]}
+        self.assertEqual((acc[visa]["spent"], acc[visa]["income"], acc[visa]["count"], acc[visa]["top"]), (2100, 9000, 2, food))
+        self.assertEqual((acc["none"]["spent"], acc[visa]["months"]), (500, {"2026-03": 2100}))
+        self.assertEqual(get(f"from=2026-03-01&to=2026-03-31&account={visa}")["total"], 2100)
+        self.assertEqual(get("from=2026-03-01&to=2026-03-31&account=none")["total"], 500)
+        self.assertEqual(get(f"from=2026-03-01&to=2026-03-31&cat={food}")["total"], 2215)
+        self.assertEqual(get(f"from=2026-03-01&to=2026-03-31&cat={fruit}")["total"], 500)
+        self.assertEqual(get("from=2025-01-01&to=2026-03-31")["days"], 59)  # from February 2026, the first month used
+        x = get("to=2026-12-31")
+        self.assertEqual((x["total"], x["previous"]), (2850, None))
+        self.status(u("GET", "statistics?from=2026-05-01&to=2026-04-01"), 400)
+        for odd in ("from=0001-01-01&to=9999-12-31", "from=0001-01-01&to=0001-01-02", "from=x&to=y", "", "account=zzz", "from=9999-12-31&to=9999-12-31"):
+            get(odd)
+        self.assertEqual(self.admin("GET", "statistics")[1]["total"], 0)
+
+    def test_fuel(self):
+        u = self.register("deb")
+        cat = self.category(u)
+        self.assertEqual(u("GET", "statistics")[1]["fuel"], {})
+        x = self.status(u("POST", "receipts/manual", {"merchant": "", "date": "2026-03-01", "extra_cents": 0, "kind": "pump",
+                                                     "items": [{"k": -1, "name": "Fuel", "amount_cents": 4783, "category_id": cat}]}), 200)
+        self.assertEqual(u("GET", "statistics?from=2026-01-01")[1]["items"][0]["key"], "fuel")
+
+
 class Backups(Base):
     def cli(self, *args):
         return subprocess.run([sys.executable, str(ROOT / "server.py"), "restore", *args], capture_output=True, text=True,
@@ -1124,6 +1319,22 @@ class Backups(Base):
             finally:
                 p.terminate()
                 p.wait()
+
+
+class Limits(Base):
+    def test_own_sign_in_does_not_reset_guessing(self):
+        self.register("pal")
+        c = Client(self.port)
+        codes = []
+        for i in range(30):
+            codes.append(c.login(f"victim{i}", "x" * 12)[0])
+            c.login("pal")
+        self.assertEqual(codes[0], 403)
+        self.assertIn(429, codes)
+
+    def test_many_good_sign_ins_are_fine(self):
+        self.register("quin")
+        self.assertEqual({Client(self.port).login("quin")[0] for _ in range(30)}, {200})
 
 
 class Upgrades(unittest.TestCase):

@@ -2,7 +2,16 @@
 
 Newest first. Every build is a git tag; "released" means it went to production.
 
-## v0.3 (build 13, in progress)
+## v0.3 (build 15)
+- Payment accounts: track which card, bank account or cash each purchase used. Scanned receipts can file themselves by a card's last 4 digits.
+- Security and reliability fixes from a full review: hidden second requests are refused, searches no longer appear in system logs, sign-in guessing limits are stricter, and simultaneous receipt changes are safe.
+- Statistics: purchases by category, store, item and day, with comparisons, and spending on each account.
+
+## v0.3 (build 14)
+- Install models on your Ollama server from Settings, with progress.
+- Upload an image of a receipt or pump, or drag and paste one on a computer.
+
+## v0.3 (build 13)
 - Gas pumps: photograph the display to add the purchase. The sale, gallons and price check each other.
 - Optional second opinion on receipt categories: you're asked when two models disagree.
 - Clear messages when a chosen model is no longer on the Ollama server.

@@ -20,12 +20,14 @@ else
 fi
 if [ -n "$check" ]; then echo "$tag is ready to release"; exit 0; fi
 if [ ! -d "$rel" ]; then mv "$tmp" "$rel"; tmp=""; fi
+mkdir -p -m 700 /var/backups/ledger
 caddyf=/etc/caddy/ledger-prod.caddy; cp $caddyf /var/backups/ledger/ledger-prod.caddy.prev
 old=$(readlink $B/prod || true); bak=""
 systemctl stop ledger@prod
 if [ -f $db ]; then
-  mkdir -p -m 700 /var/backups/ledger; bak=/var/backups/ledger/$(date +%Y%m%d-%H%M%S)-pre-$tag.db
-  python3 -I -c 'import sqlite3,sys;a=sqlite3.connect(sys.argv[1]);b=sqlite3.connect(sys.argv[2]);a.backup(b);b.close();a.close()' $db "$bak"
+  bak=/var/backups/ledger/$(date +%Y%m%d-%H%M%S)-pre-$tag.db
+  python3 -I -c 'import sqlite3,sys;a=sqlite3.connect(sys.argv[1]);b=sqlite3.connect(sys.argv[2]);a.backup(b);b.close();a.close()' $db "$bak" || { chown ledger-prod:ledger-prod $db*; systemctl start ledger@prod; echo "Backup FAILED; nothing was released"; exit 1; }
+  chmod 600 "$bak"
   chown ledger-prod:ledger-prod $db*
 fi
 if [ -f "$rel/ops/ledger-prod.caddy" ]; then cp "$rel/ops/ledger-prod.caddy" $caddyf; systemctl restart caddy || true; fi
