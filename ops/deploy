@@ -1,12 +1,25 @@
 #!/bin/bash
-# ledger-deploy <tag>: release a committed, tagged version from dev to prod.
+# ledger-deploy [--check] <tag>: release a tested, tagged version from dev to prod.
+# --check runs the checks only and never touches production.
 set -euo pipefail
-tag=${1:?usage: ledger-deploy <tag>}; B=/opt/ledger; rel=$B/releases/$tag; db=/var/lib/ledger-prod/ledger.db
-git -C $B/dev rev-parse -q --verify "refs/tags/$tag^{commit}" >/dev/null || { echo "No such tag: $tag"; exit 1; }
-if [ ! -d "$rel" ]; then
-  tmp=$(mktemp -d $B/releases/.tmp.XXXX); git -C $B/dev archive "$tag" | tar -x -C "$tmp"
-  echo "$tag" > "$tmp/VERSION"; chmod 755 "$tmp"; mv "$tmp" "$rel"
+check=""; if [ "${1:-}" = "--check" ]; then check=1; shift; fi
+tag=${1:?usage: ledger-deploy [--check] <tag>}; B=${LEDGER_BASE:-/opt/ledger}; rel=$B/releases/$tag; db=/var/lib/ledger-prod/ledger.db
+if [ -z "$check" ] && [ "$B" != /opt/ledger ]; then echo "LEDGER_BASE is only for --check"; exit 1; fi
+git -C "$B/dev" rev-parse -q --verify "refs/tags/$tag^{commit}" >/dev/null || { echo "No such tag: $tag"; exit 1; }
+git -C "$B/dev" merge-base --is-ancestor "$tag" main || { echo "$tag isn't on main; merge it first"; exit 1; }
+tmp=$(mktemp -d "$B/releases/.tmp.XXXXXX")
+cleanup() { if [ -n "$tmp" ]; then rm -r -- "$tmp"; fi; }
+trap cleanup EXIT
+git -C "$B/dev" archive "$tag" | tar -x -C "$tmp"
+echo "$tag" > "$tmp/VERSION"; chmod 755 "$tmp"
+if [ -d "$tmp/tests" ]; then
+  echo "Testing $tag..."
+  (cd "$tmp" && runuser -u ledger-dev -- env PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests) || { echo "Tests FAILED; nothing was released"; exit 1; }
+else
+  echo "Warning: $tag is older than the tests, so it wasn't tested"
 fi
+if [ -n "$check" ]; then echo "$tag is ready to release"; exit 0; fi
+if [ ! -d "$rel" ]; then mv "$tmp" "$rel"; tmp=""; fi
 caddyf=/etc/caddy/ledger-prod.caddy; cp $caddyf /var/backups/ledger/ledger-prod.caddy.prev
 old=$(readlink $B/prod || true); bak=""
 systemctl stop ledger@prod

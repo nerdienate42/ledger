@@ -39,7 +39,7 @@ HOSTS = set(os.environ.get("LEDGER_HOSTS", "localhost,ledger,ledger.local,ledger
 HTTPS_PORT = os.environ.get("LEDGER_HTTPS_PORT", "443")
 PROXY_IP = os.environ.get("LEDGER_PROXY_IP", "")  # an outer reverse proxy, if any
 HOSTS |= {h for h in re.split(r"[ ,]+", os.environ.get("LEDGER_DOMAIN", "").lower()) if h}
-VERSION, BUILD = "0.1", 6  # bump BUILD for every build handed over for review
+VERSION, BUILD = "0.1", 7  # bump BUILD for every build handed over for review
 SESSION_DAYS = 30
 INVITE_DAYS = 7
 MAX_CENTS = 10**11
@@ -500,7 +500,7 @@ def source_archive():
     """This exact version's source, which the AGPL entitles users to."""
     out = io.BytesIO()
     with tarfile.open(fileobj=out, mode="w:gz") as t:
-        for f in ("server.py", "static", "ops", "README.md", "LICENSE"):
+        for f in ("server.py", "static", "ops", "tests", "README.md", "CHANGELOG.md", "LICENSE"):
             t.add(ROOT / f, "ledger/" + f, filter=lambda i: i if i.isdir() or i.isfile() else None)
     return out.getvalue()
 

@@ -11,9 +11,16 @@ Needs `python3-cryptography`, and Caddy for HTTPS.
 | Data | /var/lib/ledger-prod | /var/lib/ledger-dev |
 | Service / user | ledger@prod / ledger-prod | ledger@dev / ledger-dev |
 
-- Work only in dev. `systemctl restart ledger@dev` after changing server.py; static files are live.
-- Versions: VERSION and BUILD in server.py; tags look like v0.1-build.3.
-- Release: commit, tag, `ledger-deploy TAG` (backs up the prod database to /var/backups/ledger, rolls back if unhealthy).
+## Working on Ledger
+1. Start a branch from `main`: `git switch -c short-name`. `main` always works.
+2. Make the change, with tests. `systemctl restart ledger@dev` after changing server.py; static files are live.
+3. Run `python3 -m unittest discover -s tests`.
+4. Raise BUILD in server.py, add it to CHANGELOG.md, and commit. This is the build to review.
+5. Once approved: `git switch main`, `git merge --no-ff short-name`, `git tag v0.1-build.N`.
+6. To release: `ledger-deploy --check TAG`, then `ledger-deploy TAG`. It refuses tags that aren't on `main` or fail their tests, backs up the production database to /var/backups/ledger, and rolls back if unhealthy.
+
+Released versions get a plain tag too: v0.1.1 for fixes, v0.2 for features. Ideas and known gaps are in TODO.md.
+
 - Schema changes: append to MIGRATIONS in server.py.
 - Reset dev: `systemctl stop ledger@dev; rm /var/lib/ledger-dev/ledger.db*; systemctl start ledger@dev`
 
