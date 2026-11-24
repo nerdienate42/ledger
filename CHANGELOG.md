@@ -2,7 +2,13 @@
 
 Newest first. Every build is a git tag; "released" means it went to production.
 
-## v0.3 (build 10, in progress)
+## v0.3 (build 11, in progress)
+- Receipt progress: a live bar with stages and time left, on every page.
+- Receipts can be entered by hand, item by item, without AI.
+- Photos are kept 14 days after scanning, saved or not; the items are kept for good.
+- Smaller photos, so reading is faster.
+
+## v0.3 (build 10)
 - Receipt scanning with your own Ollama server: photograph a receipt, review its items, and have them split between categories. Choices are remembered.
 
 ## v0.3 (build 9)

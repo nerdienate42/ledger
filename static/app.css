@@ -243,3 +243,13 @@ dialog.wide{max-width:620px}
 .l2{display:flex;gap:8px;align-items:center;padding-right:8px}.l2 select{flex:1}
 .l1 input,.l2 select{min-height:44px}
 .extra{grid-template-columns:minmax(0,1fr) 110px;align-items:center}.extra input{text-align:right}
+
+/* receipt progress */
+.prog{display:grid;gap:6px;margin-top:6px}.row .prog .meter{margin:0}
+.meter.work i{transition:width .8s linear;background-image:linear-gradient(90deg,transparent,rgb(255 255 255/.35),transparent);background-size:200% 100%;animation:sweep 1.8s linear infinite}
+@keyframes sweep{from{background-position:200% 0}to{background-position:-200% 0}}
+.ring{width:22px;height:22px;border-radius:50%;background:conic-gradient(var(--accent) calc(var(--p)*1%),var(--track) 0);-webkit-mask:radial-gradient(circle,transparent 7px,#000 7.5px);mask:radial-gradient(circle,transparent 7px,#000 7.5px);flex:none}
+#pill{position:fixed;z-index:4;right:24px;bottom:24px;display:flex;align-items:center;gap:10px;min-height:46px;padding:0 18px 0 14px;border-radius:23px;background:var(--card);border:1px solid var(--line);box-shadow:0 4px 16px rgb(0 0 0/.14);font-weight:550;font-variant-numeric:tabular-nums}
+#pill:hover{background:var(--hover)}
+@media(max-width:640px){#pill{right:16px;bottom:calc(88px + env(safe-area-inset-bottom))}}
+@media(prefers-reduced-motion:reduce){.meter.work i{animation:none}}

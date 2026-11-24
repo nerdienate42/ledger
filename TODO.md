@@ -28,4 +28,3 @@
 ## Ideas
 - Basic receipt reading without AI (Tesseract), so scanning works for people without Ollama
 - One-command install (Docker Compose) with an optional Ollama service
-- Keep receipt photos, as an option
