@@ -61,7 +61,7 @@ class Client:
         return r, data
 
     def __call__(self, method, path, body=None):
-        r, data = self.raw(method, "/api/" + path, json.dumps(body or {}))
+        r, data = self.raw(method, "/api/" + path, None if method == "GET" else json.dumps(body or {}))
         if r.getheader("Set-Cookie"):
             self.set_cookie = r.getheader("Set-Cookie")
             self.cookie = self.set_cookie.split(";")[0]
@@ -424,6 +424,34 @@ class Connections(Base):
         self.assertEqual(c.raw("GET", "/../server.py")[0].status, 401)  # not served; unknown paths need a sign-in
         r, _ = c.raw("GET", "/")
         self.assertIn("default-src 'self'", r.getheader("Content-Security-Policy"))
+
+    def raw_responses(self, data):
+        s = socket.create_connection(("127.0.0.1", self.port))
+        s.settimeout(5)
+        s.sendall(data)
+        got = b""
+        try:
+            while x := s.recv(65536):
+                got += x
+        except TimeoutError:
+            pass
+        s.close()
+        return got
+
+    def test_hidden_second_requests_are_ignored(self):
+        hidden = b"GET /api/health HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        for head in (b"POST /api/login HTTP/1.1\r\nHost: localhost\r\nX-Ledger: 1\r\nTransfer-Encoding: chunked\r\n\r\n",
+                     b"GET /api/health HTTP/1.1\r\nHost: localhost\r\nContent-Length: %d\r\n\r\n" % len(hidden),
+                     b"POST /api/login HTTP/1.1\r\nHost: localhost\r\nX-Ledger: 1\r\nContent-Length: 1_0\r\n\r\n",
+                     b"POST /api/login HTTP/1.1\r\nHost: localhost\r\nContent-Length: %d\r\n\r\n" % len(hidden),
+                     b"PATCH /api/login HTTP/1.1\r\nHost: localhost\r\nContent-Length: %d\r\n\r\n" % len(hidden)):
+            got = self.raw_responses(head + hidden)
+            self.assertEqual(got.count(b"HTTP/1."), 1, head)
+        # ordinary requests still share a connection
+        ok = b"GET /api/health HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        bad = b"POST /api/login HTTP/1.1\r\nHost: localhost\r\nX-Ledger: 1\r\nContent-Length: 2\r\n\r\n{}"
+        got = self.raw_responses(ok + bad + ok.replace(b"\r\n\r\n", b"\r\nConnection: close\r\n\r\n"))
+        self.assertEqual(got.count(b"HTTP/1."), 3)
 
     def test_source_is_offered(self):
         r, data = Client(self.port).raw("GET", "/source.tar.gz")
@@ -1291,6 +1319,22 @@ class Backups(Base):
             finally:
                 p.terminate()
                 p.wait()
+
+
+class Limits(Base):
+    def test_own_sign_in_does_not_reset_guessing(self):
+        self.register("pal")
+        c = Client(self.port)
+        codes = []
+        for i in range(30):
+            codes.append(c.login(f"victim{i}", "x" * 12)[0])
+            c.login("pal")
+        self.assertEqual(codes[0], 403)
+        self.assertIn(429, codes)
+
+    def test_many_good_sign_ins_are_fine(self):
+        self.register("quin")
+        self.assertEqual({Client(self.port).login("quin")[0] for _ in range(30)}, {200})
 
 
 class Upgrades(unittest.TestCase):

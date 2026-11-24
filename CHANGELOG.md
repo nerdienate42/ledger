@@ -4,6 +4,7 @@ Newest first. Every build is a git tag; "released" means it went to production.
 
 ## v0.3 (build 15)
 - Payment accounts: track which card, bank account or cash each purchase used. Scanned receipts can file themselves by a card's last 4 digits.
+- Security and reliability fixes from a full review: hidden second requests are refused, searches no longer appear in system logs, sign-in guessing limits are stricter, and simultaneous receipt changes are safe.
 - Statistics: purchases by category, store, item and day, with comparisons, and spending on each account.
 
 ## v0.3 (build 14)

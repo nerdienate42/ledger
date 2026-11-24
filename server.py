@@ -386,9 +386,15 @@ class Limiter:
                 self.d[key] = (1 if now - at > 3600 else n + 1, now)
 
     def clear(self, *keys):
+        """After a success: forget that name's attempts, but only this one for the address, so
+        signing in to your own account doesn't buy fresh guesses at other people's."""
         with self.lock:
             for key, _ in keys:
-                self.d.pop(key, None)
+                n, at = self.d.get(key, (0, 0))
+                if len(key) > 1 or n <= 1:
+                    self.d.pop(key, None)
+                else:
+                    self.d[key] = (n - 1, at)
 
 
 LIMIT = Limiter()
@@ -510,7 +516,8 @@ def reset_password(c, uid):
     temp = new_recovery()[:19]
     salt, wrapped = wrap(temp, uid, "password", r["open_key"])
     with writing(c):
-        c.execute("UPDATE users SET salt=?,wrapped=? WHERE id=?", (salt, wrapped, uid))
+        if not c.execute("UPDATE users SET salt=?,wrapped=? WHERE id=? AND open_key IS NOT NULL", (salt, wrapped, uid)).rowcount:
+            raise Bad("That account has just been encrypted.")
         c.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
     return temp
 
@@ -1325,11 +1332,12 @@ def route_receipts(h, c, u, bd, method, path, b, today):
     if (method, what) == ("POST", "scan"):
         if not config:
             raise Bad("Receipt scanning isn't set up on this server.")
-        if r["status"] == "saved":
-            raise Bad("That receipt is already saved.")
-        if not c.execute("SELECT 1 FROM receipt_images WHERE receipt_id=?", (id_,)).fetchone():
-            raise Bad("The photo has been erased.")
         with writing(c):
+            r, x = receipt_row(c, bd, id_)
+            if r["status"] == "saved":
+                raise Bad("That receipt is already saved.")
+            if not c.execute("SELECT 1 FROM receipt_images WHERE receipt_id=?", (id_,)).fetchone():
+                raise Bad("The photo has been erased.")
             put_receipt(c, bd, id_, "reading", about_of(x))
         start_scan(bd, id_, config, today, about_of(x))
         return {"ok": True}
@@ -1339,6 +1347,7 @@ def route_receipts(h, c, u, bd, method, path, b, today):
         return {"ok": True}
     if (method, what) == ("DELETE", None):
         with writing(c):
+            r, x = receipt_row(c, bd, id_)  # again, now nobody else can be changing it
             with SCAN_LOCK:
                 if id_ in SCANNING:
                     SCANNING[id_]["cancel"] = True
@@ -1683,6 +1692,9 @@ class Handler(BaseHTTPRequestHandler):
     timeout = 60
     set_token = None
 
+    def log_message(self, *args):
+        """No request log: addresses would record searches and who uses what, in the clear."""
+
     def ip(self):  # Only Caddy on this machine can reach us; it sets X-Forwarded-For.
         hops = [x.strip() for x in self.headers.get("X-Forwarded-For", self.client_address[0]).split(",")]
         return hops[-2] if len(hops) > 1 and hops[-1] == PROXY_IP else hops[-1]
@@ -1738,26 +1750,29 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def handle_any(self):
-        self.set_token = None
+        self.set_token, read = None, False
         path, _, qs = self.path.partition("?")
         try:
-            body = {}
+            body, n = {}, self.headers.get("Content-Length") or "0"
+            # An unread body would be taken for the next request, perhaps another person's, on this shared connection.
+            if self.headers.get("Transfer-Encoding") or not re.fullmatch(r"[0-9]{1,9}", n) or (self.command == "GET" and int(n)):
+                raise Bad("Request refused.", 400)
             if self.command != "GET":
                 # A custom header forces a CORS preflight, which is never granted: blocks CSRF.
-                n = self.headers.get("Content-Length") or "0"
                 limit = 30000
                 if (self.command, path) == ("POST", "/api/receipts"):  # large uploads only from someone signed in
                     with closing(connect()) as c:
                         limit = MAX_UPLOAD if session_user(self, c) else 0
-                if self.headers.get("X-Ledger") != "1" or not n.isdigit() or int(n) > limit:
-                    self.close_connection = True
+                if self.headers.get("X-Ledger") != "1" or int(n) > limit:
                     raise Bad("Request refused.", 403)
+                raw = self.rfile.read(int(n))
                 try:
-                    body = json.loads(self.rfile.read(int(n)) or b"{}")
+                    body = json.loads(raw or b"{}")
                 except ValueError:
                     raise Bad("Invalid request.")
                 if not isinstance(body, dict):
                     raise Bad("Invalid request.")
+            read = True
             if not self.host_ok():
                 raise Bad("Unknown host name. Add it to LEDGER_HOSTS.", 403)
             with closing(connect()) as c:
@@ -1776,12 +1791,14 @@ class Handler(BaseHTTPRequestHandler):
             code = 200
         except Bad as e:
             out, code = {"error": str(e)}, e.code
+            self.close_connection = not read
         except (BrokenPipeError, ConnectionResetError, TimeoutError):
             self.close_connection = True
             return
         except Exception as e:
-            self.log_error("%r", e)
+            print("Request failed:", repr(e), file=sys.stderr, flush=True)
             out, code = {"error": "Something went wrong on the server."}, 500
+            self.close_connection = True
         self.send(code, json.dumps(out).encode())
 
     do_GET = do_POST = do_PUT = do_DELETE = handle_any
