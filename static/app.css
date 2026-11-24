@@ -166,3 +166,4 @@ dialog[open]{animation:in .16s ease-out}
 .check:has(.hint){align-items:flex-start}.hint{display:block;margin-top:2px;font-size:13px}
 a{color:var(--accent)}a.btn{color:#fff;text-decoration:none}
 .setrow>span>.mini{margin-left:4px}
+.notice.card.pad{display:flex;justify-content:space-between;align-items:center;padding:8px 20px;margin-bottom:16px;border-color:var(--over)}

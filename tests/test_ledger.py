@@ -28,6 +28,7 @@ def start(db, **env):
     p = subprocess.Popen([sys.executable, str(ROOT / "server.py")], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          env={**os.environ, "LEDGER_ENV": "dev", "LEDGER_PORT": str(port), "LEDGER_DB": db,
                               "LEDGER_HTTPS_PORT": "443", "LEDGER_DOMAIN": "", "LEDGER_PROXY_IP": "",
+                              "LEDGER_BACKUP_DIR": "", "LEDGER_BACKUP_DAYS": "",
                               "PYTHONDONTWRITEBYTECODE": "1", **env})
     for _ in range(100):
         if p.poll() is not None:
@@ -367,6 +368,100 @@ class Connections(Base):
         self.status(plain.month(), 401)  # the old plain session was revoked
 
 
+class Backups(Base):
+    def cli(self, *args):
+        return subprocess.run([sys.executable, str(ROOT / "server.py"), "restore", *args], capture_output=True, text=True,
+                              env={**os.environ, "LEDGER_DB": self.path, "PYTHONDONTWRITEBYTECODE": "1"})
+
+    def files(self):
+        return sorted(os.listdir(self.tmp.name + "/backups"))
+
+    def restart(self):
+        type(self).proc, type(self).port = start(self.path)
+        self.admin.port = self.port
+
+    def wait_for(self, test):
+        for _ in range(50):
+            if test():
+                return
+            time.sleep(.1)
+        self.fail("timed out")
+
+    def test_daily_backup_pruning_and_restore(self):
+        a, folder = self.admin, Path(self.tmp.name, "backups")
+        u = self.register("bea")
+        self.status(u("POST", "backup"), 403)
+        self.status(u("GET", "backup"), 403)
+        self.assertIsNone(u("GET", "state")[1]["backup"])
+
+        # made automatically on start when today's is missing; only our own expired files are removed
+        self.stop()
+        folder.mkdir(exist_ok=True)
+        keep = ["ledger-2020-01-01.db.txt", "ledger-notes.db", "photo.jpg"]
+        for n in keep + ["ledger-2020-01-01.db", "ledger-2020-01-02-101010-before-upgrade.db"]:
+            (folder / n).write_text("x")
+            os.utime(folder / n, (1e9, 1e9))
+        self.restart()
+        today = time.strftime("ledger-%Y-%m-%d.db")
+        self.wait_for(lambda: self.files() == sorted(keep + [today]))
+        self.assertEqual(os.stat(folder / today).st_mode & 0o777, 0o600)
+
+        # "back up now" refreshes today's copy
+        tx = self.spend(a, self.category(a))
+        s = self.status(a("POST", "backup"), 200)
+        self.assertEqual((s["count"], s["error"], s["stale"]), (1, None, False))
+
+        # lose data, then restore
+        self.status(a("DELETE", "transactions/" + tx), 200)
+        self.spend(a, self.category(a), note="after")
+        self.assertIn(today, self.cli().stdout)
+        self.stop()
+        bad = Path(self.tmp.name, "bad.db")
+        bad.write_text("not a database")
+        self.assertNotEqual(self.cli(str(bad)).returncode, 0)
+        done = self.cli(str(folder / today))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.restart()
+        self.status(a.month(), 401)  # signed out
+        self.status(a.login("anna"), 200)
+        self.assertEqual([t["id"] for t in a.month()[1]["transactions"]], [tx])
+        saved = [f for f in self.files() if "before-restore" in f]
+        self.assertEqual(len(saved), 1)
+
+        # and the restore itself can be undone
+        self.stop()
+        self.assertEqual(self.cli(str(folder / saved[0])).returncode, 0)
+        self.restart()
+        self.status(a.login("anna"), 200)
+        self.assertEqual([t["note"] for t in a.month()[1]["transactions"]], ["after"])
+
+    def test_failure_is_reported_and_keeps_old_backups(self):
+        with tempfile.TemporaryDirectory() as d:
+            blocked = d + "/file"
+            Path(blocked).write_text("in the way")
+            p, port = start(self.path.replace("test.db", "other.db"), LEDGER_BACKUP_DIR=blocked)
+            try:
+                c = Client(port)
+                self.status(c("POST", "register", {"username": "pat", "name": "Pat", "password": "pat-password-1"}), 200)
+                self.status(c("POST", "backup"), 500)
+                self.status(c.month(), 200)  # the app keeps working
+            finally:
+                p.terminate()
+                p.wait()
+
+    def test_can_be_turned_off(self):
+        with tempfile.TemporaryDirectory() as d:
+            p, port = start(d + "/x.db", LEDGER_BACKUP_DAYS="0")
+            try:
+                c = Client(port)
+                c("POST", "register", {"username": "pat", "name": "Pat", "password": "pat-password-1"})
+                self.assertEqual(c("GET", "state")[1]["backup"], {"on": False})
+                self.assertFalse(os.path.exists(d + "/backups"))
+            finally:
+                p.terminate()
+                p.wait()
+
+
 class Upgrades(unittest.TestCase):
     def old_db(self, d, with_data):
         """A v0.1 database."""
@@ -386,6 +481,7 @@ class Upgrades(unittest.TestCase):
             p, port = start(self.old_db(d, False))
             try:
                 self.assertTrue(Client(port)("GET", "state")[1]["first_run"])
+                self.assertIn("before-upgrade", os.listdir(d + "/backups")[0])
             finally:
                 p.terminate()
                 p.wait()

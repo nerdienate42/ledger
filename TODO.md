@@ -1,7 +1,8 @@
 # To do
 
 ## Before real data goes in
-- [ ] Daily backups, and a tested restore
+- [x] Daily backups, and a tested restore
+- [ ] A copy of the backups somewhere other than this server
 - [ ] Try it on a real phone, iPad and laptop
 - [ ] Release to production (the release script's web server step has never run for real)
 
@@ -11,7 +12,7 @@
 
 ## Before GitHub
 - [ ] Release only builds that have been tried in production first (see README); add a publish script that enforces it
-- [ ] Daily backups running before production is used for trials
+- [ ] Check daily backups are running in production before trials
 - [ ] Move this server's address out of ops/*.caddy, ops/Caddyfile and README.md
 - [ ] Install instructions for other people
 - [ ] Check the whole history for secrets; decide whether to publish it or start fresh
