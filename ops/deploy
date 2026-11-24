@@ -1,0 +1,29 @@
+#!/bin/bash
+# ledger-deploy <tag>: release a committed, tagged version from dev to prod.
+set -euo pipefail
+tag=${1:?usage: ledger-deploy <tag>}; B=/opt/ledger; rel=$B/releases/$tag; db=/var/lib/ledger-prod/ledger.db
+git -C $B/dev rev-parse -q --verify "refs/tags/$tag^{commit}" >/dev/null || { echo "No such tag: $tag"; exit 1; }
+if [ ! -d "$rel" ]; then
+  tmp=$(mktemp -d $B/releases/.tmp.XXXX); git -C $B/dev archive "$tag" | tar -x -C "$tmp"
+  echo "$tag" > "$tmp/VERSION"; chmod 755 "$tmp"; mv "$tmp" "$rel"
+fi
+old=$(readlink $B/prod || true); bak=""
+systemctl stop ledger@prod
+if [ -f $db ]; then
+  mkdir -p -m 700 /var/backups/ledger; bak=/var/backups/ledger/$(date +%Y%m%d-%H%M%S)-pre-$tag.db
+  python3 -I -c 'import sqlite3,sys;a=sqlite3.connect(sys.argv[1]);b=sqlite3.connect(sys.argv[2]);a.backup(b);b.close();a.close()' $db "$bak"
+  chown ledger-prod:ledger-prod $db*
+fi
+ln -sfn "$rel" $B/prod; systemctl start ledger@prod || true
+for i in {1..20}; do
+  if python3 -I -c 'import json,sys,urllib.request as u;sys.exit(json.load(u.urlopen("http://127.0.0.1:8080/api/health"))["version"]!=sys.argv[1])' "$tag" 2>/dev/null; then echo "Production is now $tag"; exit 0; fi
+  sleep .5
+done
+echo "Health check FAILED"
+systemctl stop ledger@prod
+if [ -n "$old" ]; then
+  ln -sfn "$old" $B/prod
+  if [ -n "$bak" ]; then rm -f $db-wal $db-shm; cp "$bak" $db; chown ledger-prod:ledger-prod $db; fi
+  systemctl start ledger@prod; echo "Rolled back to $(basename "$old")"
+fi
+exit 1

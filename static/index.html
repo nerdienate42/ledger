@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Ledger</title>
+<meta name="theme-color" content="#f6f7f6" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#121514" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="/icon.svg"><link rel="manifest" href="/manifest.json">
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<header>
+  <span id="brand">Ledger</span>
+  <button id="prev" class="round" aria-label="Previous month">‹</button>
+  <h1 id="month"></h1>
+  <button id="next" class="round" aria-label="Next month">›</button>
+  <span id="env" hidden>DEV</span>
+</header>
+<main id="view" aria-live="polite"></main>
+<nav aria-label="Main">
+  <button data-tab="overview"><svg viewBox="0 0 24 24"><path d="M4 11l8-7 8 7v9h-5v-6H9v6H4z"/></svg>Overview</button>
+  <button id="add" aria-label="Add transaction">+</button>
+  <button data-tab="activity"><svg viewBox="0 0 24 24"><path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"/></svg>Activity</button>
+</nav>
+<dialog id="sheet"></dialog>
+<div id="toast" role="status"></div>
+<script src="/app.js"></script>
+</body>
+</html>

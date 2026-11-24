@@ -1,0 +1,17 @@
+[Unit]
+Description=Ledger (%i)
+After=network.target
+[Service]
+User=ledger-%i
+Group=ledger-%i
+StateDirectory=ledger-%i
+StateDirectoryMode=0700
+UMask=0077
+Environment=LEDGER_ENV=%i LEDGER_DB=/var/lib/ledger-%i/ledger.db PYTHONDONTWRITEBYTECODE=1
+EnvironmentFile=/etc/ledger/%i.env
+WorkingDirectory=/opt/ledger/%i
+ExecStart=/usr/bin/python3 /opt/ledger/%i/server.py
+Restart=on-failure
+NoNewPrivileges=yes
+[Install]
+WantedBy=multi-user.target
