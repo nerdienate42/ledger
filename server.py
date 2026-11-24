@@ -44,7 +44,7 @@ HOSTS = set(os.environ.get("LEDGER_HOSTS", "localhost,ledger,ledger.local,ledger
 HTTPS_PORT = os.environ.get("LEDGER_HTTPS_PORT", "443")
 PROXY_IP = os.environ.get("LEDGER_PROXY_IP", "")  # an outer reverse proxy, if any
 HOSTS |= {h for h in re.split(r"[ ,]+", os.environ.get("LEDGER_DOMAIN", "").lower()) if h}
-VERSION, BUILD = "0.3", 13  # bump BUILD for every build handed over for review
+VERSION, BUILD = "0.3", 14  # bump BUILD for every build handed over for review
 SESSION_DAYS = 30
 INVITE_DAYS = 7
 TRASH_DAYS = 30
@@ -1202,6 +1202,30 @@ def route_receipts(h, c, u, bd, method, path, b, today):
     raise Bad("Not found.", 404)
 
 
+PULLS, PULL_LOCK = {}, threading.Lock()  # (url, model) -> progress
+
+
+def pull_job(key):
+    def progress(status, n, of):
+        with PULL_LOCK:
+            p = PULLS[key]
+            if p["cancel"]:
+                raise receipts.Cancelled
+            p.update(status=status, n=n, of=of)
+    state, error = "done", ""
+    try:
+        receipts.pull(*key, progress)
+    except receipts.Cancelled:
+        state = "cancelled"
+    except receipts.ScanError as e:
+        state, error = "failed", str(e)
+    except Exception as e:
+        print("Model download failed:", repr(e), file=sys.stderr, flush=True)
+        state, error = "failed", "Something went wrong."
+    with PULL_LOCK:
+        PULLS[key].update(state=state, error=error)
+
+
 def route_scanning(c, method, path, b):
     """Administrator only: where Ollama is and which models to use."""
     try:
@@ -1209,7 +1233,26 @@ def route_scanning(c, method, path, b):
             return {"url": "", "model": "", "text_model": "", "check_model": "", **(scan_config(c) or {})}
         if (method, path) == ("POST", "/api/scanning/models"):
             url = receipts.clean_url(b.get("url"))
-            return {"url": url, "models": receipts.models(url)}
+            return {"url": url, "models": receipts.models(url), "recommended": receipts.RECOMMENDED}
+        if (method, path) == ("GET", "/api/scanning/pulls"):
+            with PULL_LOCK:
+                return {"pulls": [{"url": u, "model": m, **p} for (u, m), p in PULLS.items() if p["state"] != "cancelled"]}
+        if (method, path) in (("POST", "/api/scanning/pull"), ("POST", "/api/scanning/pull/cancel")):
+            key = (receipts.clean_url(b.get("url")), receipts.clean_model(b.get("model")))
+            with PULL_LOCK:
+                p = PULLS.get(key)
+                running = bool(p and p["state"] == "running")
+                if path.endswith("cancel"):
+                    if running:
+                        p["cancel"] = True
+                    elif p:
+                        PULLS.pop(key)
+                elif not running:
+                    if sum(x["state"] == "running" for x in PULLS.values()) >= 3:
+                        raise Bad("Wait for the current downloads to finish.")
+                    PULLS[key] = {"state": "running", "status": "", "n": 0, "of": 0, "error": "", "cancel": False}
+                    threading.Thread(target=pull_job, args=(key,), daemon=True).start()
+            return {"ok": True}
         if (method, path) == ("PUT", "/api/scanning"):
             if not b.get("url"):
                 with writing(c):

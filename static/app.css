@@ -256,3 +256,6 @@ dialog.wide{max-width:620px}
 
 @media(max-width:640px){.pick:has(#pump) .scanbtn{flex-direction:column;gap:4px;padding:8px 4px;font-size:13px;min-height:64px}}
 .l2{flex-wrap:wrap}.l2 select{min-width:180px}
+
+form.drop{outline:2px dashed var(--accent);outline-offset:10px;border-radius:8px}
+#pulls{display:grid;gap:10px}.pullrow{display:grid;gap:4px}#installs h3{margin:6px 0 0;color:var(--ink);font-weight:600;font-size:15px}

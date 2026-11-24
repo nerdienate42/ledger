@@ -2,7 +2,11 @@
 
 Newest first. Every build is a git tag; "released" means it went to production.
 
-## v0.3 (build 13, in progress)
+## v0.3 (build 14, in progress)
+- Install models on your Ollama server from Settings, with progress.
+- Upload an image of a receipt or pump, or drag and paste one on a computer.
+
+## v0.3 (build 13)
 - Gas pumps: photograph the display to add the purchase. The sale, gallons and price check each other.
 - Optional second opinion on receipt categories: you're asked when two models disagree.
 - Clear messages when a chosen model is no longer on the Ollama server.

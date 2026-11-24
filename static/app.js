@@ -23,6 +23,7 @@ const amount = (s, what) => { const c = toCents(s); if (Number.isNaN(c)) throw E
 const P = {
   overview: '<path d="M4 11l8-7 8 7v9h-5v-6H9v6H4z"/>', activity: '<path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"/>',
   settings: '<path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/>',
+  upload: '<path d="M12 16V5M7.5 9.5L12 5l4.5 4.5M5 19h14"/>',
   camera: '<path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/>',
   trends: '<path d="M5 20V11M12 20V4M19 20v-6"/>', search: '<circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/>', filter: '<path d="M4 6h16M7 12h10M10 18h4"/>',
   plus: '<path d="M12 5v14M5 12h14"/>', left: '<path d="M14 6l-6 6 6 6"/>', right: '<path d="M10 6l6 6-6 6"/>', x: '<path d="M6 6l12 12M18 6L6 18"/>',
@@ -415,7 +416,7 @@ const MAX_PHOTOS = 4;
 async function shrink(file) {
   // Re-encoding keeps uploads small and drops location data from the photo.
   let img;
-  try { img = await createImageBitmap(file); } catch { throw Error("That file isn't a photo this browser can read."); }
+  try { img = await createImageBitmap(file); } catch { throw Error(/heic|heif/i.test(file.type + file.name) ? "This browser can't read HEIC photos. Use Safari, or save it as a JPEG first." : "That file isn't an image this browser can read."); }
   const k = Math.min(1, 1100 / Math.min(img.width, img.height), 3600 / Math.max(img.width, img.height));
   const c = document.createElement('canvas');
   c.width = Math.round(img.width * k); c.height = Math.round(img.height * k);
@@ -426,8 +427,8 @@ function scanSheet(kind = '') {
   let taken = '';
   const shots = [], pump = kind === 'pump', most = pump ? 1 : MAX_PHOTOS, touch = matchMedia('(pointer:coarse)').matches;
   const f = sheet(pump ? 'Scan a gas pump' : 'Scan a receipt', `<p class="sub">${pump ? 'After fueling, fill the photo with the sale, gallons and price. Tilt to avoid glare.' : 'Lay it flat in good light and get the whole receipt in. For a long one, add photos from top to bottom.'}</p>
-    <div class="shots"></div>
-    <div class="pick">${touch ? `<label class="ghost">${icon('camera')} Take photo<input type="file" accept="image/*" capture="environment" hidden></label>` : ''}<label class="ghost">Choose photo<input type="file" accept="image/*" ${pump ? '' : 'multiple'} hidden></label></div>`, {
+    <div class="shots"></div>${touch ? '' : '<p class="sub">You can also drag an image here or paste one.</p>'}
+    <div class="pick">${touch ? `<label class="ghost">${icon('camera')} Take photo<input type="file" accept="image/*" capture="environment" hidden></label>` : ''}<label class="ghost">${icon('upload')} Upload image<input type="file" accept="image/*" ${pump ? '' : 'multiple'} hidden></label></div>`, {
     label: 'Scan',
     save: async () => {
       if (!shots.length) throw Error('Add a photo first.');
@@ -445,12 +446,19 @@ function scanSheet(kind = '') {
     }));
     $('.pick', f).hidden = shots.length >= most;
   };
-  $$('input[type=file]', f).forEach(i => i.onchange = async () => {
+  const addFiles = async files => {
+    if (!files.length) return;
     $('.err', f).textContent = '';
-    try { for (const x of [...i.files].slice(0, most - shots.length)) { shots.push(await shrink(x)); taken = iso(new Date(x.lastModified)); } }
+    try { for (const x of [...files].slice(0, most - shots.length)) { shots.push(await shrink(x)); taken = iso(new Date(x.lastModified)); } }
     catch (e) { $('.err', f).textContent = e.message; }
-    i.value = ''; draw();
-  });
+    draw();
+  };
+  $$('input[type=file]', f).forEach(i => i.onchange = async () => { await addFiles([...i.files]); i.value = ''; });
+  f.ondragover = e => { e.preventDefault(); f.classList.add('drop'); };
+  f.ondragleave = e => { if (!f.contains(e.relatedTarget)) f.classList.remove('drop'); };
+  f.ondrop = e => { e.preventDefault(); f.classList.remove('drop'); addFiles([...e.dataTransfer.files]); };
+  const paste = e => { if (!f.isConnected) return document.removeEventListener('paste', paste); addFiles([...e.clipboardData.files]); };
+  document.addEventListener('paste', paste);
 }
 function receiptCard() {
   if (!data.receipts.length) return '';
@@ -504,8 +512,9 @@ async function openReceipt(id) {
   const photos = n => Array.from({length: n}, (_, i) => `<img src="/api/receipts/${id}/image/${i}${bid ? '?b=' + bid : ''}" alt="Receipt photo ${i + 1}" loading="lazy">`).join('');
   if (x.status === 'reading') return sheet('Reading receipt', `<div class="prog" data-progress="${id}">${bar(x.progress)}<span class="sub">${progressText(x.progress)}</span></div><p class="sub">You can close this and carry on. Ledger will tell you when it's ready.</p><details><summary>Show photo</summary><div class="photos">${photos(x.images)}</div></details>`, {del, delLabel: 'Discard', undo: `restore/receipts/${id}`});
   if (x.status === 'failed') {
-    sheet("Couldn't read receipt", `<p class="err">${esc(x.error)}</p><button type="button" class="ghost" id="byhand">Enter it by hand</button><div class="photos">${photos(x.images)}</div>`, {
+    sheet("Couldn't read receipt", `<p class="err">${esc(x.error)}</p>${S.user.is_admin && /Ollama server any more/.test(x.error) ? '<button type="button" class="ghost" id="fixmodel">Install or change models</button>' : ''}<button type="button" class="ghost" id="byhand">Enter it by hand</button><div class="photos">${photos(x.images)}</div>`, {
     label: 'Try again', done: 'Reading again', save: async () => { await api('POST', `receipts/${id}/scan`, {}); }, del, delLabel: 'Discard', undo: `restore/receipts/${id}`});
+    if ($('#fixmodel')) $('#fixmodel').onclick = scanningSheet;
     $('#byhand').onclick = () => reviewReceipt({...blankReceipt(), status: 'failed', images: x.images, ...(x.kind === 'pump' ? {kind: 'pump', date: x.taken, items: [{k: -1, name: 'Fuel', amount_cents: 0, category_id: null}]} : {})}, id, b0, photos, del);
     return;
   }
@@ -598,29 +607,69 @@ async function scanningSheet() {
   try { v = await api('GET', 'scanning'); } catch (e) { return toast(e.message); }
   const f = sheet('Receipt scanning', `<p class="sub">Uses AI models on your own Ollama server. Receipt photos and your category names are sent there and nowhere else.</p>
     <label>Ollama address<span class="inline"><input name="url" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="http://192.168.1.50:11434" value="${esc(v.url)}"><button type="button" class="ghost" id="connect">Connect</button></span></label>
-    <div id="models" class="stack" hidden><label>Reads the photo<select name="model"></select></label><label>Chooses categories<select name="text_model"></select></label><label>Second opinion on categories<select name="check_model"></select></label><p class="sub" id="mnote"></p></div>`, {
+    <div id="models" class="stack" hidden><label>Reads the photo<select name="model"></select></label><label>Chooses categories<select name="text_model"></select></label><label>Second opinion on categories<select name="check_model"></select></label><p class="sub" id="mnote"></p></div>
+    <div id="installs" class="stack" hidden><h3>Install models</h3><div id="pulls"></div><div class="inline"><input id="other" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="120" placeholder="Another model, like qwen3.5:4b" aria-label="Another model to install"><button type="button" class="ghost" id="pullother">Install</button></div><p class="sub">Your Ollama server downloads these from the internet, several gigabytes each. You can close this while it works.</p></div>`, {
     save: async fd => {
       if ($('#models').hidden) throw Error('Connect first.');
       if (!fd.get('model')) throw Error('Choose a model that can read photos.');
       await api('PUT', 'scanning', {url: fd.get('url'), model: fd.get('model'), text_model: fd.get('text_model'), check_model: fd.get('check_model')}); S = await api('GET', 'state');
     },
     del: v.url && (async () => { await api('PUT', 'scanning', {url: ''}); S = await api('GET', 'state'); }), delLabel: 'Turn off scanning', doneDel: 'Turned off'});
-  const connect = async () => {
+  // Installing: recommended models, any chosen one that's missing, and anything in progress.
+  let server = null, pulls = [];
+  const gb = n => (n / 1e9).toFixed(1);
+  const drawPulls = () => {
+    if (!f.isConnected || !server) return;
+    const has = n => server.models.some(m => m.name === n), mine = pulls.filter(p => p.url === server.url);
+    const names = [...new Set([...server.recommended.map(m => m.name), ...[v.model, v.text_model, v.check_model].filter(n => n && !has(n)), ...mine.map(p => p.model)])];
+    $('#pulls').innerHTML = names.map(n => {
+      const rec = server.recommended.find(m => m.name === n), p = mine.find(x => x.model === n), run = p?.state === 'running';
+      const pct = p?.of ? Math.floor(100 * p.n / p.of) : 0;
+      const note = run ? (p.of && p.n < p.of ? `${gb(p.n)} of ${gb(p.of)} GB` : p.of ? 'Finishing…' : 'Starting…') : p?.state === 'failed' ? `<span class="err">${esc(p.error)}</span>` : rec ? `${rec.use} · ${rec.gb} GB` : '';
+      return `<div class="pullrow"><div class="setrow"><span class="grow"><span class="name">${esc(n)}</span>${rec ? ' <span class="sub">recommended</span>' : ''}</span>${run ? `<button type="button" class="mini danger" data-stop="${esc(n)}">Stop</button>` : has(n) ? '<span class="sub">✓ Installed</span>' : `<button type="button" class="mini" data-pull="${esc(n)}">${p?.state === 'failed' ? 'Try again' : 'Install'}</button>`}</div>${run ? `<div class="meter work" role="progressbar" aria-label="Installing ${esc(n)}" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100"><i style="width:${pct}%"></i></div>` : ''}<span class="sub">${note}</span></div>`;
+    }).join('');
+  };
+  const watch = async () => {
+    clearTimeout(watch.t);
+    if (!f.isConnected) return;
+    const was = pulls.filter(p => p.state === 'running').map(p => p.model);
+    try { pulls = (await api('GET', 'scanning/pulls')).pulls; } catch { return; }
+    if (!f.isConnected) return;
+    if (pulls.some(p => p.state === 'done' && was.includes(p.model))) { toast('Model installed'); return connect(true); }
+    drawPulls();
+    if (pulls.some(p => p.state === 'running')) watch.t = setTimeout(watch, 1500);
+  };
+  const pull = async (model, path = 'pull') => {
+    $('.err', f).textContent = '';
+    try { await api('POST', 'scanning/' + path, {url: server.url, model}); await watch(); } catch (e) { $('.err', f).textContent = e.message; }
+  };
+  $('#pulls').onclick = e => { const D = e.target.dataset; if (D.pull) pull(D.pull); if (D.stop) pull(D.stop, 'pull/cancel').then(() => setTimeout(watch, 800)); };
+  $('#pullother').onclick = () => { const n = $('#other').value.trim(); if (n) { $('#other').value = ''; pull(n); } };
+  $('#other').onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); $('#pullother').click(); } };
+  const connect = async keep => {
+    if (keep === true) v = {...v, model: f.elements.model.value || v.model, text_model: f.elements.text_model.value, check_model: f.elements.check_model.value};
     const b = $('#connect'); b.disabled = true; $('.err', f).textContent = '';
     try {
       const r = await api('POST', 'scanning/models', {url: f.elements.url.value}), eyes = r.models.filter(m => m.vision !== false);
       f.elements.url.value = r.url;
       const gone = cur => cur && !r.models.some(m => m.name === cur);
       const opts = (l, cur) => (gone(cur) ? `<option value="${esc(cur)}" selected>${esc(cur)} (not on the server)</option>` : '') + l.map(m => `<option ${m.name === cur ? 'selected' : ''}>${esc(m.name)}</option>`).join('');
+      // Start with the recommended models where they're installed.
+      if (!v.url && keep !== true) {
+        const pick = n => r.models.some(m => m.name === n) ? n : '';
+        v = {...v, model: pick('qwen3.5:9b'), text_model: pick('ministral-3:8b'), check_model: pick('ministral-3:8b') && pick('qwen3.5:9b')};
+      }
       f.elements.model.innerHTML = opts(eyes, v.model);
       f.elements.text_model.innerHTML = `<option value="">Same model</option>` + opts(r.models, v.text_model);
       f.elements.check_model.innerHTML = `<option value="">None (faster)</option>` + opts(r.models, v.check_model);
+      server = r;
       const missing = [...new Set([v.model, v.text_model, v.check_model].filter(gone))];
-      $('#mnote').textContent = missing.length ? `⚠ No longer on the server: ${missing.join(', ')}. Choose another.` : eyes.length ? 'Only models that can see photos are listed for reading. With a second opinion, you\'re asked about any item the two models disagree on.' : '⚠ None of the models there can read photos. Add a vision model in Ollama first.';
-      $('#models').hidden = false;
+      $('#mnote').textContent = missing.length ? `⚠ No longer on the server: ${missing.join(', ')}. Install ${missing.length > 1 ? 'them' : 'it'} below or choose another.` : eyes.length ? 'Only models that can see photos are listed for reading. With a second opinion, you\'re asked about any item the two models disagree on.' : '⚠ None of the models there can read photos. Install one below.';
+      $('#models').hidden = $('#installs').hidden = false;
+      drawPulls(); watch();
     } catch (e) { $('.err', f).textContent = e.message; } finally { b.disabled = false; }
   };
-  $('#connect').onclick = connect;
+  $('#connect').onclick = () => connect();
   if (v.url) connect();
 }
 
@@ -897,6 +946,6 @@ $('#app').addEventListener('submit', async e => {
   catch (x) { $('.err', e.target).textContent = x.message; }
 });
 $('#sheet').onclick = e => { if (e.target === e.currentTarget) e.currentTarget.close(); };
-$('#sheet').addEventListener('close', () => $('#sheet').innerHTML = '');  // don't leave passwords or codes in the page
+$('#sheet').addEventListener('close', () => { if (!$('#sheet').open) $('#sheet').innerHTML = ''; });  // don't leave passwords or codes in the page
 document.addEventListener('visibilitychange', () => { if (!document.hidden && S?.user && data && !$('#sheet').open && tab !== 'settings' && !document.activeElement?.closest('.searchbar,.filters')) load(); });
 boot();

@@ -627,7 +627,7 @@ class SearchAndTrends(Base):
 
 class FakeOllama(http.server.BaseHTTPRequestHandler):
     """Answers like Ollama. `reply` is a list of functions taking the request body."""
-    seen, reply, delay, drip = [], {}, 0, 0
+    seen, reply, delay, drip, pulling, hung_up = [], {}, 0, 0, [], False
 
     def log_message(self, *a):
         pass
@@ -644,6 +644,19 @@ class FakeOllama(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         b = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path == "/api/pull":
+            if b["model"] == "nope":
+                return self.answer({"error": "pull model manifest: file does not exist"}, 500)
+            self.send_response(200)
+            self.end_headers()
+            try:
+                for part in type(self).pulling:
+                    self.wfile.write(json.dumps(part).encode() + b"\n")
+                    self.wfile.flush()
+                    time.sleep(type(self).drip)
+            except (BrokenPipeError, ConnectionResetError):
+                type(self).hung_up = True
+            return
         if self.path == "/api/show":
             return self.answer({"capabilities": {"eyes:7b": ["completion", "vision"], "words:3b": ["completion"], "embed": ["embedding"]}[b["model"]]})
         type(self).seen.append(b)
@@ -928,6 +941,51 @@ class Receipts(Base):
         x = self.scan(u)[1]
         self.assertEqual(x["status"], "failed")
         self.assertIn("gone isn't on the Ollama server", x["error"])
+
+    def pulls(self, model, want, stop=lambda p: False):
+        for _ in range(200):
+            p = next((p for p in self.admin("GET", "scanning/pulls")[1]["pulls"] if p["model"] == model), None)
+            if (p["state"] if p else None) == want or (p and stop(p)):
+                return p
+            time.sleep(.03)
+        self.fail(f"never {want}: {p}")
+
+    def test_installing_models(self):
+        u = self.register("oz")
+        for method, path in (("GET", "pulls"), ("POST", "pull"), ("POST", "pull/cancel")):
+            self.status(u(method, "scanning/" + path, {"url": self.url, "model": "x"}), 403)
+        a = self.admin
+        self.assertIn("qwen3.5:9b", [m["name"] for m in a("POST", "scanning/models", {"url": self.url})[1]["recommended"]])
+        for bad in ("", "-x", "a b", "../x", "a;b", "x" * 130, 5):
+            self.status(a("POST", "scanning/pull", {"url": self.url, "model": bad}), 400)
+        layer = lambda d, n: {"status": "pulling " + d, "digest": d, "total": 100, "completed": n}
+        FakeOllama.pulling = [{"status": "pulling manifest"}, layer("a", 50), layer("a", 100), layer("b", 10), layer("b", 100), {"status": "success"}]
+        FakeOllama.drip = .1
+        self.status(a("POST", "scanning/pull", {"url": self.url, "model": "good:1b"}), 200)
+        p = self.pulls("good:1b", "", lambda p: p["of"] == 200)
+        self.assertGreaterEqual(p["n"], 110)
+        self.assertEqual(self.pulls("good:1b", "done")["n"], 200)
+        # cancelling hangs up on Ollama, and it can be started again
+        FakeOllama.pulling, FakeOllama.hung_up = [layer("a", i) for i in range(100)], False
+        self.status(a("POST", "scanning/pull", {"url": self.url, "model": "slow:1b"}), 200)
+        self.pulls("slow:1b", "", lambda p: p["n"] > 1)
+        self.status(a("POST", "scanning/pull/cancel", {"url": self.url, "model": "slow:1b"}), 200)
+        self.pulls("slow:1b", None)
+        for _ in range(50):
+            if FakeOllama.hung_up:
+                break
+            time.sleep(.1)
+        self.assertTrue(FakeOllama.hung_up)
+        FakeOllama.drip, FakeOllama.pulling = 0, [layer("a", 100), {"status": "success"}]
+        self.status(a("POST", "scanning/pull", {"url": self.url, "model": "slow:1b"}), 200)
+        self.pulls("slow:1b", "done")
+        # failures: refused, reported midway, cut short
+        self.status(a("POST", "scanning/pull", {"url": self.url, "model": "nope"}), 200)
+        self.assertIn("file does not exist", self.pulls("nope", "failed")["error"])
+        for n, parts in enumerate(([layer("a", 1), {"error": "no space left on device"}], [layer("a", 1)])):
+            FakeOllama.pulling = parts
+            self.status(a("POST", "scanning/pull", {"url": self.url, "model": f"bad{n}"}), 200)
+            self.assertIn(("no space", "stopped early")[n], self.pulls(f"bad{n}", "failed")["error"])
 
     def pump(self, u, taken="", **kw):
         FakeOllama.reply["pump"] = lambda b: {"station": "", "total": 47.83, "quantity": 14.498, "unit": "gallons", "prices": [3.299], "grade": "87", **kw}

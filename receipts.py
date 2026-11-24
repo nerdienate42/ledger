@@ -59,7 +59,7 @@ def call(url, path, body=None, timeout=TIMEOUT, on_text=None):
         except (ValueError, AttributeError):
             msg = ""
         if e.code == 404 and body and "model" in body:
-            raise ScanError(f"The model {body['model']} isn't on the Ollama server any more. The administrator can choose another in Settings.")
+            raise ScanError(f"The model {body['model']} isn't on the Ollama server any more. The administrator can install it or choose another in Settings.")
         raise ScanError(f"Ollama said: {msg or 'error ' + str(e.code)}")
     except (OSError, ValueError) as e:
         why = "it took too long" if isinstance(e, TimeoutError) or "timed out" in str(e) else "check the address and that it accepts connections from this server"
@@ -101,6 +101,45 @@ def models(url):
         out.append({"name": name, "vision": None if not isinstance(caps, list) else "vision" in caps,
                     "chat": not isinstance(caps, list) or "completion" in caps})
     return [m for m in out if m["chat"]]
+
+
+# What worked best in our tests, for people starting with no models.
+RECOMMENDED = [{"name": "qwen3.5:9b", "gb": 6.6, "use": "Reads photos; second opinion"},
+               {"name": "ministral-3:8b", "gb": 6.0, "use": "Chooses categories"}]
+
+
+def clean_model(v):
+    v = v.strip() if isinstance(v, str) else ""
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,119}", v) or ".." in v or "//" in v:
+        raise ScanError("Enter a model's name as Ollama lists it, like qwen3.5:9b.")
+    return v
+
+
+def pull(url, model, on_progress):
+    """Ask Ollama to download a model. on_progress(status, done, total) may raise Cancelled; Ollama keeps what it
+    has, so a later attempt carries on from there."""
+    req = urllib.request.Request(url + "/api/pull", json.dumps({"model": model, "stream": True}).encode(), {"Content-Type": "application/json"})
+    layers, finished = {}, False
+    try:
+        with OPENER.open(req, timeout=TIMEOUT) as r:
+            for raw in r:
+                part = json.loads(raw)
+                if "error" in part:
+                    raise ScanError(f"Ollama said: {str(part['error'])[:200]}")
+                if part.get("digest") and isinstance(part.get("total"), int):
+                    layers[part["digest"]] = (part.get("completed") or 0, part["total"])
+                finished = part.get("status") == "success"
+                on_progress(line(part.get("status"), 60), sum(a for a, _ in layers.values()), sum(b for _, b in layers.values()))
+    except urllib.error.HTTPError as e:
+        try:
+            msg = str(json.loads(e.read(2000)).get("error", ""))[:200]
+        except (ValueError, AttributeError):
+            msg = ""
+        raise ScanError(f"Ollama said: {msg or 'error ' + str(e.code)}")
+    except (OSError, ValueError, AttributeError):
+        raise ScanError("Lost contact with Ollama. Try again; it carries on from where it stopped.")
+    if not finished:
+        raise ScanError("The download stopped early. Try again; it carries on from where it stopped.")
 
 
 def ask(url, model, prompt, schema, images=(), on_text=lambda t: None):
