@@ -16,7 +16,7 @@ Needs `python3-cryptography`, and Caddy for HTTPS.
 2. Make the change, with tests. `systemctl restart ledger@dev` after changing server.py; static files are live.
 3. Run `python3 -m unittest discover -s tests`.
 4. Raise BUILD in server.py, add it to CHANGELOG.md, and commit. This is the build to review.
-5. Once approved: `git switch main`, `git merge --no-ff short-name`, `git tag v0.1-build.N`.
+5. Once approved: `git switch main`, `git merge --no-ff short-name`, `git tag vVERSION-build.N`.
 6. To release: `ledger-deploy --check TAG`, then `ledger-deploy TAG`. It refuses tags that aren't on `main` or fail their tests, backs up the production database to /var/backups/ledger, and rolls back if unhealthy.
 
 ### From build to public release (once Ledger is on GitHub)

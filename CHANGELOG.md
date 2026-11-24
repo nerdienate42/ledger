@@ -2,6 +2,8 @@
 
 Newest first. Every build is a git tag; "released" means it went to production.
 
+## v0.3 (build 9, in progress)
+
 ## v0.1 (build 8)
 - Automatic daily backups, built in, with status in Settings and a warning if they stop.
 - `ledger-restore` to list and restore backups.
