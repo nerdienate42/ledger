@@ -95,6 +95,7 @@ async function boot() {
 }
 function authView(mode, invite) {
   const F = {
+    name: '<label>Your name<input name="name" autocomplete="name" required maxlength="40"></label>',
     user: '<label>Username<input name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required maxlength="32"></label>',
     pass: n => `<label>${n ? 'New password' : 'Password'}<input name="password" type="password" autocomplete="${n ? 'new-password' : 'current-password'}" required maxlength="200"></label>`,
     again: '<label>Confirm password<input name="again" type="password" autocomplete="new-password" required></label>',
@@ -106,7 +107,7 @@ function authView(mode, invite) {
     login: ['Sign in', '', F.user + F.pass() + F.go('Sign in') + '<button type="button" class="link" data-m="recover">Forgot your password?</button>'],
     register: [S.first_run ? 'Welcome to Ledger' : 'Create your account',
       S.first_run ? 'Create the first account. It will be the administrator and can invite others.' : "You've been invited. Your budget is private to you.",
-      F.user + F.pass(1) + F.again + '<p class="sub">At least 10 characters. A few unrelated words works well.</p>' + enc + tls + F.go('Create account') + (S.first_run ? '' : '<button type="button" class="link" data-m="login">Sign in instead</button>')],
+      F.name + F.user.replace('Username', 'Username, for signing in') + F.pass(1) + F.again + '<p class="sub">At least 10 characters. A few unrelated words works well.</p>' + enc + tls + F.go('Create account') + (S.first_run ? '' : '<button type="button" class="link" data-m="login">Sign in instead</button>')],
     recover: ['Reset your password', 'Enter the recovery code you saved. No code? If your account isn\'t encrypted, the administrator can reset your password.',
       F.user + '<label>Recovery code<input name="recovery" autocomplete="off" autocapitalize="characters" spellcheck="false" required></label>' + F.pass(1) + F.again + F.go('Reset password') + '<button type="button" class="link" data-m="login">Back to sign in</button>']
   }[mode];
@@ -188,7 +189,7 @@ const themeBtn = () => { const d = document.documentElement.dataset.theme === 'd
 function shell() {
   const nav = t => `<button class="nav" data-tab="${t}">${icon(t)}<span>${TABS[t]}</span></button>`;
   $('#app').innerHTML = `<div class="shell"><nav class="side" aria-label="Main">${brand()}${nav('overview')}${nav('activity')}<button class="btn add" data-act="add" aria-label="Add transaction">${icon('plus')}<span>Add transaction</span></button>${nav('settings')}
-    <div class="me"><b>${esc(S.user.username)}</b><button class="iconbtn" data-act="signout" aria-label="Sign out" title="Sign out">${icon('out')}</button></div></nav>
+    <div class="me"><b>${esc(S.user.name)}</b><button class="iconbtn" data-act="signout" aria-label="Sign out" title="Sign out">${icon('out')}</button></div></nav>
     <main class="main" id="view"></main></div>`;
 }
 async function load() {
@@ -257,9 +258,11 @@ function catName(id) {
   const c = data.categories.find(x => x.id === id), p = c?.parent && data.categories.find(x => x.id === c.parent);
   return {icon: c?.icon || p?.icon || '•', name: c ? (p ? `${p.name} › ${c.name}` : c.name) : ''};
 }
+// Members show their current name; someone who has left keeps the name saved with the entry.
+const byName = t => cur_budget()?.members.find(m => m.id === t.by_id)?.name ?? t.by;
 function txRow(t, withDate) {
   const inc = t.kind === 'income', c = inc ? {icon: '💰', name: 'Income'} : catName(t.category_id);
-  const meta = [t.note ? c.name : '', bid ? t.by : '', withDate ? dayName(t.date) : ''].filter(Boolean).join(' · ');
+  const meta = [t.note ? c.name : '', bid ? byName(t) : '', withDate ? dayName(t.date) : ''].filter(Boolean).join(' · ');
   return `<button class="row" data-tx="${t.id}"><span class="ico">${esc(c.icon)}</span><span class="grow"><span class="line"><span class="name">${esc(t.note || c.name)}</span><span class="amt">${inc ? '+' : ''}${exact(t.amount_cents)}</span></span>${meta ? `<span class="sub">${esc(meta)}</span>` : ''}</span></button>`;
 }
 function dayName(d) {
@@ -287,17 +290,18 @@ function settings() {
       ${live.filter(c => !c.parent).map(c => catRow(c) + live.filter(k => k.parent === c.id).map(k => catRow(k, true)).join('')).join('') || '<p class="empty">No categories yet.</p>'}</section>
   </div><div class="stack">
     <section class="card pad"><h2>Appearance</h2><div class="seg" role="radiogroup" aria-label="Theme">${['light', 'dark', 'system'].map(t => `<label><input type="radio" name="theme" value="${t}" ${t === th ? 'checked' : ''}><span>${t[0].toUpperCase() + t.slice(1)}</span></label>`).join('')}</div></section>
-    <section class="card pad"><div><h2>Account</h2><p class="sub">Signed in as ${esc(S.user.username)}${S.user.is_admin ? ' (administrator)' : ''}</p></div>
+    <section class="card pad"><div><h2>Account</h2><p class="sub">${S.user.is_admin ? 'Administrator' : ''}</p></div>
+      <div class="setrow"><span>Name</span><span><b>${esc(S.user.name)}</b><button class="mini" data-act="name">Change</button></span></div><div class="setrow"><span>Username</span><span class="sub">${esc(S.user.username)}</span></div>
       <div class="setrow"><span>Data encryption</span><b>${S.user.encrypted ? 'On' : 'Off'}</b></div><p class="sub">${S.user.encrypted ? 'Only your password or recovery code can unlock your data.' : 'Anyone with the database file can read your data. The administrator can reset your password.'}</p>
       <button class="ghost" data-act="encryption">Turn ${S.user.encrypted ? 'off' : 'on'} encryption</button><button class="ghost" data-act="password">Change password</button>${S.user.encrypted ? '<button class="ghost" data-act="recovery">New recovery code</button>' : ''}<button class="ghost" data-act="signout">Sign out</button></section>
     <section class="card pad"><div><h2>Shared budgets</h2><p class="sub">Optional. Budget together with someone else on this Ledger. Your own budget stays private.</p></div>
-      ${S.shared.map(b => `<div class="sharebox"><div class="setrow"><b>${esc(b.name)}</b><button class="mini" data-manage="${b.id}">Manage</button></div><p class="sub">${b.members.map(m => esc(m.username) + (m.is_owner ? ' (owner)' : '')).join(', ')}</p>${b.members.every(m => m.encrypted) ? '' : '<p class="sub">⚠ Not encrypted, because a member has encryption off.</p>'}</div>`).join('')}
+      ${S.shared.map(b => `<div class="sharebox"><div class="setrow"><b>${esc(b.name)}</b><button class="mini" data-manage="${b.id}">Manage</button></div><p class="sub">${b.members.map(m => esc(m.name) + (m.is_owner ? ' (owner)' : '')).join(', ')}</p>${b.members.every(m => m.encrypted) ? '' : '<p class="sub">⚠ Not encrypted, because a member has encryption off.</p>'}</div>`).join('')}
       <button class="ghost" data-act="newshared">Create a shared budget</button><button class="ghost" data-act="join">Join with a link</button></section>
     ${S.user.is_admin ? `<section class="card pad"><div><h2>Security</h2><p class="sub">Applies to everyone on this server.</p></div>
       <div class="setrow"><span>Require HTTPS</span><b>${S.https_required ? 'On' : 'Off'}</b></div><p class="sub">${S.https_required ? 'Plain HTTP redirects to HTTPS. Devices show a warning until they trust the Ledger certificate.' : 'Plain HTTP is allowed. Fine behind an HTTPS proxy; otherwise others on your network could read passwords and budgets.'}</p>
       <button class="ghost" data-act="https">${S.https_required ? 'Make HTTPS optional' : 'Require HTTPS'}</button></section>
     <section class="card pad"><div><h2>People</h2><p class="sub">Everyone has their own private budget.</p></div>
-      ${people ? people.people.map(p => `<div class="setrow"><span>${esc(p.username)}${p.is_admin ? ' <span class="sub">Admin</span>' : ''}</span>${p.id === S.user.id ? '' : `<span>${p.encrypted ? '' : `<button class="mini" data-reset="${p.id}">Reset password</button>`}<button class="mini danger" data-person="${p.id}">Remove</button></span>`}</div>`).join('') + people.invites.map(i => `<div class="setrow"><span class="sub">Invitation, expires ${new Date(i.expires * 1000).toLocaleDateString()}</span><button class="mini danger" data-invite="${i.id}">Cancel</button></div>`).join('') : '<p class="sub">Loading…</p>'}
+      ${people ? people.people.map(p => `<div class="setrow"><span>${esc(p.name)} <span class="sub">${esc(p.username)}${p.is_admin ? ' · Admin' : ''}</span></span>${p.id === S.user.id ? '' : `<span>${p.encrypted ? '' : `<button class="mini" data-reset="${p.id}">Reset password</button>`}<button class="mini danger" data-person="${p.id}">Remove</button></span>`}</div>`).join('') + people.invites.map(i => `<div class="setrow"><span class="sub">Invitation, expires ${new Date(i.expires * 1000).toLocaleDateString()}</span><button class="mini danger" data-invite="${i.id}">Cancel</button></div>`).join('') : '<p class="sub">Loading…</p>'}
       <button class="ghost" data-act="invite">Invite someone</button></section>` : ''}
     <p class="sub">Ledger ${esc(S.version)}${S.https ? '' : ' · connection not encrypted'} · <a href="/source.tar.gz" download="ledger-source.tar.gz">Source code</a> (AGPL 3)</p>
   </div></div>`;
@@ -353,6 +357,10 @@ function catSheet(c, parent = c?.parent ?? null) {
     del: c && (async () => { await api('DELETE', 'categories/' + c.id); }), delLabel: hasKids ? 'Remove with its sub-categories' : 'Remove'});
 }
 const cur = '<label>Current password<input type="password" name="current" autocomplete="current-password" autofocus></label>';
+function nameSheet() {
+  sheet('Your name', `<label>Name<input name="name" maxlength="40" autocomplete="name" value="${esc(S.user.name)}" autofocus></label>`, {
+    save: async fd => { await api('PUT', 'profile', {name: fd.get('name')}); S = await api('GET', 'state'); $('.me b').textContent = S.user.name; loadPeople(); }});
+}
 function passwordSheet() {
   sheet('Change password', cur + '<label>New password<input type="password" name="password" autocomplete="new-password"></label><label>Confirm new password<input type="password" name="again" autocomplete="new-password"></label><p class="sub">This signs you out on your other devices.</p>', {
     done: 'Password changed',
@@ -396,7 +404,7 @@ function joinShared() {
 }
 function manageShared(id) {
   const b = S.shared.find(x => x.id === id), me = S.user.id;
-  const list = b.members.map(m => `<div class="setrow"><span>${esc(m.username)}${m.is_owner ? ' <span class="sub">Owner</span>' : ''}</span>${b.is_owner && m.id !== me ? `<button type="button" class="mini danger" data-kick="${m.id}">Remove</button>` : ''}</div>`).join('');
+  const list = b.members.map(m => `<div class="setrow"><span>${esc(m.name)}${m.is_owner ? ' <span class="sub">Owner</span>' : ''}</span>${b.is_owner && m.id !== me ? `<button type="button" class="mini danger" data-kick="${m.id}">Remove</button>` : ''}</div>`).join('');
   const alone = b.members.length === 1;
   const f = sheet(esc(b.name), `${b.is_owner ? nameField(b.name).replace(' autofocus', '') : ''}<div>${list}</div>${b.is_owner ? '<button type="button" class="ghost" id="sinv">Invite someone</button>' : ''}${alone ? '' : `<button type="button" class="ghost" id="sleave">Leave this budget</button>`}`, {
     save: b.is_owner && (async fd => { await api('PUT', 'shared/' + id, {name: fd.get('name')}); await refresh(); }), label: 'Save name',
@@ -431,15 +439,15 @@ function encryptionSheet() {
 }
 function resetPerson(id) {
   const p = people.people.find(x => x.id === id);
-  sheet(`Reset ${esc(p.username)}'s password?`, `<p>You'll get a temporary password to give them, and they'll be signed out everywhere.</p>${cur.replace('Current', 'Your')}`, {label: 'Reset password', save: async fd => {
+  sheet(`Reset ${esc(p.name)}'s password?`, `<p>You'll get a temporary password to give them, and they'll be signed out everywhere.</p>${cur.replace('Current', 'Your')}`, {label: 'Reset password', save: async fd => {
     const r = await api('POST', `people/${id}/reset`, {current: fd.get('current')});
-    sheet('Temporary password', `<div class="code">${esc(r.password)}</div><p class="sub">Give this to ${esc(p.username)}. They should change it in Settings. It won't be shown again.</p>`, {});
+    sheet('Temporary password', `<div class="code">${esc(r.password)}</div><p class="sub">Give this to ${esc(p.name)}. They sign in as <b>${esc(p.username)}</b> and should change it in Settings. It won't be shown again.</p>`, {});
     return true;
   }});
 }
 const removePerson = id => {
   const p = people.people.find(x => x.id === id);
-  sheet(`Remove ${esc(p.username)}?`, '<p>This permanently deletes their account and budget. It can\'t be undone.</p>', {label: 'Delete account', done: 'Account deleted', save: async () => { await api('DELETE', 'people/' + id); loadPeople(); }});
+  sheet(`Remove ${esc(p.name)}?`, `<p>This permanently deletes the account <b>${esc(p.username)}</b> and its budget. It can't be undone.</p>`, {label: 'Delete account', done: 'Account deleted', save: async () => { await api('DELETE', 'people/' + id); loadPeople(); }});
 };
 
 /* ---------- events ---------- */
@@ -455,7 +463,7 @@ $('#app').addEventListener('click', async e => {
   else if (D.reset) resetPerson(D.reset);
   else if (D.person) removePerson(D.person);
   else if (D.invite) { try { await api('DELETE', 'invites/' + D.invite); loadPeople(); } catch (x) { toast(x.message); } }
-  else if (D.act) ({add: () => data && txSheet(), newcat: () => catSheet(), retry: load, signout: signOut, password: passwordSheet, recovery: recoverySheet, invite, newshared: newShared, join: joinShared, https: httpsSheet, encryption: encryptionSheet,
+  else if (D.act) ({add: () => data && txSheet(), newcat: () => catSheet(), retry: load, signout: signOut, password: passwordSheet, name: nameSheet, recovery: recoverySheet, invite, newshared: newShared, join: joinShared, https: httpsSheet, encryption: encryptionSheet,
     theme: () => { setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'); render(); }})[D.act]?.();
 });
 $('#app').addEventListener('change', e => {

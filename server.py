@@ -39,7 +39,7 @@ HOSTS = set(os.environ.get("LEDGER_HOSTS", "localhost,ledger,ledger.local,ledger
 HTTPS_PORT = os.environ.get("LEDGER_HTTPS_PORT", "443")
 PROXY_IP = os.environ.get("LEDGER_PROXY_IP", "")  # an outer reverse proxy, if any
 HOSTS |= {h for h in re.split(r"[ ,]+", os.environ.get("LEDGER_DOMAIN", "").lower()) if h}
-VERSION, BUILD = "0.1", 5  # bump BUILD for every build handed over for review
+VERSION, BUILD = "0.1", 6  # bump BUILD for every build handed over for review
 SESSION_DAYS = 30
 INVITE_DAYS = 7
 MAX_CENTS = 10**11
@@ -105,8 +105,12 @@ def m3(c):
     c.execute("ALTER TABLE users ADD COLUMN open_key BLOB")  # set only when encryption is off
 
 
+def m4(c):
+    c.execute("ALTER TABLE users ADD COLUMN name TEXT NOT NULL DEFAULT ''")  # shown in the app; falls back to username
+
+
 # Append new migrations; never edit one that has been deployed.
-MIGRATIONS = [m1, m2, m3]
+MIGRATIONS = [m1, m2, m3, m4]
 
 
 def init_db():
@@ -263,7 +267,7 @@ def unwrap(secret_, salt, blob, uid, kind):
 
 
 def register(h, c, b):
-    name, pw = username(b), new_password(b)
+    name, display, pw = username(b), text(b.get("name"), 40, True), new_password(b)
     invite = b.get("invite") if isinstance(b.get("invite"), str) else ""
     encrypt, want_https = b.get("encrypt") is True, b.get("require_https") is True
     if want_https and not h.https():
@@ -285,10 +289,10 @@ def register(h, c, b):
     rsalt, rwrapped = wrap(norm_recovery(code), uid, "recovery", dek)
     with writing(c):
         first = check()
-        c.execute("INSERT INTO users VALUES(?,?,?,?,?,?,?,?,?,?)",
+        c.execute("INSERT INTO users VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                   (uid, name, int(first), dt.date.today().isoformat(), salt, wrapped, rsalt, rwrapped,
                    seal_json(dek, {"budget_cents": 0, "onboarded": False}, "settings:" + uid),
-                   None if encrypt else dek))
+                   None if encrypt else dek, display))
         if first:
             set_https(c, want_https)
         c.execute("INSERT INTO budgets VALUES(?,0,NULL)", (uid,))
@@ -378,12 +382,12 @@ def session_user(h, c):
     token = h.token()
     if not token:
         return None
-    r = c.execute("""SELECT u.id,u.username,u.is_admin,u.settings,u.open_key IS NULL AS encrypted,s.wrapped FROM sessions s JOIN users u ON u.id=s.user_id
+    r = c.execute("""SELECT u.id,u.username,COALESCE(NULLIF(u.name,''),u.username) AS name,u.is_admin,u.settings,u.open_key IS NULL AS encrypted,s.wrapped FROM sessions s JOIN users u ON u.id=s.user_id
                      WHERE s.hash=? AND s.expires>? AND s.https=?""", (sha("id:" + token), int(time.time()), int(h.https()))).fetchone()
     if not r:
         return None
     dek = unseal(sha("key:" + token), r["wrapped"], "session:" + r["id"])
-    return {"id": r["id"], "username": r["username"], "is_admin": bool(r["is_admin"]), "encrypted": bool(r["encrypted"]), "dek": dek,
+    return {"id": r["id"], "username": r["username"], "name": r["name"], "is_admin": bool(r["is_admin"]), "encrypted": bool(r["encrypted"]), "dek": dek,
             "settings": open_json(dek, r["settings"], "settings:" + r["id"])}
 
 
@@ -421,7 +425,7 @@ def shared_budgets(c, u):
         out.append({"id": b["id"], "name": b["settings"]["name"], "is_owner": b["is_owner"],
                     "onboarded": b["settings"]["onboarded"],
                     "members": [dict(x) for x in c.execute(
-                        "SELECT u.id,u.username,m.is_owner,u.open_key IS NULL AS encrypted FROM members m JOIN users u ON u.id=m.user_id WHERE m.budget_id=? ORDER BY m.rowid", (b["id"],))]})
+                        "SELECT u.id,COALESCE(NULLIF(u.name,''),u.username) AS name,m.is_owner,u.open_key IS NULL AS encrypted FROM members m JOIN users u ON u.id=m.user_id WHERE m.budget_id=? ORDER BY m.rowid", (b["id"],))]})
     return out
 
 
@@ -581,7 +585,7 @@ def route(h, c, method, path, q, b):
                 "first_run": not c.execute("SELECT 1 FROM users").fetchone(),
                 "https_required": https_required(c), "https": h.https(), "https_port": HTTPS_PORT,
                 "shared": shared_budgets(c, u) if u else [],
-                "user": u and {k: u[k] for k in ("id", "username", "is_admin", "encrypted", "settings")}}
+                "user": u and {k: u[k] for k in ("id", "username", "name", "is_admin", "encrypted", "settings")}}
     if not u:
         raise Bad("Please sign in.", 401)
 
@@ -598,6 +602,10 @@ def route(h, c, method, path, q, b):
             c.execute("UPDATE users SET salt=?,wrapped=? WHERE id=?", (salt, wrapped, u["id"]))
             c.execute("DELETE FROM sessions WHERE user_id=? AND hash<>?", (u["id"], sha("id:" + h.token())))
         return {"ok": True}
+    if key == ("PUT", "/api/profile"):
+        with writing(c):
+            c.execute("UPDATE users SET name=? WHERE id=?", (text(b.get("name"), 40, True), u["id"]))
+        return {"ok": True}
     if key == ("PUT", "/api/encryption"):
         return set_encryption(h, c, u, b)
     if key == ("POST", "/api/recovery-code"):
@@ -610,7 +618,7 @@ def route(h, c, method, path, q, b):
         if not u["is_admin"]:
             raise Bad("Only the administrator can do that.", 403)
         if key == ("GET", "/api/people"):
-            return {"people": [dict(r) for r in c.execute("SELECT id,username,is_admin,created,open_key IS NULL AS encrypted FROM users ORDER BY rowid")],
+            return {"people": [dict(r) for r in c.execute("SELECT id,username,COALESCE(NULLIF(name,''),username) AS name,is_admin,created,open_key IS NULL AS encrypted FROM users ORDER BY rowid")],
                     "invites": [dict(r) for r in c.execute("SELECT id,expires FROM invites WHERE expires>?", (int(time.time()),))]}
         m = re.fullmatch(r"/api/people/([0-9a-f]{16})/reset", path)
         if m and method == "POST":
@@ -677,7 +685,7 @@ def route(h, c, method, path, q, b):
         return {"ok": True}
     if key == ("POST", "/api/transactions"):
         with writing(c):
-            t, id_ = {**parse_tx(c, bd, b), "by": u["username"]}, new_id()
+            t, id_ = {**parse_tx(c, bd, b), "by": u["name"], "by_id": u["id"]}, new_id()
             c.execute("INSERT INTO transactions VALUES(?,?,?,?)",
                       (id_, bd["id"], t["date"][:7], seal_json(bd["dek"], t, aad("transactions", bd, id_))))
         return {"id": id_}
@@ -691,7 +699,7 @@ def route(h, c, method, path, q, b):
         with writing(c):
             old = get_row(c, bd, table, id_)
             if table == "transactions" and method == "PUT":
-                t = {**parse_tx(c, bd, b, old["category_id"]), "by": old.get("by", "")}
+                t = {**parse_tx(c, bd, b, old["category_id"]), "by": old.get("by", ""), "by_id": old.get("by_id", "")}
                 c.execute("UPDATE transactions SET month=?,data=? WHERE id=?",
                           (t["date"][:7], seal_json(bd["dek"], t, aad(table, bd, id_)), id_))
             elif table == "transactions":
