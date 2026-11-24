@@ -1,164 +1,368 @@
 'use strict';
-const $ = s => document.querySelector(s);
-const esc = s => String(s).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
 const pad = n => String(n).padStart(2, '0');
 const fmt = new Intl.NumberFormat('en-US', {style: 'currency', currency: 'USD'});
 const fmt0 = new Intl.NumberFormat('en-US', {style: 'currency', currency: 'USD', maximumFractionDigits: 0});
 const money = c => (c % 100 ? fmt : fmt0).format(c / 100);
 const exact = c => fmt.format(c / 100);
-const now = () => new Date();
 const iso = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-const thisMonth = () => iso(now()).slice(0, 7);
-const TABS = ['overview', 'activity'];
-let tab = TABS.includes(location.hash.slice(1)) ? location.hash.slice(1) : 'overview';
-let month = thisMonth(), data = null;
+const today = () => iso(new Date());
+const thisMonth = () => today().slice(0, 7);
+const sum = a => a.reduce((t, x) => t + x.amount_cents, 0);
+const plain = c => c ? (c / 100).toFixed(c % 100 ? 2 : 0) : '';
+const toCents = s => {
+  s = String(s ?? '').replace(/[$,\s]/g, '');
+  if (!s) return 0;
+  return /^(\d+\.?\d{0,2}|\.\d{1,2})$/.test(s) ? Math.round(parseFloat(s) * 100) : NaN;
+};
+const amount = (s, what) => { const c = toCents(s); if (Number.isNaN(c)) throw Error(`Enter ${what} as a number, like 250.`); return c; };
+const P = {
+  overview: '<path d="M4 11l8-7 8 7v9h-5v-6H9v6H4z"/>', activity: '<path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"/>',
+  settings: '<path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>', left: '<path d="M14 6l-6 6 6 6"/>', right: '<path d="M10 6l6 6-6 6"/>', x: '<path d="M6 6l12 12M18 6L6 18"/>',
+  out: '<path d="M10 4H5v16h5M15 8l4 4-4 4M19 12H9"/>', sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.5 1.5M17.5 17.5L19 19M5 19l1.5-1.5M17.5 6.5L19 5"/>',
+  moon: '<path d="M20 14.5A8.5 8.5 0 0 1 9.5 4 8.5 8.5 0 1 0 20 14.5z"/>'
+};
+const icon = n => `<svg class="i" viewBox="0 0 24 24" aria-hidden="true">${P[n]}</svg>`;
+const TABS = {overview: 'Overview', activity: 'Activity', settings: 'Settings'};
+let S = null, data = null, people = null, month = thisMonth();
+let tab = TABS[location.hash.slice(1)] ? location.hash.slice(1) : 'overview';
 
 async function api(method, path, body) {
   let r;
-  try {
-    r = await fetch('/api/' + path, {method, headers: {'X-Ledger': '1'}, body: body && JSON.stringify(body)});
-  } catch { throw Error("Can't reach the server. Check your connection."); }
+  try { r = await fetch('/api/' + path, {method, headers: {'X-Ledger': '1'}, body: body && JSON.stringify(body)}); }
+  catch { throw Error("Can't reach the server. Check your connection."); }
   const j = await r.json().catch(() => ({}));
+  if (r.status === 401) { data = people = null; if (S) S.user = null; if ($('#sheet').open) $('#sheet').close(); authView('login'); }
   if (!r.ok) throw Error(j.error || 'Something went wrong.');
   return j;
 }
+function toast(t) {
+  $('#toast').textContent = t; $('#toast').classList.add('on');
+  clearTimeout(toast.t); toast.t = setTimeout(() => $('#toast').classList.remove('on'), 2000);
+}
+function wire(f, save) {
+  f.onsubmit = async e => {
+    e.preventDefault();
+    const b = $('[type=submit]', f), er = $('.err', f);
+    b.disabled = true; er.textContent = '';
+    try { await save(new FormData(f)); } catch (x) { er.textContent = x.message; } finally { b.disabled = false; }
+  };
+}
+const brand = () => `<div class="brand"><img src="/icon.svg" alt=""><span>Ledger</span>${S?.env === 'dev' ? '<span class="env">DEV</span>' : ''}</div>`;
+const panel = (html, wide) => $('#app').innerHTML = `<div class="center"><main class="panel ${wide ? 'wide' : ''}">${brand()}<div class="card">${html}</div></main></div>`;
+
+/* ---------- start ---------- */
+async function boot() {
+  try { S = await api('GET', 'state'); }
+  catch (e) { panel(`<p>${esc(e.message)}</p><button class="btn" id="retry">Try again</button>`); $('#retry').onclick = boot; return; }
+  document.title = S.env === 'dev' ? 'Ledger (dev)' : 'Ledger';
+  const invite = /^#invite=([\w-]+)$/.exec(location.hash)?.[1];
+  if (!S.user) return authView(S.first_run || invite ? 'register' : 'login', invite);
+  if (!S.user.settings.onboarded) return wizard();
+  shell(); load().then(() => { if (tab === 'settings') loadPeople(); });
+}
+function authView(mode, invite) {
+  const F = {
+    user: '<label>Username<input name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required maxlength="32"></label>',
+    pass: n => `<label>${n ? 'New password' : 'Password'}<input name="password" type="password" autocomplete="${n ? 'new-password' : 'current-password'}" required maxlength="200"></label>`,
+    again: '<label>Confirm password<input name="again" type="password" autocomplete="new-password" required></label>',
+    go: t => `<p class="err" role="alert"></p><button type="submit" class="btn">${t}</button>`
+  };
+  const V = {
+    login: ['Sign in', '', F.user + F.pass() + F.go('Sign in') + '<button type="button" class="link" data-m="recover">Forgot your password?</button>'],
+    register: [S.first_run ? 'Welcome to Ledger' : 'Create your account',
+      S.first_run ? 'Create the first account. It will be the administrator and can invite others.' : "You've been invited. Your budget is private to you.",
+      F.user + F.pass(1) + F.again + '<p class="sub">At least 10 characters. A few unrelated words works well.</p>' + F.go('Create account') + (S.first_run ? '' : '<button type="button" class="link" data-m="login">Sign in instead</button>')],
+    recover: ['Reset your password', 'Enter the recovery code you saved when you created your account.',
+      F.user + '<label>Recovery code<input name="recovery" autocomplete="off" autocapitalize="characters" spellcheck="false" required></label>' + F.pass(1) + F.again + F.go('Reset password') + '<button type="button" class="link" data-m="login">Back to sign in</button>']
+  }[mode];
+  panel(`<div><h1>${V[0]}</h1>${V[1] ? `<p class="lead">${V[1]}</p>` : ''}</div><form>${V[2]}</form>`);
+  $$('[data-m]').forEach(b => b.onclick = () => authView(b.dataset.m));
+  wire($('form'), async fd => {
+    const b = Object.fromEntries(fd);
+    if ('again' in b && b.again !== b.password) throw Error("The passwords don't match.");
+    const r = await api('POST', mode, {...b, invite});
+    history.replaceState(null, '', location.pathname);
+    tab = 'overview'; month = thisMonth();
+    r.recovery ? recoveryView(r.recovery) : boot();
+  });
+  if (matchMedia('(hover:hover)').matches) $('input').focus();
+}
+function recoveryView(code, done = boot) {
+  panel(`<div><h1>Save your recovery code</h1><p class="lead">Your data is encrypted with your password. If you forget it, this code is the only way back in. Nobody, including the administrator, can reset it for you.</p></div>
+    <div class="code">${esc(code)}</div>
+    <form><label class="check"><input type="checkbox" required> I've saved this code somewhere safe</label><p class="err"></p><button type="submit" class="btn">Continue</button></form>`);
+  wire($('form'), async () => done());
+}
+
+/* ---------- first-time setup ---------- */
+const SUGGEST = [['🏠', 'Housing'], ['🛒', 'Groceries'], ['💡', 'Utilities'], ['🚗', 'Transportation'], ['🍽️', 'Dining out'], ['🩺', 'Health'], ['🛡️', 'Insurance'], ['🎬', 'Entertainment'], ['👕', 'Shopping'], ['🔁', 'Subscriptions'], ['🧸', 'Kids'], ['🐾', 'Pets'], ['✈️', 'Travel'], ['🎁', 'Gifts'], ['🏦', 'Savings']];
+function wizard() {
+  const w = {step: 0, budget: 0, cats: SUGGEST.map(([icon, name]) => ({icon, name, on: false, limit_cents: 0}))};
+  const draw = () => {
+    const on = w.cats.filter(c => c.on);
+    const body = [
+      () => `<div><h1>How much do you want to spend each month?</h1><p class="lead">Your total across everything. You can change it any time.</p></div><input class="big" name="budget" inputmode="decimal" placeholder="$0" aria-label="Monthly spending budget" autocomplete="off" value="${plain(w.budget)}">`,
+      () => `<div><h1>What do you spend money on?</h1><p class="lead">Pick your categories. You can add sub-categories later in Settings.</p></div>
+        <div class="chips">${w.cats.map((c, i) => `<label class="chip"><input type="checkbox" name="c${i}" ${c.on ? 'checked' : ''}><span>${esc(c.icon)} ${esc(c.name)}</span></label>`).join('')}</div>
+        <div class="inline"><input id="own" maxlength="40" placeholder="Add your own" aria-label="Add your own category" autocomplete="off"><button type="button" class="ghost" id="ownadd">Add</button></div>`,
+      () => `<div><h1>Divide up your budget</h1><p class="lead">Set an amount for each category, or leave any blank.</p></div>
+        <p id="rest" class="num" aria-live="polite"></p>${on.map(c => `<label class="alloc"><span class="ico">${esc(c.icon || '•')}</span><span>${esc(c.name)}</span><input name="a${w.cats.indexOf(c)}" inputmode="decimal" placeholder="$0" autocomplete="off" value="${plain(c.limit_cents)}"></label>`).join('')}`
+    ][w.step]();
+    panel(`<div class="steps" role="img" aria-label="Step ${w.step + 1} of 3">${[0, 1, 2].map(i => `<i class="${i <= w.step ? 'on' : ''}"></i>`).join('')}</div>
+      <form>${body}<p class="err" role="alert"></p><div class="foot">${w.step ? '<button type="button" class="ghost" id="back">Back</button>' : '<button type="button" class="link" id="quit">Sign out</button>'}<button type="submit" class="btn">${w.step === 2 ? 'Finish' : 'Continue'}</button></div></form>`, true);
+    const f = $('form');
+    const keep = strict => {
+      const read = (n, what) => { const c = toCents(f.elements[n].value); if (Number.isNaN(c)) { if (strict) throw Error(`Enter ${what} as a number, like 250.`); return 0; } return c; };
+      if (w.step === 0) w.budget = read('budget', 'your budget');
+      if (w.step === 1) w.cats.forEach((c, i) => c.on = f.elements['c' + i].checked);
+      if (w.step === 2) on.forEach(c => c.limit_cents = read('a' + w.cats.indexOf(c), c.name));
+    };
+    if (w.step === 1) {
+      const add = () => { const n = $('#own').value.trim(); if (!n) return; keep(); w.cats.push({icon: '', name: n, on: true, limit_cents: 0}); draw(); $('#own').focus(); };
+      $('#ownadd').onclick = add;
+      $('#own').onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); add(); } };
+    }
+    if (w.step === 2) {
+      const rest = () => {
+        const left = w.budget - on.reduce((t, c) => t + (toCents(f.elements['a' + w.cats.indexOf(c)].value) || 0), 0);
+        $('#rest').textContent = !w.budget ? '' : left < 0 ? `⚠ ${money(-left)} more than your ${money(w.budget)} budget` : `${money(left)} of ${money(w.budget)} left to assign`;
+      };
+      f.oninput = rest; rest();
+    }
+    if ($('#back')) $('#back').onclick = () => { keep(); w.step--; draw(); };
+    if ($('#quit')) $('#quit').onclick = signOut;
+    wire(f, async () => {
+      keep(true);
+      if (w.step === 0 && !w.budget) throw Error('Enter an amount, like 3000.');
+      if (w.step < 2 && !(w.step === 1 && !w.cats.some(c => c.on))) { w.step++; return draw(); }
+      await api('POST', 'onboard', {budget_cents: w.budget, categories: w.cats.filter(c => c.on).map(({icon, name, limit_cents}) => ({icon, name, limit_cents}))});
+      tab = 'overview'; await boot();
+    });
+    if (w.step === 0) f.elements.budget.focus();
+    scrollTo(0, 0);
+  };
+  draw();
+}
+
+/* ---------- app shell ---------- */
+async function signOut() { try { await api('POST', 'logout'); } catch {} data = people = null; history.replaceState(null, '', location.pathname); boot(); }
+const themeBtn = () => { const d = document.documentElement.dataset.theme === 'dark'; return `<button class="iconbtn" data-act="theme" aria-label="Switch to ${d ? 'light' : 'dark'} mode" title="Switch to ${d ? 'light' : 'dark'} mode">${icon(d ? 'sun' : 'moon')}</button>`; };
+function shell() {
+  const nav = t => `<button class="nav" data-tab="${t}">${icon(t)}<span>${TABS[t]}</span></button>`;
+  $('#app').innerHTML = `<div class="shell"><nav class="side" aria-label="Main">${brand()}${nav('overview')}${nav('activity')}<button class="btn add" data-act="add" aria-label="Add transaction">${icon('plus')}<span>Add transaction</span></button>${nav('settings')}
+    <div class="me"><b>${esc(S.user.username)}</b><button class="iconbtn" data-act="signout" aria-label="Sign out" title="Sign out">${icon('out')}</button></div></nav>
+    <main class="main" id="view"></main></div>`;
+}
 async function load() {
   const m = month;
-  const [y, mo] = m.split('-');
-  $('#month').textContent = new Date(y, mo - 1, 1).toLocaleDateString('en-US', {month: 'long', year: 'numeric'});
   try {
     const d = await api('GET', 'month?m=' + m);
     if (m !== month) return;
-    data = d; $('#env').hidden = d.env === 'prod'; document.title = d.env === 'prod' ? 'Ledger' : 'Ledger (dev)';
-    render();
+    data = d; render();
   } catch (e) {
-    if (m !== month) return;
-    data = null;
+    if (m !== month || !$('#view')) return;
     $('#view').innerHTML = `<div class="empty"><p>${esc(e.message)}</p><button class="link" data-act="retry">Try again</button></div>`;
   }
 }
-function toast(t) {
-  $('#toast').textContent = t; $('#toast').classList.add('on');
-  clearTimeout(toast.t); toast.t = setTimeout(() => $('#toast').classList.remove('on'), 1800);
+async function loadPeople() {
+  if (!S.user?.is_admin) return;
+  try { people = await api('GET', 'people'); } catch { return; }
+  if (tab === 'settings') render();
 }
+function render() {
+  if (!data || !$('#view')) return;
+  $$('.nav').forEach(b => b.dataset.tab === tab ? b.setAttribute('aria-current', 'page') : b.removeAttribute('aria-current'));
+  const [y, mo] = month.split('-');
+  const label = new Date(y, mo - 1, 1).toLocaleDateString('en-US', {month: 'long', year: 'numeric'});
+  const picker = `<div class="month"><button class="iconbtn" data-shift="-1" aria-label="Previous month">${icon('left')}</button><b>${label}</b><button class="iconbtn" data-shift="1" aria-label="Next month">${icon('right')}</button></div>`;
+  $('#view').innerHTML = `<div class="mobilebrand">${brand()}${themeBtn()}</div><div class="top"><h1>${TABS[tab]}</h1>${tab === 'settings' ? '' : picker}</div>${{overview, activity, settings}[tab]()}`;
+}
+
+/* ---------- budget math ----------
+   A category's budget covers its sub-categories. If sub-category budgets add up
+   to more than the parent's own amount, the larger total is used. */
+function tree() {
+  const ex = data.transactions.filter(t => t.kind === 'expense');
+  const own = c => sum(ex.filter(t => t.category_id === c.id));
+  return data.categories.filter(c => !c.parent).map(c => {
+    const kids = data.categories.filter(k => k.parent === c.id).map(k => ({...k, spent: own(k)})).filter(k => !k.archived || k.spent);
+    const spent = own(c) + kids.reduce((t, k) => t + k.spent, 0);
+    return {...c, kids, spent, limit: Math.max(c.limit_cents, kids.reduce((t, k) => t + (k.archived ? 0 : k.limit_cents), 0))};
+  }).filter(c => !c.archived || c.spent);
+}
+const assigned = () => tree().reduce((t, c) => t + (c.archived ? 0 : c.limit), 0);
 const meter = (spent, limit) => {
   const p = limit ? spent / limit : 0, cls = p > 1 ? 'over' : p >= .9 && p < 1 ? 'near' : '';
   return `<div class="meter ${cls}"><i style="width:${Math.min(100, p * 100)}%"></i></div>`;
 };
-const sum = a => a.reduce((t, x) => t + x.amount_cents, 0);
+const ofLimit = (s, l) => `<span class="amt">${money(s)}${l ? `<span class="sub"> / ${money(l)}</span>` : ''}</span>`;
 
-function render() {
-  document.querySelectorAll('nav [data-tab]').forEach(b =>
-    b.dataset.tab === tab ? b.setAttribute('aria-current', 'page') : b.removeAttribute('aria-current'));
-  if (data) $('#view').innerHTML = tab === 'overview' ? overview() : activity();
-}
 function overview() {
-  const ex = data.transactions.filter(t => t.kind === 'expense');
+  const cats = tree(), ex = data.transactions.filter(t => t.kind === 'expense');
   const income = sum(data.transactions.filter(t => t.kind === 'income')), spent = sum(ex);
-  const cats = data.categories.map(c => ({...c, spent: sum(ex.filter(t => t.category_id === c.id))}))
-    .filter(c => !c.archived || c.spent);
-  const budget = cats.reduce((t, c) => t + (c.archived ? 0 : c.limit_cents), 0), left = budget - spent;
+  const budget = data.settings.budget_cents || assigned(), left = budget - spent;
   const hero = budget
-    ? `<p>${left < 0 ? 'Over budget by' : 'Left to spend'}</p><strong>${money(Math.abs(left))}</strong>${meter(spent, budget)}<p class="sub">${money(spent)} of ${money(budget)} spent</p>`
-    : `<p>Spent this month</p><strong>${money(spent)}</strong><p class="sub">Tap a category to set its budget</p>`;
-  return `<section class="hero">${hero}</section>
-  <section class="pair"><div><span>Income</span><b>${money(income)}</b></div><div><span>Spent</span><b>${money(spent)}</b></div></section>
-  <div class="head"><h2>Categories</h2><button class="link" data-act="newcat">Add category</button></div>
-  ${cats.length ? `<div class="list">${cats.map(c => {
-    const l = c.limit_cents - c.spent;
-    const state = c.archived ? 'Removed category' : !c.limit_cents ? 'No budget set' : l < 0 ? `⚠ ${money(-l)} over` : `${money(l)} left`;
-    return `<button class="row" ${c.archived ? 'disabled' : ''} data-cat="${c.id}"><span class="ico">${esc(c.icon || '•')}</span><span class="grow">
-      <span class="line"><span class="name">${esc(c.name)}</span><span class="amt">${money(c.spent)}${c.limit_cents ? `<span class="sub"> / ${money(c.limit_cents)}</span>` : ''}</span></span>
-      ${c.limit_cents ? meter(c.spent, c.limit_cents) : ''}<span class="sub">${state}</span></span></button>`;
-  }).join('')}</div>` : '<p class="empty">No categories yet. Add one to start budgeting.</p>'}`;
+    ? `<span class="sub">${left < 0 ? '⚠ Over budget by' : 'Left to spend'}</span><strong>${money(Math.abs(left))}</strong><div>${meter(spent, budget)}<p class="sub" style="margin-top:8px">${money(spent)} of ${money(budget)} spent</p></div>`
+    : `<span class="sub">Spent this month</span><strong>${money(spent)}</strong><button class="link" data-tab="settings">Set a spending budget</button>`;
+  const rows = cats.map(c => {
+    const l = c.limit - c.spent, state = c.archived ? 'Removed category' : !c.limit ? 'No budget set' : l < 0 ? `⚠ ${money(-l)} over` : `${money(l)} left`;
+    return `<div class="row"><span class="ico">${esc(c.icon || '•')}</span><span class="grow"><span class="line"><span class="name">${esc(c.name)}</span>${ofLimit(c.spent, c.limit)}</span>${c.limit ? meter(c.spent, c.limit) : ''}<span class="sub">${state}</span></span></div>` +
+      c.kids.map(k => `<div class="row child"><span class="grow"><span class="line"><span class="name">${esc(k.name)}${k.limit_cents && k.spent > k.limit_cents ? ' ⚠' : ''}</span>${ofLimit(k.spent, k.limit_cents)}</span>${k.limit_cents ? meter(k.spent, k.limit_cents) : ''}</span></div>`).join('');
+  }).join('');
+  const recent = data.transactions.slice(0, 7);
+  return `<section class="stats"><div class="card hero">${hero}</div><div class="card"><span class="sub">Income</span><strong>${money(income)}</strong></div><div class="card"><span class="sub">Spent</span><strong>${money(spent)}</strong></div></section>
+  <div class="cols"><section class="card list"><div class="chead"><h2>Categories</h2><button class="link" data-tab="settings">Edit</button></div>${rows || '<div class="empty"><p>No categories yet.</p><button class="ghost" data-tab="settings">Add categories</button></div>'}</section>
+  <section class="card list"><div class="chead"><h2>Recent</h2>${recent.length ? '<button class="link" data-tab="activity">View all</button>' : ''}</div>${recent.map(t => txRow(t, true)).join('') || '<div class="empty"><p>No transactions this month.</p><button class="ghost" data-act="add">Add one</button></div>'}</section></div>`;
+}
+function catName(id) {
+  const c = data.categories.find(x => x.id === id), p = c?.parent && data.categories.find(x => x.id === c.parent);
+  return {icon: c?.icon || p?.icon || '•', name: c ? (p ? `${p.name} › ${c.name}` : c.name) : ''};
+}
+function txRow(t, withDate) {
+  const inc = t.kind === 'income', c = inc ? {icon: '💰', name: 'Income'} : catName(t.category_id);
+  const meta = [t.note ? c.name : '', withDate ? dayName(t.date) : ''].filter(Boolean).join(' · ');
+  return `<button class="row" data-tx="${t.id}"><span class="ico">${esc(c.icon)}</span><span class="grow"><span class="line"><span class="name">${esc(t.note || c.name)}</span><span class="amt">${inc ? '+' : ''}${exact(t.amount_cents)}</span></span>${meta ? `<span class="sub">${esc(meta)}</span>` : ''}</span></button>`;
+}
+function dayName(d) {
+  const [y, m, dd] = d.split('-');
+  return d === today() ? 'Today' : new Date(y, m - 1, dd).toLocaleDateString('en-US', {weekday: 'short', month: 'short', day: 'numeric'});
 }
 function activity() {
-  if (!data.transactions.length) return '<p class="empty">Nothing here yet. Tap + to add your first transaction this month.</p>';
-  const byId = Object.fromEntries(data.categories.map(c => [c.id, c])), days = {};
+  if (!data.transactions.length) return '<div class="card empty"><p>No transactions this month.</p><button class="ghost" data-act="add">Add one</button></div>';
+  const days = {};
   data.transactions.forEach(t => (days[t.date] ||= []).push(t));
-  return Object.entries(days).map(([d, ts]) => {
-    const [y, m, dd] = d.split('-');
-    const name = d === iso(now()) ? 'Today' : new Date(y, m - 1, dd).toLocaleDateString('en-US', {weekday: 'short', month: 'short', day: 'numeric'});
-    return `<h3>${name}</h3><div class="list">${ts.map(t => {
-      const inc = t.kind === 'income', c = byId[t.category_id], cn = inc ? 'Income' : c?.name ?? '';
-      return `<button class="row" data-tx="${t.id}"><span class="ico">${inc ? '💰' : esc(c?.icon || '•')}</span><span class="grow"><span class="line"><span class="name">${esc(t.note || cn)}</span><span class="amt">${inc ? '+' : ''}${exact(t.amount_cents)}</span></span>${t.note ? `<span class="sub">${esc(cn)}</span>` : ''}</span></button>`;
-    }).join('')}</div>`;
-  }).join('');
+  return `<div class="activity">${Object.entries(days).map(([d, ts]) => `<h3>${dayName(d)}</h3><div class="card list">${ts.map(t => txRow(t)).join('')}</div>`).join('')}</div>`;
 }
 
-const toCents = (s, allowEmpty) => {
-  s = s.replace(/[$,\s]/g, '');
-  if (!s && allowEmpty) return 0;
-  if (!/^(\d+\.?\d{0,2}|\.\d{1,2})$/.test(s)) return NaN;
-  return Math.round(parseFloat(s) * 100);
-};
-const plain = c => c == null ? '' : (c / 100).toFixed(c % 100 ? 2 : 0);
-function sheet(title, inner, {save, del, delLabel}) {
+/* ---------- settings ---------- */
+function settings() {
+  const b = data.settings.budget_cents, a = assigned(), live = data.categories.filter(c => !c.archived);
+  const catRow = (c, kid) => `<div class="setcat ${kid ? 'kid' : ''}"><button class="row" data-cat="${c.id}">${kid ? "" : `<span class="ico">${esc(c.icon || "•")}</span>`}<span class="grow"><span class="line"><span class="name">${esc(c.name)}</span><span class="amt sub">${c.limit_cents ? money(c.limit_cents) : 'No budget'}</span></span></span></button>${kid ? '' : `<button class="mini" data-sub="${c.id}" aria-label="Add sub-category to ${esc(c.name)}">+ Sub</button>`}</div>`;
+  const status = !b ? `${money(a)} assigned to categories` : a > b ? `⚠ Categories add up to ${money(a)}, which is ${money(a - b)} over your budget` : `${money(a)} assigned to categories, ${money(b - a)} unassigned`;
+  const th = getTheme();
+  return `<div class="settings"><div class="stack">
+    <section class="card pad"><div><h2>Spending budget</h2><p class="sub">The most you want to spend each month.</p></div>
+      <form data-form="budget"><div class="inline"><input name="budget" inputmode="decimal" placeholder="$0" autocomplete="off" aria-label="Monthly spending budget" value="${plain(b)}"><button type="submit" class="btn">Save</button></div><p class="err" role="alert"></p></form>
+      ${b ? meter(a, b).replace(' near', '') : ''}<p class="sub">${status}</p></section>
+    <section class="card list"><div class="chead"><h2>Categories</h2><button class="link" data-act="newcat">Add category</button></div>
+      ${live.filter(c => !c.parent).map(c => catRow(c) + live.filter(k => k.parent === c.id).map(k => catRow(k, true)).join('')).join('') || '<p class="empty">No categories yet.</p>'}</section>
+  </div><div class="stack">
+    <section class="card pad"><h2>Appearance</h2><div class="seg" role="radiogroup" aria-label="Theme">${['light', 'dark', 'system'].map(t => `<label><input type="radio" name="theme" value="${t}" ${t === th ? 'checked' : ''}><span>${t[0].toUpperCase() + t.slice(1)}</span></label>`).join('')}</div></section>
+    <section class="card pad"><div><h2>Account</h2><p class="sub">Signed in as ${esc(S.user.username)}${S.user.is_admin ? ' (administrator)' : ''}</p></div>
+      <button class="ghost" data-act="password">Change password</button><button class="ghost" data-act="recovery">New recovery code</button><button class="ghost" data-act="signout">Sign out</button></section>
+    ${S.user.is_admin ? `<section class="card pad"><div><h2>People</h2><p class="sub">Everyone has their own private, encrypted budget.</p></div>
+      ${people ? people.people.map(p => `<div class="setrow"><span>${esc(p.username)}${p.is_admin ? ' <span class="sub">Admin</span>' : ''}</span>${p.id === S.user.id ? '' : `<button class="mini danger" data-person="${p.id}">Remove</button>`}</div>`).join('') + people.invites.map(i => `<div class="setrow"><span class="sub">Invitation, expires ${new Date(i.expires * 1000).toLocaleDateString()}</span><button class="mini danger" data-invite="${i.id}">Cancel</button></div>`).join('') : '<p class="sub">Loading…</p>'}
+      <button class="ghost" data-act="invite">Invite someone</button></section>` : ''}
+    <p class="sub">Ledger ${esc(S.version)}</p>
+  </div></div>`;
+}
+
+/* ---------- dialogs ---------- */
+function sheet(title, inner, {save, label = 'Save', done = 'Saved', del, delLabel}) {
   const d = $('#sheet');
-  d.innerHTML = `<form novalidate><div class="top"><h2>${title}</h2><button type="button" class="round" data-x aria-label="Close">×</button></div>${inner}
-    <p class="err" role="alert"></p><button class="primary">Save</button>${del ? `<button type="button" class="danger">${delLabel}</button>` : ''}</form>`;
-  const f = d.firstChild, go = async (fn, msg) => {
-    const bs = f.querySelectorAll('button'); bs.forEach(b => b.disabled = true);
-    try { const r = await fn(new FormData(f)); d.close(); toast(msg); await load(); return r; }
-    catch (e) { f.querySelector('.err').textContent = e.message; }
-    finally { bs.forEach(b => b.disabled = false); }
+  d.innerHTML = `<form novalidate><div class="dtop"><h2>${title}</h2><button type="button" class="iconbtn" data-x aria-label="Close">${icon('x')}</button></div>${inner}
+    <p class="err" role="alert"></p>${save ? `<button type="submit" class="btn">${label}</button>` : ''}${del ? `<button type="button" class="link danger">${delLabel}</button>` : ''}</form>`;
+  const f = d.firstChild;
+  const go = async (fn, msg, btn) => {
+    btn.disabled = true;
+    try { const keep = await fn(new FormData(f)); if (keep === true) return; d.close(); toast(msg); await load(); }
+    catch (e) { $('.err', f).textContent = e.message; } finally { btn.disabled = false; }
   };
-  f.onsubmit = e => { e.preventDefault(); go(save, 'Saved'); };
-  f.querySelector('[data-x]').onclick = () => d.close();
-  const db = f.querySelector('.danger');
-  if (db) db.onclick = () => db.dataset.sure ? go(del, 'Removed') : (db.dataset.sure = 1, db.textContent = 'Tap again to confirm');
-  d.showModal();
-  f.querySelector('[autofocus]')?.focus();
+  f.onsubmit = e => { e.preventDefault(); if (save) go(save, done, $('[type=submit]', f)); };
+  $('[data-x]', f).onclick = () => d.close();
+  const db = $('.link.danger', f);
+  if (db) db.onclick = () => db.dataset.sure ? go(del, 'Removed', db) : (db.dataset.sure = 1, db.textContent = 'Tap again to confirm');
+  if (!d.open) d.showModal();
+  $('[autofocus]', f)?.focus();
   return f;
 }
 function txSheet(t) {
-  const cats = data.categories.filter(c => !c.archived || c.id === t?.category_id);
-  const date = t?.date ?? (month === thisMonth() ? iso(now()) : month + '-01');
+  const ok = c => !c.archived || c.id === t?.category_id;
+  const opt = (c, kid) => `<option value="${c.id}" ${c.id === t?.category_id ? 'selected' : ''}>${kid ? '   – ' : esc(c.icon) + ' '}${esc(c.name)}</option>`;
+  const opts = data.categories.filter(c => !c.parent).map(c => (ok(c) ? opt(c) : '') + data.categories.filter(k => k.parent === c.id && ok(k)).map(k => opt(k, true)).join('')).join('');
   const on = k => (t?.kind ?? 'expense') === k ? 'checked' : '';
   const f = sheet(t ? 'Edit transaction' : 'Add transaction', `
     <div class="seg"><label><input type="radio" name="kind" value="expense" ${on('expense')}><span>Expense</span></label><label><input type="radio" name="kind" value="income" ${on('income')}><span>Income</span></label></div>
     <input class="big" name="amount" inputmode="decimal" autocomplete="off" placeholder="$0.00" aria-label="Amount" value="${t ? plain(t.amount_cents) : ''}" ${t ? '' : 'autofocus'}>
-    <label id="catf">Category<select name="cat"><option value="">Choose…</option>${cats.map(c => `<option value="${c.id}" ${c.id === t?.category_id ? 'selected' : ''}>${esc(c.icon)} ${esc(c.name)}</option>`).join('')}</select></label>
-    <label>Note (optional)<input name="note" maxlength="120" autocomplete="off" value="${esc(t?.note ?? '')}"></label>
-    <label>Date<input type="date" name="date" value="${date}"></label>`, {
+    <label id="catf">Category<select name="cat"><option value="">Choose…</option>${opts}</select></label>
+    <label>Note (optional)<input name="note" maxlength="120" autocomplete="off" value="${esc(t?.note)}"></label>
+    <label>Date<input type="date" name="date" value="${t?.date ?? (month === thisMonth() ? today() : month + '-01')}"></label>`, {
     save: async fd => {
-      const amount_cents = toCents(fd.get('amount'));
+      const amount_cents = toCents(fd.get('amount')), kind = fd.get('kind');
       if (!amount_cents) throw Error('Enter an amount, like 12.50.');
-      const kind = fd.get('kind');
       if (kind === 'expense' && !fd.get('cat')) throw Error('Choose a category.');
-      await api(t ? 'PUT' : 'POST', 'transactions' + (t ? '/' + t.id : ''),
-        {kind, amount_cents, category_id: kind === 'expense' ? +fd.get('cat') : null, note: fd.get('note'), date: fd.get('date')});
+      await api(t ? 'PUT' : 'POST', 'transactions' + (t ? '/' + t.id : ''), {kind, amount_cents, category_id: kind === 'expense' ? fd.get('cat') : null, note: fd.get('note'), date: fd.get('date')});
     },
-    del: t && (() => api('DELETE', 'transactions/' + t.id)), delLabel: 'Delete transaction'});
-  const sync = () => f.querySelector('#catf').hidden = f.elements.kind.value === 'income';
-  f.querySelectorAll('[name=kind]').forEach(r => r.onchange = sync); sync();
+    del: t && (async () => { await api('DELETE', 'transactions/' + t.id); }), delLabel: 'Delete transaction'});
+  const sync = () => $('#catf').hidden = f.elements.kind.value === 'income';
+  $$('[name=kind]', f).forEach(r => r.onchange = sync); sync();
 }
-function catSheet(c) {
-  sheet(c ? 'Edit category' : 'Add category', `
-    <div class="two"><label>Icon<input name="icon" maxlength="16" autocomplete="off" placeholder="🎁" value="${esc(c?.icon ?? '')}"></label><label>Name<input name="name" maxlength="40" autocomplete="off" value="${esc(c?.name ?? '')}"></label></div>
-    <label>Monthly budget<input name="limit" inputmode="decimal" autocomplete="off" placeholder="$0" value="${c?.limit_cents ? plain(c.limit_cents) : ''}"></label>`, {
+function catSheet(c, parent = c?.parent ?? null) {
+  const p = parent && data.categories.find(x => x.id === parent);
+  const hasKids = c && data.categories.some(k => k.parent === c.id && !k.archived);
+  const name = `<label>Name<input name="name" maxlength="40" autocomplete="off" value="${esc(c?.name)}" ${c ? '' : 'autofocus'}></label>`;
+  sheet(`${c ? 'Edit' : 'Add'} ${p ? 'sub-category' : 'category'}`, `${p ? `<p class="sub">In ${esc(p.icon)} ${esc(p.name)}</p>${name}` : `<div class="two"><label>Icon<input name="icon" maxlength="16" autocomplete="off" placeholder="🎁" value="${esc(c?.icon)}"></label>${name}</div>`}
+    <label>Monthly budget${p ? ' (optional)' : ''}<input name="limit" inputmode="decimal" autocomplete="off" placeholder="$0" value="${plain(c?.limit_cents)}"></label>${hasKids ? '<p class="sub">This covers its sub-categories too.</p>' : ''}`, {
+    save: async fd => { await api(c ? 'PUT' : 'POST', 'categories' + (c ? '/' + c.id : ''), {name: fd.get('name'), icon: fd.get('icon') ?? '', limit_cents: amount(fd.get('limit'), 'the budget'), parent}); },
+    del: c && (async () => { await api('DELETE', 'categories/' + c.id); }), delLabel: hasKids ? 'Remove with its sub-categories' : 'Remove'});
+}
+const cur = '<label>Current password<input type="password" name="current" autocomplete="current-password" autofocus></label>';
+function passwordSheet() {
+  sheet('Change password', cur + '<label>New password<input type="password" name="password" autocomplete="new-password"></label><label>Confirm new password<input type="password" name="again" autocomplete="new-password"></label><p class="sub">This signs you out on your other devices.</p>', {
+    done: 'Password changed',
     save: async fd => {
-      const limit_cents = toCents(fd.get('limit'), true);
-      if (Number.isNaN(limit_cents)) throw Error('Enter a budget, like 250.');
-      await api(c ? 'PUT' : 'POST', 'categories' + (c ? '/' + c.id : ''), {name: fd.get('name'), icon: fd.get('icon'), limit_cents});
-    },
-    del: c && (() => api('DELETE', 'categories/' + c.id)), delLabel: 'Remove category'});
+      if (fd.get('password') !== fd.get('again')) throw Error("The passwords don't match.");
+      await api('POST', 'password', {current: fd.get('current'), password: fd.get('password')});
+    }});
 }
-function shift(n) {
-  const [y, m] = month.split('-'); const d = new Date(y, m - 1 + n, 1);
-  month = iso(d).slice(0, 7); data = null; load();
+function recoverySheet() {
+  sheet('New recovery code', cur + '<p class="sub">Your old code will stop working.</p>', {
+    label: 'Create code',
+    save: async fd => {
+      const r = await api('POST', 'recovery-code', {current: fd.get('current')});
+      sheet('Your new recovery code', `<div class="code">${esc(r.recovery)}</div><p class="sub">Save it somewhere safe. It won't be shown again.</p>`, {});
+      return true;
+    }});
 }
-$('#prev').onclick = () => shift(-1);
-$('#next').onclick = () => shift(1);
-$('#add').onclick = () => data && txSheet();
-document.querySelectorAll('[data-tab]').forEach(b => b.onclick = () => { tab = b.dataset.tab; history.replaceState(null, '', '#' + tab); render(); scrollTo(0, 0); });
-$('#view').onclick = e => {
-  const b = e.target.closest('button'); if (!b) return;
-  if (b.dataset.tx) txSheet(data.transactions.find(t => t.id === +b.dataset.tx));
-  else if (b.dataset.cat) catSheet(data.categories.find(c => c.id === +b.dataset.cat));
-  else if (b.dataset.act === 'newcat') catSheet();
-  else if (b.dataset.act === 'retry') load();
+async function invite() {
+  try {
+    const r = await api('POST', 'invites'), url = `${location.origin}/#invite=${r.code}`;
+    sheet('Invitation link', `<div class="code" style="font-size:14px">${esc(url)}</div><p class="sub">Send this to one person. It works once and expires in ${r.days} days. It won't be shown again.</p><button type="button" class="ghost" id="copy">Copy link</button>`, {});
+    $('#copy').onclick = async () => { try { await navigator.clipboard.writeText(url); toast('Copied'); } catch { toast('Select and copy the link above'); } };
+    loadPeople();
+  } catch (e) { toast(e.message); }
+}
+const removePerson = id => {
+  const p = people.people.find(x => x.id === id);
+  sheet(`Remove ${esc(p.username)}?`, '<p>This permanently deletes their account and budget. It can\'t be undone.</p>', {label: 'Delete account', done: 'Account deleted', save: async () => { await api('DELETE', 'people/' + id); loadPeople(); }});
 };
+
+/* ---------- events ---------- */
+$('#app').addEventListener('click', async e => {
+  const b = e.target.closest('button'); if (!b || !S?.user) return;
+  const D = b.dataset;
+  if (D.tab) { tab = D.tab; history.replaceState(null, '', '#' + tab); render(); scrollTo(0, 0); if (tab === 'settings') loadPeople(); }
+  else if (D.shift) { const [y, m] = month.split('-'); month = iso(new Date(y, m - 1 + +D.shift, 1)).slice(0, 7); load(); }
+  else if (D.tx) txSheet(data.transactions.find(t => t.id === D.tx));
+  else if (D.cat) catSheet(data.categories.find(c => c.id === D.cat));
+  else if (D.sub) catSheet(null, D.sub);
+  else if (D.person) removePerson(D.person);
+  else if (D.invite) { try { await api('DELETE', 'invites/' + D.invite); loadPeople(); } catch (x) { toast(x.message); } }
+  else if (D.act) ({add: () => data && txSheet(), newcat: () => catSheet(), retry: load, signout: signOut, password: passwordSheet, recovery: recoverySheet, invite,
+    theme: () => { setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'); render(); }})[D.act]?.();
+});
+$('#app').addEventListener('change', e => { if (e.target.name === 'theme') setTheme(e.target.value); });
+$('#app').addEventListener('submit', async e => {
+  if (e.target.dataset.form !== 'budget') return;
+  e.preventDefault();
+  try { await api('PUT', 'settings', {budget_cents: amount(new FormData(e.target).get('budget'), 'your budget')}); toast('Saved'); await load(); }
+  catch (x) { $('.err', e.target).textContent = x.message; }
+});
 $('#sheet').onclick = e => { if (e.target === e.currentTarget) e.currentTarget.close(); };
-document.addEventListener('visibilitychange', () => { if (!document.hidden && !$('#sheet').open) load(); });
-load();
+$('#sheet').addEventListener('close', () => $('#sheet').innerHTML = '');  // don't leave passwords or codes in the page
+document.addEventListener('visibilitychange', () => { if (!document.hidden && S?.user && data && !$('#sheet').open && tab !== 'settings') load(); });
+boot();
