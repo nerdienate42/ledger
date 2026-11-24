@@ -27,16 +27,20 @@ const P = {
 };
 const icon = n => `<svg class="i" viewBox="0 0 24 24" aria-hidden="true">${P[n]}</svg>`;
 const TABS = {overview: 'Overview', activity: 'Activity', settings: 'Settings'};
+let bid = '';
+try { bid = localStorage.getItem('budget') || ''; } catch {}
 let S = null, data = null, people = null, month = thisMonth();
 let tab = TABS[location.hash.slice(1)] ? location.hash.slice(1) : 'overview';
 
-async function api(method, path, body) {
+const BUDGETED = /^(month|settings|onboard|transactions|categories)\b/;
+async function api(method, path, body, b = bid) {
+  if (b && BUDGETED.test(path)) path += (path.includes('?') ? '&' : '?') + 'b=' + b;
   let r;
   try { r = await fetch('/api/' + path, {method, headers: {'X-Ledger': '1'}, body: body && JSON.stringify(body)}); }
   catch { throw Error("Can't reach the server. Check your connection."); }
   const j = await r.json().catch(() => ({}));
   if (r.status === 401) { data = people = null; if (S) S.user = null; if ($('#sheet').open) $('#sheet').close(); authView('login'); }
-  if (!r.ok) throw Error(j.error || 'Something went wrong.');
+  if (!r.ok) throw Object.assign(Error(j.error || 'Something went wrong.'), {status: r.status});
   return j;
 }
 function toast(t) {
@@ -54,6 +58,19 @@ function wire(f, save) {
 const brand = () => `<div class="brand"><img src="/icon.svg" alt=""><span>Ledger</span>${S?.env === 'dev' ? '<span class="env">DEV</span>' : ''}</div>`;
 const panel = (html, wide) => $('#app').innerHTML = `<div class="center"><main class="panel ${wide ? 'wide' : ''}">${brand()}<div class="card">${html}</div></main></div>`;
 
+/* ---------- budgets ---------- */
+const cur_budget = () => S.shared.find(b => b.id === bid);
+function setBudget(id) { bid = id; data = null; try { localStorage.setItem('budget', id); } catch {} }
+async function openBudget(id) {
+  setBudget(id);
+  const b = cur_budget();
+  if (b && !b.onboarded) return wizard(b);
+  if (!$('#view')) shell();
+  await load();
+}
+async function refresh() { S = await api('GET', 'state'); if (!S.user) return boot(); if (bid && !cur_budget()) { setBudget(''); await load(); } else render(); }
+const switcher = () => !S.shared.length ? '' : `<select class="switch" aria-label="Budget"><option value="">My budget</option>${S.shared.map(b => `<option value="${b.id}" ${b.id === bid ? 'selected' : ''}>${esc(b.name)}</option>`).join('')}</select>`;
+
 /* ---------- start ---------- */
 async function boot() {
   try { S = await api('GET', 'state'); }
@@ -61,7 +78,15 @@ async function boot() {
   document.title = S.env === 'dev' ? 'Ledger (dev)' : 'Ledger';
   const invite = /^#invite=([\w-]+)$/.exec(location.hash)?.[1];
   if (!S.user) return authView(S.first_run || invite ? 'register' : 'login', invite);
-  if (!S.user.settings.onboarded) return wizard();
+  if (bid && !cur_budget()) setBudget('');
+  const join = /^#join=([\w-]+)$/.exec(location.hash)?.[1];
+  if (!S.user.settings.onboarded) { setBudget(''); return wizard(); }
+  if (join) {
+    history.replaceState(null, '', location.pathname);
+    try { const r = await api('POST', 'shared/join', {code: join}); setBudget(r.id); S = await api('GET', 'state'); toast('Joined shared budget'); }
+    catch (e) { toast(e.message); }
+  }
+  if (cur_budget() && !cur_budget().onboarded) return wizard(cur_budget());
   shell(); load().then(() => { if (tab === 'settings') loadPeople(); });
 }
 function authView(mode, invite) {
@@ -85,7 +110,7 @@ function authView(mode, invite) {
     const b = Object.fromEntries(fd);
     if ('again' in b && b.again !== b.password) throw Error("The passwords don't match.");
     const r = await api('POST', mode, {...b, invite});
-    history.replaceState(null, '', location.pathname);
+    if (!location.hash.startsWith('#join=')) history.replaceState(null, '', location.pathname);
     tab = 'overview'; month = thisMonth();
     r.recovery ? recoveryView(r.recovery) : boot();
   });
@@ -100,12 +125,12 @@ function recoveryView(code, done = boot) {
 
 /* ---------- first-time setup ---------- */
 const SUGGEST = [['🏠', 'Housing'], ['🛒', 'Groceries'], ['💡', 'Utilities'], ['🚗', 'Transportation'], ['🍽️', 'Dining out'], ['🩺', 'Health'], ['🛡️', 'Insurance'], ['🎬', 'Entertainment'], ['👕', 'Shopping'], ['🔁', 'Subscriptions'], ['🧸', 'Kids'], ['🐾', 'Pets'], ['✈️', 'Travel'], ['🎁', 'Gifts'], ['🏦', 'Savings']];
-function wizard() {
+function wizard(shared) {
   const w = {step: 0, budget: 0, cats: SUGGEST.map(([icon, name]) => ({icon, name, on: false, limit_cents: 0}))};
   const draw = () => {
     const on = w.cats.filter(c => c.on);
     const body = [
-      () => `<div><h1>How much do you want to spend each month?</h1><p class="lead">Your total across everything. You can change it any time.</p></div><input class="big" name="budget" inputmode="decimal" placeholder="$0" aria-label="Monthly spending budget" autocomplete="off" value="${plain(w.budget)}">`,
+      () => `<div><h1>${shared ? `Set up ${esc(shared.name)}` : 'How much do you want to spend each month?'}</h1><p class="lead">${shared ? 'How much do you want to spend together each month?' : 'Your total across everything.'} You can change it any time.</p></div><input class="big" name="budget" inputmode="decimal" placeholder="$0" aria-label="Monthly spending budget" autocomplete="off" value="${plain(w.budget)}">`,
       () => `<div><h1>What do you spend money on?</h1><p class="lead">Pick your categories. You can add sub-categories later in Settings.</p></div>
         <div class="chips">${w.cats.map((c, i) => `<label class="chip"><input type="checkbox" name="c${i}" ${c.on ? 'checked' : ''}><span>${esc(c.icon)} ${esc(c.name)}</span></label>`).join('')}</div>
         <div class="inline"><input id="own" maxlength="40" placeholder="Add your own" aria-label="Add your own category" autocomplete="off"><button type="button" class="ghost" id="ownadd">Add</button></div>`,
@@ -113,7 +138,7 @@ function wizard() {
         <p id="rest" class="num" aria-live="polite"></p>${on.map(c => `<label class="alloc"><span class="ico">${esc(c.icon || '•')}</span><span>${esc(c.name)}</span><input name="a${w.cats.indexOf(c)}" inputmode="decimal" placeholder="$0" autocomplete="off" value="${plain(c.limit_cents)}"></label>`).join('')}`
     ][w.step]();
     panel(`<div class="steps" role="img" aria-label="Step ${w.step + 1} of 3">${[0, 1, 2].map(i => `<i class="${i <= w.step ? 'on' : ''}"></i>`).join('')}</div>
-      <form>${body}<p class="err" role="alert"></p><div class="foot">${w.step ? '<button type="button" class="ghost" id="back">Back</button>' : '<button type="button" class="link" id="quit">Sign out</button>'}<button type="submit" class="btn">${w.step === 2 ? 'Finish' : 'Continue'}</button></div></form>`, true);
+      <form>${body}<p class="err" role="alert"></p><div class="foot">${w.step ? '<button type="button" class="ghost" id="back">Back</button>' : `<button type="button" class="link" id="quit">${shared ? 'Not now' : 'Sign out'}</button>`}<button type="submit" class="btn">${w.step === 2 ? 'Finish' : 'Continue'}</button></div></form>`, true);
     const f = $('form');
     const keep = strict => {
       const read = (n, what) => { const c = toCents(f.elements[n].value); if (Number.isNaN(c)) { if (strict) throw Error(`Enter ${what} as a number, like 250.`); return 0; } return c; };
@@ -134,7 +159,7 @@ function wizard() {
       f.oninput = rest; rest();
     }
     if ($('#back')) $('#back').onclick = () => { keep(); w.step--; draw(); };
-    if ($('#quit')) $('#quit').onclick = signOut;
+    if ($('#quit')) $('#quit').onclick = shared ? () => { setBudget(''); shell(); load(); } : signOut;
     wire(f, async () => {
       keep(true);
       if (w.step === 0 && !w.budget) throw Error('Enter an amount, like 3000.');
@@ -149,7 +174,7 @@ function wizard() {
 }
 
 /* ---------- app shell ---------- */
-async function signOut() { try { await api('POST', 'logout'); } catch {} data = people = null; history.replaceState(null, '', location.pathname); boot(); }
+async function signOut() { try { await api('POST', 'logout'); } catch {} setBudget(''); data = people = null; history.replaceState(null, '', location.pathname); boot(); }
 const themeBtn = () => { const d = document.documentElement.dataset.theme === 'dark'; return `<button class="iconbtn" data-act="theme" aria-label="Switch to ${d ? 'light' : 'dark'} mode" title="Switch to ${d ? 'light' : 'dark'} mode">${icon(d ? 'sun' : 'moon')}</button>`; };
 function shell() {
   const nav = t => `<button class="nav" data-tab="${t}">${icon(t)}<span>${TABS[t]}</span></button>`;
@@ -158,13 +183,14 @@ function shell() {
     <main class="main" id="view"></main></div>`;
 }
 async function load() {
-  const m = month;
+  const m = month, b0 = bid;
   try {
     const d = await api('GET', 'month?m=' + m);
-    if (m !== month) return;
+    if (m !== month || b0 !== bid) return;
     data = d; render();
   } catch (e) {
-    if (m !== month || !$('#view')) return;
+    if (e.status === 410 && bid) { setBudget(''); toast('You no longer have access to that budget'); return boot(); }
+    if (m !== month || b0 !== bid || !$('#view')) return;
     $('#view').innerHTML = `<div class="empty"><p>${esc(e.message)}</p><button class="link" data-act="retry">Try again</button></div>`;
   }
 }
@@ -179,7 +205,7 @@ function render() {
   const [y, mo] = month.split('-');
   const label = new Date(y, mo - 1, 1).toLocaleDateString('en-US', {month: 'long', year: 'numeric'});
   const picker = `<div class="month"><button class="iconbtn" data-shift="-1" aria-label="Previous month">${icon('left')}</button><b>${label}</b><button class="iconbtn" data-shift="1" aria-label="Next month">${icon('right')}</button></div>`;
-  $('#view').innerHTML = `<div class="mobilebrand">${brand()}${themeBtn()}</div><div class="top"><h1>${TABS[tab]}</h1>${tab === 'settings' ? '' : picker}</div>${{overview, activity, settings}[tab]()}`;
+  $('#view').innerHTML = `<div class="mobilebrand">${switcher() || brand()}${themeBtn()}</div><div class="top"><div class="title"><h1>${TABS[tab]}</h1>${switcher()}</div>${tab === 'settings' ? '' : picker}</div>${{overview, activity, settings}[tab]()}`;
 }
 
 /* ---------- budget math ----------
@@ -224,7 +250,7 @@ function catName(id) {
 }
 function txRow(t, withDate) {
   const inc = t.kind === 'income', c = inc ? {icon: '💰', name: 'Income'} : catName(t.category_id);
-  const meta = [t.note ? c.name : '', withDate ? dayName(t.date) : ''].filter(Boolean).join(' · ');
+  const meta = [t.note ? c.name : '', bid ? t.by : '', withDate ? dayName(t.date) : ''].filter(Boolean).join(' · ');
   return `<button class="row" data-tx="${t.id}"><span class="ico">${esc(c.icon)}</span><span class="grow"><span class="line"><span class="name">${esc(t.note || c.name)}</span><span class="amt">${inc ? '+' : ''}${exact(t.amount_cents)}</span></span>${meta ? `<span class="sub">${esc(meta)}</span>` : ''}</span></button>`;
 }
 function dayName(d) {
@@ -245,7 +271,7 @@ function settings() {
   const status = !b ? `${money(a)} assigned to categories` : a > b ? `⚠ Categories add up to ${money(a)}, which is ${money(a - b)} over your budget` : `${money(a)} assigned to categories, ${money(b - a)} unassigned`;
   const th = getTheme();
   return `<div class="settings"><div class="stack">
-    <section class="card pad"><div><h2>Spending budget</h2><p class="sub">The most you want to spend each month.</p></div>
+    <section class="card pad"><div><h2>Spending budget${bid ? ': ' + esc(cur_budget().name) : ''}</h2><p class="sub">The most you want to spend each month.${bid ? ' Shared with everyone in this budget.' : ''}</p></div>
       <form data-form="budget"><div class="inline"><input name="budget" inputmode="decimal" placeholder="$0" autocomplete="off" aria-label="Monthly spending budget" value="${plain(b)}"><button type="submit" class="btn">Save</button></div><p class="err" role="alert"></p></form>
       ${b ? meter(a, b).replace(' near', '') : ''}<p class="sub">${status}</p></section>
     <section class="card list"><div class="chead"><h2>Categories</h2><button class="link" data-act="newcat">Add category</button></div>
@@ -254,10 +280,16 @@ function settings() {
     <section class="card pad"><h2>Appearance</h2><div class="seg" role="radiogroup" aria-label="Theme">${['light', 'dark', 'system'].map(t => `<label><input type="radio" name="theme" value="${t}" ${t === th ? 'checked' : ''}><span>${t[0].toUpperCase() + t.slice(1)}</span></label>`).join('')}</div></section>
     <section class="card pad"><div><h2>Account</h2><p class="sub">Signed in as ${esc(S.user.username)}${S.user.is_admin ? ' (administrator)' : ''}</p></div>
       <button class="ghost" data-act="password">Change password</button><button class="ghost" data-act="recovery">New recovery code</button><button class="ghost" data-act="signout">Sign out</button></section>
-    ${S.user.is_admin ? `<section class="card pad"><div><h2>People</h2><p class="sub">Everyone has their own private, encrypted budget.</p></div>
+    <section class="card pad"><div><h2>Shared budgets</h2><p class="sub">Optional. Budget together with someone else on this Ledger. Your own budget stays private.</p></div>
+      ${S.shared.map(b => `<div class="sharebox"><div class="setrow"><b>${esc(b.name)}</b><button class="mini" data-manage="${b.id}">Manage</button></div><p class="sub">${b.members.map(m => esc(m.username) + (m.is_owner ? ' (owner)' : '')).join(', ')}</p></div>`).join('')}
+      <button class="ghost" data-act="newshared">Create a shared budget</button><button class="ghost" data-act="join">Join with a link</button></section>
+    ${S.user.is_admin ? `<section class="card pad"><div><h2>Security</h2><p class="sub">Applies to everyone on this server.</p></div>
+      <div class="setrow"><span>Require HTTPS</span><b>${S.https_required ? 'On' : 'Off'}</b></div><p class="sub">${S.https_required ? 'Connections are encrypted. Devices show a warning until they trust the Ledger certificate.' : 'Plain HTTP works without a certificate, but passwords and budgets can be read by others on your network.'} Stored data is always encrypted.</p>
+      <button class="ghost" data-act="https">${S.https_required ? 'Make HTTPS optional' : 'Require HTTPS'}</button></section>
+    <section class="card pad"><div><h2>People</h2><p class="sub">Everyone has their own private, encrypted budget.</p></div>
       ${people ? people.people.map(p => `<div class="setrow"><span>${esc(p.username)}${p.is_admin ? ' <span class="sub">Admin</span>' : ''}</span>${p.id === S.user.id ? '' : `<button class="mini danger" data-person="${p.id}">Remove</button>`}</div>`).join('') + people.invites.map(i => `<div class="setrow"><span class="sub">Invitation, expires ${new Date(i.expires * 1000).toLocaleDateString()}</span><button class="mini danger" data-invite="${i.id}">Cancel</button></div>`).join('') : '<p class="sub">Loading…</p>'}
       <button class="ghost" data-act="invite">Invite someone</button></section>` : ''}
-    <p class="sub">Ledger ${esc(S.version)}</p>
+    <p class="sub">Ledger ${esc(S.version)}${S.https ? '' : ' · connection not encrypted'}</p>
   </div></div>`;
 }
 
@@ -328,13 +360,53 @@ function recoverySheet() {
       return true;
     }});
 }
+function linkSheet(url, note) {
+  sheet('Invitation link', `<div class="code" style="font-size:14px">${esc(url)}</div><p class="sub">${note}</p><button type="button" class="ghost" id="copy">Copy link</button>`, {});
+  $('#copy').onclick = async () => { try { await navigator.clipboard.writeText(url); toast('Copied'); } catch { toast('Select and copy the link above'); } };
+}
 async function invite() {
   try {
     const r = await api('POST', 'invites'), url = `${location.origin}/#invite=${r.code}`;
-    sheet('Invitation link', `<div class="code" style="font-size:14px">${esc(url)}</div><p class="sub">Send this to one person. It works once and expires in ${r.days} days. It won't be shown again.</p><button type="button" class="ghost" id="copy">Copy link</button>`, {});
-    $('#copy').onclick = async () => { try { await navigator.clipboard.writeText(url); toast('Copied'); } catch { toast('Select and copy the link above'); } };
+    linkSheet(url, `Send this to one person. It works once and expires in ${r.days} days. It won't be shown again.`);
     loadPeople();
   } catch (e) { toast(e.message); }
+}
+const nameField = v => `<label>Name<input name="name" maxlength="40" autocomplete="off" placeholder="Household" value="${esc(v)}" autofocus></label>`;
+function newShared() {
+  sheet('Create a shared budget', nameField('') + "<p class=\"sub\">It has its own spending budget and categories. You'll set those up next, then invite people.</p>", {label: 'Create', done: 'Created', save: async fd => {
+    const r = await api('POST', 'shared', {name: fd.get('name')});
+    S = await api('GET', 'state'); tab = 'overview'; $('#sheet').close(); await openBudget(r.id); return true;
+  }});
+}
+function joinShared() {
+  sheet('Join a shared budget', '<label>Invitation link<input name="link" autocomplete="off" spellcheck="false" autofocus></label>', {label: 'Join', done: 'Joined', save: async fd => {
+    const r = await api('POST', 'shared/join', {code: fd.get('link').trim().split('#join=').pop()});
+    S = await api('GET', 'state'); tab = 'overview'; $('#sheet').close(); await openBudget(r.id); return true;
+  }});
+}
+function manageShared(id) {
+  const b = S.shared.find(x => x.id === id), me = S.user.id;
+  const list = b.members.map(m => `<div class="setrow"><span>${esc(m.username)}${m.is_owner ? ' <span class="sub">Owner</span>' : ''}</span>${b.is_owner && m.id !== me ? `<button type="button" class="mini danger" data-kick="${m.id}">Remove</button>` : ''}</div>`).join('');
+  const alone = b.members.length === 1;
+  const f = sheet(esc(b.name), `${b.is_owner ? nameField(b.name).replace(' autofocus', '') : ''}<div>${list}</div>${b.is_owner ? '<button type="button" class="ghost" id="sinv">Invite someone</button>' : ''}${alone ? '' : `<button type="button" class="ghost" id="sleave">Leave this budget</button>`}`, {
+    save: b.is_owner && (async fd => { await api('PUT', 'shared/' + id, {name: fd.get('name')}); await refresh(); }), label: 'Save name',
+    del: b.is_owner && (async () => { await api('DELETE', 'shared/' + id); await refresh(); }), delLabel: 'Delete for everyone'});
+  const run = (btn, fn, msg) => { if (btn) btn.onclick = async () => {
+    if (!btn.dataset.sure) { btn.dataset.sure = 1; btn.textContent = 'Tap again to confirm'; return; }
+    try { await fn(); await refresh(); $('#sheet').close(); toast(msg); } catch (e) { $('.err', f).textContent = e.message; }
+  }; };
+  run($('#sleave', f), () => api('POST', `shared/${id}/leave`), 'You left the budget');
+  $$('[data-kick]', f).forEach(k => run(k, () => api('DELETE', `shared/${id}/members/${k.dataset.kick}`), 'Removed'));
+  if ($('#sinv', f)) $('#sinv', f).onclick = async () => {
+    try { const r = await api('POST', `shared/${id}/invites`); linkSheet(`${location.origin}/#join=${r.code}`, `Send this to someone who already has an account here. It works once and expires in ${r.days} days. Anyone with an account who has this link can join.`); }
+    catch (e) { $('.err', f).textContent = e.message; }
+  };
+}
+function httpsSheet() {
+  const off = S.https_required;
+  sheet(off ? 'Make HTTPS optional?' : 'Require HTTPS?', `<p>${off ? `People can then use http:// with no certificate. Anyone on your network could read passwords and budgets sent that way. Only do this on a network you trust.` : 'Plain HTTP will redirect to HTTPS, and anyone signed in over plain HTTP will be signed out.'}</p>${cur}`, {
+    label: off ? 'Make optional' : 'Require HTTPS', done: 'Saved',
+    save: async fd => { await api('PUT', 'https', {required: !off, current: fd.get('current')}); if (!off && !S.https) { location.reload(); return true; } await refresh(); }});
 }
 const removePerson = id => {
   const p = people.people.find(x => x.id === id);
@@ -350,12 +422,16 @@ $('#app').addEventListener('click', async e => {
   else if (D.tx) txSheet(data.transactions.find(t => t.id === D.tx));
   else if (D.cat) catSheet(data.categories.find(c => c.id === D.cat));
   else if (D.sub) catSheet(null, D.sub);
+  else if (D.manage) manageShared(D.manage);
   else if (D.person) removePerson(D.person);
   else if (D.invite) { try { await api('DELETE', 'invites/' + D.invite); loadPeople(); } catch (x) { toast(x.message); } }
-  else if (D.act) ({add: () => data && txSheet(), newcat: () => catSheet(), retry: load, signout: signOut, password: passwordSheet, recovery: recoverySheet, invite,
+  else if (D.act) ({add: () => data && txSheet(), newcat: () => catSheet(), retry: load, signout: signOut, password: passwordSheet, recovery: recoverySheet, invite, newshared: newShared, join: joinShared, https: httpsSheet,
     theme: () => { setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'); render(); }})[D.act]?.();
 });
-$('#app').addEventListener('change', e => { if (e.target.name === 'theme') setTheme(e.target.value); });
+$('#app').addEventListener('change', e => {
+  if (e.target.name === 'theme') setTheme(e.target.value);
+  if (e.target.matches('.switch')) openBudget(e.target.value);
+});
 $('#app').addEventListener('submit', async e => {
   if (e.target.dataset.form !== 'budget') return;
   e.preventDefault();

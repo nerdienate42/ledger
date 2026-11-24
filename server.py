@@ -3,7 +3,9 @@
 
 Everything personal is encrypted at rest. Each account has a random data key,
 stored only wrapped: by the password, by the recovery code, and by each live
-session token (which only the browser holds).
+session token (which only the browser holds). A personal budget uses the account's
+data key; a shared budget has its own key, wrapped once per member. HTTPS is
+separate, and the administrator can make it optional.
 """
 import datetime as dt
 import hashlib
@@ -28,7 +30,8 @@ ENV = os.environ.get("LEDGER_ENV", "dev")
 PORT = int(os.environ.get("LEDGER_PORT", "8081"))
 DB = os.environ.get("LEDGER_DB", str(ROOT / "dev.db"))
 HOSTS = set(os.environ.get("LEDGER_HOSTS", "localhost,ledger,ledger.local,ledger.lan").split(","))
-COOKIE = f"__Host-ledger-{ENV}"
+HTTPS_PORT = os.environ.get("LEDGER_HTTPS_PORT", "443")
+VERSION, BUILD = "0.1", 3  # bump BUILD for every build handed over for review
 SESSION_DAYS = 30
 INVITE_DAYS = 7
 MAX_CENTS = 10**11
@@ -70,14 +73,22 @@ def m2(c):
              created TEXT NOT NULL, salt BLOB NOT NULL, wrapped BLOB NOT NULL,
              rsalt BLOB NOT NULL, rwrapped BLOB NOT NULL, settings BLOB NOT NULL)""",
         """CREATE TABLE sessions(hash BLOB PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-             wrapped BLOB NOT NULL, expires INTEGER NOT NULL)""",
+             wrapped BLOB NOT NULL, expires INTEGER NOT NULL, https INTEGER NOT NULL)""",
+        """CREATE TABLE config(key TEXT PRIMARY KEY, value TEXT NOT NULL)""",
+        # A personal budget has its owner's id; a shared one has rows in members.
+        """CREATE TABLE budgets(id TEXT PRIMARY KEY, shared INTEGER NOT NULL, data BLOB)""",
+        """CREATE TABLE members(budget_id TEXT NOT NULL REFERENCES budgets(id) ON DELETE CASCADE,
+             user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, is_owner INTEGER NOT NULL,
+             wrapped BLOB NOT NULL, PRIMARY KEY(budget_id, user_id))""",
+        """CREATE TABLE share_invites(id TEXT PRIMARY KEY, budget_id TEXT NOT NULL REFERENCES budgets(id) ON DELETE CASCADE,
+             hash BLOB NOT NULL UNIQUE, wrapped BLOB NOT NULL, expires INTEGER NOT NULL)""",
         """CREATE TABLE invites(id TEXT PRIMARY KEY, hash BLOB NOT NULL UNIQUE, expires INTEGER NOT NULL)""",
-        """CREATE TABLE categories(id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        """CREATE TABLE categories(id TEXT PRIMARY KEY, budget_id TEXT NOT NULL REFERENCES budgets(id) ON DELETE CASCADE,
              data BLOB NOT NULL)""",
-        """CREATE TABLE transactions(id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        """CREATE TABLE transactions(id TEXT PRIMARY KEY, budget_id TEXT NOT NULL REFERENCES budgets(id) ON DELETE CASCADE,
              month TEXT NOT NULL, data BLOB NOT NULL)""",
-        "CREATE INDEX cat_user ON categories(user_id)",
-        "CREATE INDEX tx_user_month ON transactions(user_id, month)",
+        "CREATE INDEX cat_budget ON categories(budget_id)",
+        "CREATE INDEX tx_budget_month ON transactions(budget_id, month)",
     ):
         c.execute(sql)
 
@@ -94,7 +105,8 @@ def init_db():
             for i, fn in enumerate(MIGRATIONS[v:], v + 1):
                 fn(c)
                 c.execute(f"PRAGMA user_version={i}")
-            c.execute("DELETE FROM sessions WHERE expires<?", (int(time.time()),))
+            for t in ("sessions", "invites", "share_invites"):
+                c.execute(f"DELETE FROM {t} WHERE expires<?", (int(time.time()),))
 
 
 # ---------- crypto ----------
@@ -218,11 +230,11 @@ def limit_keys(ip, name):
 
 
 # ---------- accounts ----------
-def start_session(c, uid, dek):
+def start_session(h, c, uid, dek):
     token = secrets.token_urlsafe(32)
-    c.execute("INSERT INTO sessions VALUES(?,?,?,?)",
+    c.execute("INSERT INTO sessions VALUES(?,?,?,?,?)",
               (sha("id:" + token), uid, seal(sha("key:" + token), dek, "session:" + uid),
-               int(time.time()) + SESSION_DAYS * 86400))
+               int(time.time()) + SESSION_DAYS * 86400, int(h.https())))
     return token
 
 
@@ -261,8 +273,9 @@ def register(h, c, b):
         c.execute("INSERT INTO users VALUES(?,?,?,?,?,?,?,?,?)",
                   (uid, name, int(first), dt.date.today().isoformat(), salt, wrapped, rsalt, rwrapped,
                    seal_json(dek, {"budget_cents": 0, "onboarded": False}, "settings:" + uid)))
+        c.execute("INSERT INTO budgets VALUES(?,0,NULL)", (uid,))
         c.execute("DELETE FROM invites WHERE hash=?", (sha(invite),))
-        h.set_token = start_session(c, uid, dek)
+        h.set_token = start_session(h, c, uid, dek)
     LIMIT.clear(*keys)
     return {"recovery": code}
 
@@ -276,7 +289,7 @@ def login(h, c, b):
     if not dek:
         raise Bad("Wrong username or password.", 403)
     with writing(c):
-        h.set_token = start_session(c, u["id"], dek)
+        h.set_token = start_session(h, c, u["id"], dek)
     LIMIT.clear(*keys)
     return {"ok": True}
 
@@ -296,7 +309,7 @@ def recover(h, c, b):
         c.execute("UPDATE users SET salt=?,wrapped=?,rsalt=?,rwrapped=? WHERE id=?",
                   (salt, wrapped, rsalt, rwrapped, u["id"]))
         c.execute("DELETE FROM sessions WHERE user_id=?", (u["id"],))
-        h.set_token = start_session(c, u["id"], dek)
+        h.set_token = start_session(h, c, u["id"], dek)
     LIMIT.clear(*keys)
     return {"recovery": new}
 
@@ -317,7 +330,7 @@ def session_user(h, c):
     if not token:
         return None
     r = c.execute("""SELECT u.id,u.username,u.is_admin,u.settings,s.wrapped FROM sessions s JOIN users u ON u.id=s.user_id
-                     WHERE s.hash=? AND s.expires>?""", (sha("id:" + token), int(time.time()))).fetchone()
+                     WHERE s.hash=? AND s.expires>? AND s.https=?""", (sha("id:" + token), int(time.time()), int(h.https()))).fetchone()
     if not r:
         return None
     dek = unseal(sha("key:" + token), r["wrapped"], "session:" + r["id"])
@@ -326,12 +339,110 @@ def session_user(h, c):
 
 
 # ---------- budget data ----------
+def open_budget(c, u, bid):
+    """The budget a request works on: the user's own by default, or a shared one they belong to."""
+    if not bid or bid == u["id"]:
+        return {"id": u["id"], "dek": u["dek"], "shared": False, "settings": u["settings"], "user": u}
+    r = c.execute("""SELECT b.id,b.data,m.wrapped,m.is_owner FROM members m JOIN budgets b ON b.id=m.budget_id
+                     WHERE m.budget_id=? AND m.user_id=?""", (bid, u["id"])).fetchone()
+    if not r:
+        raise Bad("You don't have access to that budget.", 410)
+    key = unseal(u["dek"], r["wrapped"], f"member:{bid}:{u['id']}")
+    return {"id": bid, "dek": key, "shared": True, "is_owner": bool(r["is_owner"]), "user": u,
+            "settings": open_json(key, r["data"], "budget:" + bid)}
+
+
+def save_settings(c, b, **changes):
+    b["settings"].update(changes)
+    if b["shared"]:
+        c.execute("UPDATE budgets SET data=? WHERE id=?", (seal_json(b["dek"], b["settings"], "budget:" + b["id"]), b["id"]))
+    else:
+        c.execute("UPDATE users SET settings=? WHERE id=?",
+                  (seal_json(b["dek"], b["settings"], "settings:" + b["id"]), b["id"]))
+
+
+def add_member(c, u, bid, key, owner):
+    c.execute("INSERT INTO members VALUES(?,?,?,?)", (bid, u["id"], int(owner), seal(u["dek"], key, f"member:{bid}:{u['id']}")))
+
+
+def shared_budgets(c, u):
+    out = []
+    for r in c.execute("SELECT budget_id FROM members WHERE user_id=? ORDER BY rowid", (u["id"],)).fetchall():
+        b = open_budget(c, u, r[0])
+        out.append({"id": b["id"], "name": b["settings"]["name"], "is_owner": b["is_owner"],
+                    "onboarded": b["settings"]["onboarded"],
+                    "members": [dict(x) for x in c.execute(
+                        "SELECT u.id,u.username,m.is_owner FROM members m JOIN users u ON u.id=m.user_id WHERE m.budget_id=? ORDER BY m.rowid", (b["id"],))]})
+    return out
+
+
+def leave(c, bid, uid):
+    """Remove a member; pass ownership on, and delete a budget nobody is left in."""
+    c.execute("DELETE FROM members WHERE budget_id=? AND user_id=?", (bid, uid))
+    # Open links hold the budget key, and the leaver may have made them.
+    c.execute("DELETE FROM share_invites WHERE budget_id=?", (bid,))
+    left = c.execute("SELECT user_id,is_owner FROM members WHERE budget_id=? ORDER BY is_owner DESC,rowid", (bid,)).fetchone()
+    if not left:
+        c.execute("DELETE FROM budgets WHERE id=?", (bid,))
+    elif not left["is_owner"]:
+        c.execute("UPDATE members SET is_owner=1 WHERE budget_id=? AND user_id=?", (bid, left["user_id"]))
+
+
+def route_shared(c, u, method, path, b):
+    if (method, path) == ("POST", "/api/shared"):
+        bid, key = new_id(), os.urandom(32)
+        data = {"name": text(b.get("name"), 40, True), "budget_cents": 0, "onboarded": False}
+        c.execute("INSERT INTO budgets VALUES(?,1,?)", (bid, seal_json(key, data, "budget:" + bid)))
+        add_member(c, u, bid, key, True)
+        return {"id": bid}
+    if (method, path) == ("POST", "/api/shared/join"):
+        code = b.get("code") if isinstance(b.get("code"), str) else ""
+        r = c.execute("SELECT * FROM share_invites WHERE hash=? AND expires>?", (sha("id:" + code), int(time.time()))).fetchone()
+        if not r:
+            raise Bad("That link is invalid or has expired.", 403)
+        if c.execute("SELECT 1 FROM members WHERE budget_id=? AND user_id=?", (r["budget_id"], u["id"])).fetchone():
+            raise Bad("You're already in that budget.")
+        add_member(c, u, r["budget_id"], unseal(sha("key:" + code), r["wrapped"], "share:" + r["budget_id"]), False)
+        c.execute("DELETE FROM share_invites WHERE id=?", (r["id"],))
+        return {"id": r["budget_id"]}
+    m = re.fullmatch(r"/api/shared/([0-9a-f]{16})(?:/(invites|leave|members)(?:/([0-9a-f]{16}))?)?", path)
+    if not m or m[1] == u["id"]:
+        raise Bad("Not found.", 404)
+    bd, what, who = open_budget(c, u, m[1]), m[2], m[3]
+    if (method, what, who) == ("POST", "leave", None):
+        leave(c, bd["id"], u["id"])
+        return {"ok": True}
+    if not bd["is_owner"]:
+        raise Bad("Only the budget's owner can do that.", 403)
+    if (method, what, who) == ("POST", "invites", None):
+        code = secrets.token_urlsafe(24)
+        c.execute("INSERT INTO share_invites VALUES(?,?,?,?,?)",
+                  (new_id(), bd["id"], sha("id:" + code), seal(sha("key:" + code), bd["dek"], "share:" + bd["id"]),
+                   int(time.time()) + INVITE_DAYS * 86400))
+        return {"code": code, "days": INVITE_DAYS}
+    if (method, what) == ("DELETE", "members") and who and who != u["id"]:
+        leave(c, bd["id"], who)
+        return {"ok": True}
+    if (method, what) == ("PUT", None):
+        save_settings(c, bd, name=text(b.get("name"), 40, True))
+        return {"ok": True}
+    if (method, what) == ("DELETE", None):
+        c.execute("DELETE FROM budgets WHERE id=?", (bd["id"],))
+        return {"ok": True}
+    raise Bad("Not found.", 404)
+
+
+def https_required(c):
+    r = c.execute("SELECT value FROM config WHERE key='https_required'").fetchone()
+    return not r or r["value"] == "1"
+
+
 def aad(table, u, id_):
     return f"{table}:{u['id']}:{id_}"
 
 
 def get_row(c, u, table, id_):
-    r = c.execute(f"SELECT * FROM {table} WHERE id=? AND user_id=?", (id_, u["id"])).fetchone()
+    r = c.execute(f"SELECT * FROM {table} WHERE id=? AND budget_id=?", (id_, u["id"])).fetchone()
     if not r:
         raise Bad("Not found.", 404)
     return open_json(u["dek"], r["data"], aad(table, u, id_))
@@ -339,7 +450,7 @@ def get_row(c, u, table, id_):
 
 def list_rows(c, u, table, where="", args=()):
     return [{"id": r["id"], **open_json(u["dek"], r["data"], aad(table, u, r["id"]))} for r in c.execute(
-        f"SELECT * FROM {table} WHERE user_id=? {where} ORDER BY rowid", (u["id"], *args))]
+        f"SELECT * FROM {table} WHERE budget_id=? {where} ORDER BY rowid", (u["id"], *args))]
 
 
 def put_cat(c, u, obj, id_=None):
@@ -349,7 +460,7 @@ def put_cat(c, u, obj, id_=None):
     if new:
         c.execute("INSERT INTO categories VALUES(?,?,?)", (id_, u["id"], blob))
     else:
-        c.execute("UPDATE categories SET data=? WHERE id=? AND user_id=?", (blob, id_, u["id"]))
+        c.execute("UPDATE categories SET data=? WHERE id=? AND budget_id=?", (blob, id_, u["id"]))
     return id_
 
 
@@ -388,12 +499,6 @@ def parse_tx(c, u, b, current=None):
             "category_id": cat, "note": text(b.get("note"), 120)}
 
 
-def save_settings(c, u, **changes):
-    u["settings"].update(changes)
-    c.execute("UPDATE users SET settings=? WHERE id=?",
-              (seal_json(u["dek"], u["settings"], "settings:" + u["id"]), u["id"]))
-
-
 def route(h, c, method, path, q, b):
     key = (method, path)
     if key == ("GET", "/api/health"):
@@ -408,8 +513,10 @@ def route(h, c, method, path, q, b):
 
     u = session_user(h, c)
     if key == ("GET", "/api/state"):
-        return {"env": ENV, "version": version(),
+        return {"env": ENV, "version": f"v{VERSION} (build {BUILD})",
                 "first_run": not c.execute("SELECT 1 FROM users").fetchone(),
+                "https_required": https_required(c), "https": h.https(),
+                "shared": shared_budgets(c, u) if u else [],
                 "user": u and {k: u[k] for k in ("id", "username", "is_admin", "settings")}}
     if not u:
         raise Bad("Please sign in.", 401)
@@ -433,59 +540,6 @@ def route(h, c, method, path, q, b):
         with writing(c):
             c.execute("UPDATE users SET rsalt=?,rwrapped=? WHERE id=?", (rsalt, rwrapped, u["id"]))
         return {"recovery": code}
-    if key == ("GET", "/api/month"):
-        m = q.get("m", "")
-        if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", m):
-            raise Bad("Invalid month.")
-        txs = list_rows(c, u, "transactions", "AND month=?", (m,))
-        return {"settings": u["settings"], "categories": list_rows(c, u, "categories"),
-                "transactions": sorted(txs[::-1], key=lambda t: t["date"], reverse=True)}
-    if key == ("PUT", "/api/settings"):
-        with writing(c):
-            u = session_user(h, c)
-            save_settings(c, u, budget_cents=cents(b.get("budget_cents")))
-        return {"ok": True}
-    if key == ("POST", "/api/onboard"):
-        cats = b.get("categories")
-        if not isinstance(cats, list) or len(cats) > 60 or not all(isinstance(x, dict) for x in cats):
-            raise Bad("Invalid categories.")
-        with writing(c):
-            u = session_user(h, c)
-            if u["settings"]["onboarded"]:
-                raise Bad("Setup is already complete.")
-            for x in cats:
-                put_cat(c, u, parse_cat(x, None))
-            save_settings(c, u, budget_cents=cents(b.get("budget_cents")), onboarded=True)
-        return {"ok": True}
-    if key == ("POST", "/api/transactions"):
-        with writing(c):
-            t, id_ = parse_tx(c, u, b), new_id()
-            c.execute("INSERT INTO transactions VALUES(?,?,?,?)",
-                      (id_, u["id"], t["date"][:7], seal_json(u["dek"], t, aad("transactions", u, id_))))
-        return {"id": id_}
-    if key == ("POST", "/api/categories"):
-        with writing(c):
-            return {"id": add_cat(c, u, b)}
-
-    m = re.fullmatch(r"/api/(transactions|categories)/([0-9a-f]{16})", path)
-    if m and method in ("PUT", "DELETE"):
-        table, id_ = m.groups()
-        with writing(c):
-            old = get_row(c, u, table, id_)
-            if table == "transactions" and method == "PUT":
-                t = parse_tx(c, u, b, old["category_id"])
-                c.execute("UPDATE transactions SET month=?,data=? WHERE id=?",
-                          (t["date"][:7], seal_json(u["dek"], t, aad(table, u, id_)), id_))
-            elif table == "transactions":
-                c.execute("DELETE FROM transactions WHERE id=?", (id_,))
-            elif method == "PUT":
-                put_cat(c, u, {**parse_cat(b, old["parent"]), "archived": old["archived"]}, id_)
-            else:  # archive, so past transactions keep their category
-                for x in list_rows(c, u, "categories"):
-                    if id_ in (x["id"], x["parent"]):
-                        put_cat(c, u, {**{k: v for k, v in x.items() if k != "id"}, "archived": True}, x["id"])
-        return {"ok": True}
-
     if path.startswith(("/api/people", "/api/invites")):
         if not u["is_admin"]:
             raise Bad("Only the administrator can do that.", 403)
@@ -502,16 +556,90 @@ def route(h, c, method, path, q, b):
             if m and method == "DELETE":
                 if m[2] == u["id"]:
                     raise Bad("You can't remove your own account.")
+                if m[1] == "people":
+                    for x in c.execute("SELECT budget_id FROM members WHERE user_id=?", (m[2],)).fetchall():
+                        leave(c, x[0], m[2])
+                    c.execute("DELETE FROM budgets WHERE id=? AND shared=0", (m[2],))
                 table = "users" if m[1] == "people" else "invites"
                 if not c.execute(f"DELETE FROM {table} WHERE id=?", (m[2],)).rowcount:
                     raise Bad("Not found.", 404)
                 return {"ok": True}
+        raise Bad("Not found.", 404)
+    if path.startswith("/api/shared"):
+        with writing(c):
+            return route_shared(c, u, method, path, b)
+    if key == ("PUT", "/api/https"):
+        if not u["is_admin"]:
+            raise Bad("Only the administrator can do that.", 403)
+        if type(b.get("required")) is not bool:
+            raise Bad("Invalid request.")
+        recheck(h, c, u, secret(b, "current"))
+        with writing(c):
+            c.execute("INSERT OR REPLACE INTO config VALUES('https_required',?)", (str(int(b["required"])),))
+            if b["required"]:  # these tokens have travelled unencrypted
+                c.execute("DELETE FROM sessions WHERE https=0")
+        return {"ok": True}
+
+    bd = open_budget(c, u, q.get("b"))
+    if key == ("GET", "/api/month"):
+        m = q.get("m", "")
+        if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", m):
+            raise Bad("Invalid month.")
+        txs = list_rows(c, bd, "transactions", "AND month=?", (m,))
+        return {"settings": bd["settings"], "categories": list_rows(c, bd, "categories"),
+                "transactions": sorted(txs[::-1], key=lambda t: t["date"], reverse=True)}
+    if key == ("PUT", "/api/settings"):
+        with writing(c):
+            bd = open_budget(c, session_user(h, c), q.get("b"))
+            save_settings(c, bd, budget_cents=cents(b.get("budget_cents")))
+        return {"ok": True}
+    if key == ("POST", "/api/onboard"):
+        cats = b.get("categories")
+        if not isinstance(cats, list) or len(cats) > 60 or not all(isinstance(x, dict) for x in cats):
+            raise Bad("Invalid categories.")
+        with writing(c):
+            bd = open_budget(c, session_user(h, c), q.get("b"))
+            if bd["settings"]["onboarded"]:
+                raise Bad("Setup is already complete.")
+            for x in cats:
+                put_cat(c, bd, parse_cat(x, None))
+            save_settings(c, bd, budget_cents=cents(b.get("budget_cents")), onboarded=True)
+        return {"ok": True}
+    if key == ("POST", "/api/transactions"):
+        with writing(c):
+            t, id_ = {**parse_tx(c, bd, b), "by": u["username"]}, new_id()
+            c.execute("INSERT INTO transactions VALUES(?,?,?,?)",
+                      (id_, bd["id"], t["date"][:7], seal_json(bd["dek"], t, aad("transactions", bd, id_))))
+        return {"id": id_}
+    if key == ("POST", "/api/categories"):
+        with writing(c):
+            return {"id": add_cat(c, bd, b)}
+
+    m = re.fullmatch(r"/api/(transactions|categories)/([0-9a-f]{16})", path)
+    if m and method in ("PUT", "DELETE"):
+        table, id_ = m.groups()
+        with writing(c):
+            old = get_row(c, bd, table, id_)
+            if table == "transactions" and method == "PUT":
+                t = {**parse_tx(c, bd, b, old["category_id"]), "by": old.get("by", "")}
+                c.execute("UPDATE transactions SET month=?,data=? WHERE id=?",
+                          (t["date"][:7], seal_json(bd["dek"], t, aad(table, bd, id_)), id_))
+            elif table == "transactions":
+                c.execute("DELETE FROM transactions WHERE id=?", (id_,))
+            elif method == "PUT":
+                put_cat(c, bd, {**parse_cat(b, old["parent"]), "archived": old["archived"]}, id_)
+            else:  # archive, so past transactions keep their category
+                for x in list_rows(c, bd, "categories"):
+                    if id_ in (x["id"], x["parent"]):
+                        put_cat(c, bd, {**{k: v for k, v in x.items() if k != "id"}, "archived": True}, x["id"])
+        return {"ok": True}
+
     raise Bad("Not found.", 404)
 
 
 def version():
     v = ROOT / "VERSION"
-    return v.read_text().strip() if v.exists() else "dev"
+    return v.read_text().strip() if v.exists() else f"v{VERSION}-build.{BUILD}"
 
 
 # ---------- http ----------
@@ -528,9 +656,29 @@ class Handler(BaseHTTPRequestHandler):
     def ip(self):  # Only Caddy on this machine can reach us; it sets X-Forwarded-For.
         return self.headers.get("X-Forwarded-For", self.client_address[0]).split(",")[-1].strip()
 
+    def https(self):  # Caddy overwrites this header
+        return self.headers.get("X-Forwarded-Proto") == "https"
+
+    def cookie(self):  # separate names, so a plain-HTTP login can never stand in for a secure one
+        return ("__Host-" if self.https() else "") + f"ledger-{ENV}"
+
+    def require_https(self, c, path):
+        """True if this plain-HTTP request was turned away."""
+        if self.https() or path == "/api/health" or not https_required(c):
+            return False
+        if self.command != "GET":
+            raise Bad("HTTPS is required. Reload the page.", 403)
+        host = re.sub(r":\d+$", "", self.headers.get("Host", ""))
+        self.send_response(307)
+        self.send_header("Location", f"https://{host}{'' if HTTPS_PORT == '443' else ':' + HTTPS_PORT}/")
+        self.send_header("Content-Length", "0")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        return True
+
     def token(self):
         try:
-            m = SimpleCookie(self.headers.get("Cookie", "")).get(COOKIE)
+            m = SimpleCookie(self.headers.get("Cookie", "")).get(self.cookie())
         except CookieError:
             return None
         return m.value if m and len(m.value) < 100 else None
@@ -552,7 +700,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header(k, v)
         if self.set_token is not None and code == 200:
             age = SESSION_DAYS * 86400 if self.set_token else 0
-            self.send_header("Set-Cookie", f"{COOKIE}={self.set_token}; Path=/; Max-Age={age}; Secure; HttpOnly; SameSite=Strict")
+            self.send_header("Set-Cookie", f"{self.cookie()}={self.set_token}; Path=/; Max-Age={age}; {'Secure; ' if self.https() else ''}HttpOnly; SameSite=Strict")
         if self.close_connection:
             self.send_header("Connection", "close")
         self.end_headers()
@@ -577,6 +725,9 @@ class Handler(BaseHTTPRequestHandler):
                     raise Bad("Invalid request.")
             if not self.host_ok():
                 raise Bad("Unknown host name. Add it to LEDGER_HOSTS.", 403)
+            with closing(connect()) as c:
+                if self.require_https(c, path):
+                    return
             if self.command == "GET" and path in STATIC:
                 f, ctype = STATIC[path]
                 return self.send(200, (ROOT / "static" / f).read_bytes(), ctype, "no-cache")

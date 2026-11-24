@@ -15,33 +15,6 @@
 	}
 }
 
-# Production
-https://192.168.1.16, https://ledger, https://ledger.local, https://ledger.lan {
-	tls internal
-	encode gzip
-	reverse_proxy 127.0.0.1:8080 {
-		# Cookies ignore ports, so keep each instance from seeing the other's sessions.
-		header_up Cookie "__Host-ledger-dev=[^;]*" "x=0"
-	}
-}
-
-# Development
-https://192.168.1.16:8443, https://ledger:8443, https://ledger.local:8443, https://ledger.lan:8443 {
-	tls internal
-	encode gzip
-	reverse_proxy 127.0.0.1:8081 {
-		header_up Cookie "__Host-ledger-prod=[^;]*" "x=0"
-	}
-}
-
-# Plain HTTP only redirects, and offers the certificate so devices can trust it.
-http:// {
-	handle /ledger-ca.crt {
-		root * /etc/ledger/public
-		header Content-Type application/x-x509-ca-cert
-		file_server
-	}
-	handle {
-		redir https://{host}{uri} 308
-	}
-}
+# One file per instance; production's is only replaced by ledger-deploy.
+import /etc/caddy/ledger-prod.caddy
+import /etc/caddy/ledger-dev.caddy

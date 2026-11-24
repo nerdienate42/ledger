@@ -159,3 +159,7 @@ dialog[open]{animation:in .16s ease-out}
  #toast{bottom:calc(92px + env(safe-area-inset-bottom))}
  .panel .card{padding:22px}.center{place-items:start center}
 }
+.title{display:flex;align-items:center;gap:14px;min-width:0}
+.switch{width:auto;max-width:220px;min-height:40px;padding:6px 10px;font-size:15px;background:var(--card);text-overflow:ellipsis}
+.mobilebrand .switch{font-weight:600;min-height:44px;font-size:16px}
+@media(max-width:640px){.top .switch{display:none}}

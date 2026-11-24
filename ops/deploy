@@ -7,6 +7,7 @@ if [ ! -d "$rel" ]; then
   tmp=$(mktemp -d $B/releases/.tmp.XXXX); git -C $B/dev archive "$tag" | tar -x -C "$tmp"
   echo "$tag" > "$tmp/VERSION"; chmod 755 "$tmp"; mv "$tmp" "$rel"
 fi
+caddyf=/etc/caddy/ledger-prod.caddy; cp $caddyf /var/backups/ledger/ledger-prod.caddy.prev
 old=$(readlink $B/prod || true); bak=""
 systemctl stop ledger@prod
 if [ -f $db ]; then
@@ -14,13 +15,14 @@ if [ -f $db ]; then
   python3 -I -c 'import sqlite3,sys;a=sqlite3.connect(sys.argv[1]);b=sqlite3.connect(sys.argv[2]);a.backup(b);b.close();a.close()' $db "$bak"
   chown ledger-prod:ledger-prod $db*
 fi
+if [ -f "$rel/ops/ledger-prod.caddy" ]; then cp "$rel/ops/ledger-prod.caddy" $caddyf; systemctl restart caddy || true; fi
 ln -sfn "$rel" $B/prod; systemctl start ledger@prod || true
 for i in {1..20}; do
-  if python3 -I -c 'import json,sys,urllib.request as u;sys.exit(json.load(u.urlopen("http://127.0.0.1:8080/api/health"))["version"]!=sys.argv[1])' "$tag" 2>/dev/null; then echo "Production is now $tag"; exit 0; fi
+  if python3 -I -c 'import json,sys,urllib.request as u;sys.exit(json.load(u.urlopen("http://127.0.0.1:8080/api/health"))["version"]!=sys.argv[1])' "$tag" 2>/dev/null && systemctl -q is-active caddy; then echo "Production is now $tag"; exit 0; fi
   sleep .5
 done
 echo "Health check FAILED"
-systemctl stop ledger@prod
+systemctl stop ledger@prod; cp /var/backups/ledger/ledger-prod.caddy.prev $caddyf; systemctl restart caddy || true
 if [ -n "$old" ]; then
   ln -sfn "$old" $B/prod
   if [ -n "$bak" ]; then rm -f $db-wal $db-shm; cp "$bak" $db; chown ledger-prod:ledger-prod $db; fi
