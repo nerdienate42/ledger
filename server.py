@@ -1,20 +1,26 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 The Ledger authors
 """Ledger: an open-source personal budgeting app.
 
 Everything personal is encrypted at rest. Each account has a random data key,
 stored only wrapped: by the password, by the recovery code, and by each live
 session token (which only the browser holds). A personal budget uses the account's
 data key; a shared budget has its own key, wrapped once per member. HTTPS is
-separate, and the administrator can make it optional.
+separate, and optional. Someone who turns encryption off has their data key stored
+beside their data (users.open_key), so the database file alone can be read.
 """
 import datetime as dt
 import hashlib
+import io
 import ipaddress
 import json
 import os
 import re
 import secrets
 import sqlite3
+import sys
+import tarfile
 import threading
 import time
 from contextlib import closing, contextmanager
@@ -31,7 +37,9 @@ PORT = int(os.environ.get("LEDGER_PORT", "8081"))
 DB = os.environ.get("LEDGER_DB", str(ROOT / "dev.db"))
 HOSTS = set(os.environ.get("LEDGER_HOSTS", "localhost,ledger,ledger.local,ledger.lan").split(","))
 HTTPS_PORT = os.environ.get("LEDGER_HTTPS_PORT", "443")
-VERSION, BUILD = "0.1", 3  # bump BUILD for every build handed over for review
+PROXY_IP = os.environ.get("LEDGER_PROXY_IP", "")  # an outer reverse proxy, if any
+HOSTS |= {h for h in re.split(r"[ ,]+", os.environ.get("LEDGER_DOMAIN", "").lower()) if h}
+VERSION, BUILD = "0.1", 4  # bump BUILD for every build handed over for review
 SESSION_DAYS = 30
 INVITE_DAYS = 7
 MAX_CENTS = 10**11
@@ -93,8 +101,12 @@ def m2(c):
         c.execute(sql)
 
 
+def m3(c):
+    c.execute("ALTER TABLE users ADD COLUMN open_key BLOB")  # set only when encryption is off
+
+
 # Append new migrations; never edit one that has been deployed.
-MIGRATIONS = [m1, m2]
+MIGRATIONS = [m1, m2, m3]
 
 
 def init_db():
@@ -253,6 +265,9 @@ def unwrap(secret_, salt, blob, uid, kind):
 def register(h, c, b):
     name, pw = username(b), new_password(b)
     invite = b.get("invite") if isinstance(b.get("invite"), str) else ""
+    encrypt, want_https = b.get("encrypt") is not False, b.get("require_https") is True
+    if want_https and not h.https():
+        raise Bad("Open Ledger over https:// to turn that on.")
     keys = limit_keys(h.ip(), "register")
     LIMIT.attempt(*keys)
 
@@ -270,14 +285,17 @@ def register(h, c, b):
     rsalt, rwrapped = wrap(norm_recovery(code), uid, "recovery", dek)
     with writing(c):
         first = check()
-        c.execute("INSERT INTO users VALUES(?,?,?,?,?,?,?,?,?)",
+        c.execute("INSERT INTO users VALUES(?,?,?,?,?,?,?,?,?,?)",
                   (uid, name, int(first), dt.date.today().isoformat(), salt, wrapped, rsalt, rwrapped,
-                   seal_json(dek, {"budget_cents": 0, "onboarded": False}, "settings:" + uid)))
+                   seal_json(dek, {"budget_cents": 0, "onboarded": False}, "settings:" + uid),
+                   None if encrypt else dek))
+        if first:
+            set_https(c, want_https)
         c.execute("INSERT INTO budgets VALUES(?,0,NULL)", (uid,))
         c.execute("DELETE FROM invites WHERE hash=?", (sha(invite),))
         h.set_token = start_session(h, c, uid, dek)
     LIMIT.clear(*keys)
-    return {"recovery": code}
+    return {"recovery": code if encrypt else None}
 
 
 def login(h, c, b):
@@ -325,16 +343,47 @@ def recheck(h, c, u, pw):
     return dek
 
 
+def reset_password(c, uid):
+    """Give an unencrypted account a temporary password."""
+    r = c.execute("SELECT open_key FROM users WHERE id=?", (uid,)).fetchone()
+    if not r:
+        raise Bad("Not found.", 404)
+    if not r["open_key"]:
+        raise Bad("That account is encrypted. Only its recovery code can reset the password.")
+    temp = new_recovery()[:19]
+    salt, wrapped = wrap(temp, uid, "password", r["open_key"])
+    with writing(c):
+        c.execute("UPDATE users SET salt=?,wrapped=? WHERE id=?", (salt, wrapped, uid))
+        c.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
+    return temp
+
+
+def set_encryption(h, c, u, b):
+    if type(b.get("encrypted")) is not bool:
+        raise Bad("Invalid request.")
+    dek = recheck(h, c, u, secret(b, "current"))
+    if not b["encrypted"]:
+        with writing(c):
+            c.execute("UPDATE users SET open_key=? WHERE id=?", (dek, u["id"]))
+        return {"recovery": None}
+    code = new_recovery()
+    rsalt, rwrapped = wrap(norm_recovery(code), u["id"], "recovery", dek)
+    with writing(c):
+        c.execute("UPDATE users SET open_key=NULL,rsalt=?,rwrapped=? WHERE id=?", (rsalt, rwrapped, u["id"]))
+    c.execute("PRAGMA wal_checkpoint(TRUNCATE)")  # don't leave the key in the write-ahead log
+    return {"recovery": code}
+
+
 def session_user(h, c):
     token = h.token()
     if not token:
         return None
-    r = c.execute("""SELECT u.id,u.username,u.is_admin,u.settings,s.wrapped FROM sessions s JOIN users u ON u.id=s.user_id
+    r = c.execute("""SELECT u.id,u.username,u.is_admin,u.settings,u.open_key IS NULL AS encrypted,s.wrapped FROM sessions s JOIN users u ON u.id=s.user_id
                      WHERE s.hash=? AND s.expires>? AND s.https=?""", (sha("id:" + token), int(time.time()), int(h.https()))).fetchone()
     if not r:
         return None
     dek = unseal(sha("key:" + token), r["wrapped"], "session:" + r["id"])
-    return {"id": r["id"], "username": r["username"], "is_admin": bool(r["is_admin"]), "dek": dek,
+    return {"id": r["id"], "username": r["username"], "is_admin": bool(r["is_admin"]), "encrypted": bool(r["encrypted"]), "dek": dek,
             "settings": open_json(dek, r["settings"], "settings:" + r["id"])}
 
 
@@ -372,7 +421,7 @@ def shared_budgets(c, u):
         out.append({"id": b["id"], "name": b["settings"]["name"], "is_owner": b["is_owner"],
                     "onboarded": b["settings"]["onboarded"],
                     "members": [dict(x) for x in c.execute(
-                        "SELECT u.id,u.username,m.is_owner FROM members m JOIN users u ON u.id=m.user_id WHERE m.budget_id=? ORDER BY m.rowid", (b["id"],))]})
+                        "SELECT u.id,u.username,m.is_owner,u.open_key IS NULL AS encrypted FROM members m JOIN users u ON u.id=m.user_id WHERE m.budget_id=? ORDER BY m.rowid", (b["id"],))]})
     return out
 
 
@@ -434,7 +483,22 @@ def route_shared(c, u, method, path, b):
 
 def https_required(c):
     r = c.execute("SELECT value FROM config WHERE key='https_required'").fetchone()
-    return not r or r["value"] == "1"
+    return bool(r and r["value"] == "1")
+
+
+def set_https(c, on):
+    c.execute("INSERT OR REPLACE INTO config VALUES('https_required',?)", (str(int(on)),))
+    if on:  # these tokens have travelled unencrypted
+        c.execute("DELETE FROM sessions WHERE https=0")
+
+
+def source_archive():
+    """This exact version's source, which the AGPL entitles users to."""
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode="w:gz") as t:
+        for f in ("server.py", "static", "ops", "README.md", "LICENSE"):
+            t.add(ROOT / f, "ledger/" + f, filter=lambda i: i if i.isdir() or i.isfile() else None)
+    return out.getvalue()
 
 
 def aad(table, u, id_):
@@ -515,9 +579,9 @@ def route(h, c, method, path, q, b):
     if key == ("GET", "/api/state"):
         return {"env": ENV, "version": f"v{VERSION} (build {BUILD})",
                 "first_run": not c.execute("SELECT 1 FROM users").fetchone(),
-                "https_required": https_required(c), "https": h.https(),
+                "https_required": https_required(c), "https": h.https(), "https_port": HTTPS_PORT,
                 "shared": shared_budgets(c, u) if u else [],
-                "user": u and {k: u[k] for k in ("id", "username", "is_admin", "settings")}}
+                "user": u and {k: u[k] for k in ("id", "username", "is_admin", "encrypted", "settings")}}
     if not u:
         raise Bad("Please sign in.", 401)
 
@@ -534,6 +598,8 @@ def route(h, c, method, path, q, b):
             c.execute("UPDATE users SET salt=?,wrapped=? WHERE id=?", (salt, wrapped, u["id"]))
             c.execute("DELETE FROM sessions WHERE user_id=? AND hash<>?", (u["id"], sha("id:" + h.token())))
         return {"ok": True}
+    if key == ("PUT", "/api/encryption"):
+        return set_encryption(h, c, u, b)
     if key == ("POST", "/api/recovery-code"):
         dek, code = recheck(h, c, u, secret(b, "current")), new_recovery()
         rsalt, rwrapped = wrap(norm_recovery(code), u["id"], "recovery", dek)
@@ -544,8 +610,12 @@ def route(h, c, method, path, q, b):
         if not u["is_admin"]:
             raise Bad("Only the administrator can do that.", 403)
         if key == ("GET", "/api/people"):
-            return {"people": [dict(r) for r in c.execute("SELECT id,username,is_admin,created FROM users ORDER BY rowid")],
+            return {"people": [dict(r) for r in c.execute("SELECT id,username,is_admin,created,open_key IS NULL AS encrypted FROM users ORDER BY rowid")],
                     "invites": [dict(r) for r in c.execute("SELECT id,expires FROM invites WHERE expires>?", (int(time.time()),))]}
+        m = re.fullmatch(r"/api/people/([0-9a-f]{16})/reset", path)
+        if m and method == "POST":
+            recheck(h, c, u, secret(b, "current"))
+            return {"password": reset_password(c, m[1])}
         with writing(c):
             if key == ("POST", "/api/invites"):
                 code = secrets.token_urlsafe(16)
@@ -573,11 +643,11 @@ def route(h, c, method, path, q, b):
             raise Bad("Only the administrator can do that.", 403)
         if type(b.get("required")) is not bool:
             raise Bad("Invalid request.")
+        if b["required"] and not h.https():  # proves https works before relying on it
+            raise Bad("Open Ledger over https:// to turn that on.")
         recheck(h, c, u, secret(b, "current"))
         with writing(c):
-            c.execute("INSERT OR REPLACE INTO config VALUES('https_required',?)", (str(int(b["required"])),))
-            if b["required"]:  # these tokens have travelled unencrypted
-                c.execute("DELETE FROM sessions WHERE https=0")
+            set_https(c, b["required"])
         return {"ok": True}
 
     bd = open_budget(c, u, q.get("b"))
@@ -654,7 +724,8 @@ class Handler(BaseHTTPRequestHandler):
     set_token = None
 
     def ip(self):  # Only Caddy on this machine can reach us; it sets X-Forwarded-For.
-        return self.headers.get("X-Forwarded-For", self.client_address[0]).split(",")[-1].strip()
+        hops = [x.strip() for x in self.headers.get("X-Forwarded-For", self.client_address[0]).split(",")]
+        return hops[-2] if len(hops) > 1 and hops[-1] == PROXY_IP else hops[-1]
 
     def https(self):  # Caddy overwrites this header
         return self.headers.get("X-Forwarded-Proto") == "https"
@@ -731,6 +802,8 @@ class Handler(BaseHTTPRequestHandler):
             if self.command == "GET" and path in STATIC:
                 f, ctype = STATIC[path]
                 return self.send(200, (ROOT / "static" / f).read_bytes(), ctype, "no-cache")
+            if self.command == "GET" and path == "/source.tar.gz":
+                return self.send(200, source_archive(), "application/gzip")
             q = dict(p.split("=", 1) for p in qs.split("&") if "=" in p)
             with closing(connect()) as c:
                 out = route(self, c, self.command, path, q, body)
@@ -749,6 +822,14 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["reset-password"]:
+        with closing(connect()) as c:
+            row = c.execute("SELECT id FROM users WHERE username=?", (sys.argv[2].lower(),)).fetchone()
+            try:
+                print("Temporary password:", reset_password(c, row["id"] if row else ""))
+            except Bad as e:
+                sys.exit(str(e))
+        sys.exit()
     init_db()
     print(f"Ledger [{ENV}] on 127.0.0.1:{PORT}, db {DB}", flush=True)
     ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()

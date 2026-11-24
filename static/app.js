@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 The Ledger authors
 'use strict';
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
@@ -71,6 +73,8 @@ async function openBudget(id) {
 async function refresh() { S = await api('GET', 'state'); if (!S.user) return boot(); if (bid && !cur_budget()) { setBudget(''); await load(); } else render(); }
 const switcher = () => !S.shared.length ? '' : `<select class="switch" aria-label="Budget"><option value="">My budget</option>${S.shared.map(b => `<option value="${b.id}" ${b.id === bid ? 'selected' : ''}>${esc(b.name)}</option>`).join('')}</select>`;
 
+const httpsUrl = hash => `https://${location.hostname}${S.https_port === '443' ? '' : ':' + S.https_port}/${hash}`;
+
 /* ---------- start ---------- */
 async function boot() {
   try { S = await api('GET', 'state'); }
@@ -96,18 +100,23 @@ function authView(mode, invite) {
     again: '<label>Confirm password<input name="again" type="password" autocomplete="new-password" required></label>',
     go: t => `<p class="err" role="alert"></p><button type="submit" class="btn">${t}</button>`
   };
+  const enc = `<label class="check"><input type="checkbox" name="encrypt" checked><span>Encrypt my data<span class="sub hint">You'll get a recovery code. Without it, a forgotten password can't be reset. If off, anyone with the database file can read your data, and the administrator can reset your password.</span></span></label>`;
+  const tls = S.first_run ? `<label class="check"><input type="checkbox" name="require_https" ${S.https && location.hash === '#https' ? 'checked' : ''}><span>Require HTTPS<span class="sub hint">Uses Ledger's own certificate. Leave off if a reverse proxy handles HTTPS.${S.https ? '' : ' Ticking this reopens the page over HTTPS first.'}</span></span></label>` : '';
   const V = {
     login: ['Sign in', '', F.user + F.pass() + F.go('Sign in') + '<button type="button" class="link" data-m="recover">Forgot your password?</button>'],
     register: [S.first_run ? 'Welcome to Ledger' : 'Create your account',
       S.first_run ? 'Create the first account. It will be the administrator and can invite others.' : "You've been invited. Your budget is private to you.",
-      F.user + F.pass(1) + F.again + '<p class="sub">At least 10 characters. A few unrelated words works well.</p>' + F.go('Create account') + (S.first_run ? '' : '<button type="button" class="link" data-m="login">Sign in instead</button>')],
-    recover: ['Reset your password', 'Enter the recovery code you saved when you created your account.',
+      F.user + F.pass(1) + F.again + '<p class="sub">At least 10 characters. A few unrelated words works well.</p>' + enc + tls + F.go('Create account') + (S.first_run ? '' : '<button type="button" class="link" data-m="login">Sign in instead</button>')],
+    recover: ['Reset your password', 'Enter the recovery code you saved. No code? If your account isn\'t encrypted, the administrator can reset your password.',
       F.user + '<label>Recovery code<input name="recovery" autocomplete="off" autocapitalize="characters" spellcheck="false" required></label>' + F.pass(1) + F.again + F.go('Reset password') + '<button type="button" class="link" data-m="login">Back to sign in</button>']
   }[mode];
   panel(`<div><h1>${V[0]}</h1>${V[1] ? `<p class="lead">${V[1]}</p>` : ''}</div><form>${V[2]}</form>`);
   $$('[data-m]').forEach(b => b.onclick = () => authView(b.dataset.m));
+  const tb = $('[name=require_https]');
+  if (tb) tb.onchange = () => { if (tb.checked && !S.https) location.href = httpsUrl('#https'); };
   wire($('form'), async fd => {
     const b = Object.fromEntries(fd);
+    if (mode === 'register') { b.encrypt = 'encrypt' in b; b.require_https = 'require_https' in b; }
     if ('again' in b && b.again !== b.password) throw Error("The passwords don't match.");
     const r = await api('POST', mode, {...b, invite});
     if (!location.hash.startsWith('#join=')) history.replaceState(null, '', location.pathname);
@@ -279,17 +288,18 @@ function settings() {
   </div><div class="stack">
     <section class="card pad"><h2>Appearance</h2><div class="seg" role="radiogroup" aria-label="Theme">${['light', 'dark', 'system'].map(t => `<label><input type="radio" name="theme" value="${t}" ${t === th ? 'checked' : ''}><span>${t[0].toUpperCase() + t.slice(1)}</span></label>`).join('')}</div></section>
     <section class="card pad"><div><h2>Account</h2><p class="sub">Signed in as ${esc(S.user.username)}${S.user.is_admin ? ' (administrator)' : ''}</p></div>
-      <button class="ghost" data-act="password">Change password</button><button class="ghost" data-act="recovery">New recovery code</button><button class="ghost" data-act="signout">Sign out</button></section>
+      <div class="setrow"><span>Data encryption</span><b>${S.user.encrypted ? 'On' : 'Off'}</b></div><p class="sub">${S.user.encrypted ? 'Only your password or recovery code can unlock your data.' : 'Anyone with the database file can read your data. The administrator can reset your password.'}</p>
+      <button class="ghost" data-act="encryption">Turn ${S.user.encrypted ? 'off' : 'on'} encryption</button><button class="ghost" data-act="password">Change password</button>${S.user.encrypted ? '<button class="ghost" data-act="recovery">New recovery code</button>' : ''}<button class="ghost" data-act="signout">Sign out</button></section>
     <section class="card pad"><div><h2>Shared budgets</h2><p class="sub">Optional. Budget together with someone else on this Ledger. Your own budget stays private.</p></div>
-      ${S.shared.map(b => `<div class="sharebox"><div class="setrow"><b>${esc(b.name)}</b><button class="mini" data-manage="${b.id}">Manage</button></div><p class="sub">${b.members.map(m => esc(m.username) + (m.is_owner ? ' (owner)' : '')).join(', ')}</p></div>`).join('')}
+      ${S.shared.map(b => `<div class="sharebox"><div class="setrow"><b>${esc(b.name)}</b><button class="mini" data-manage="${b.id}">Manage</button></div><p class="sub">${b.members.map(m => esc(m.username) + (m.is_owner ? ' (owner)' : '')).join(', ')}</p>${b.members.every(m => m.encrypted) ? '' : '<p class="sub">⚠ Not encrypted, because a member has encryption off.</p>'}</div>`).join('')}
       <button class="ghost" data-act="newshared">Create a shared budget</button><button class="ghost" data-act="join">Join with a link</button></section>
     ${S.user.is_admin ? `<section class="card pad"><div><h2>Security</h2><p class="sub">Applies to everyone on this server.</p></div>
-      <div class="setrow"><span>Require HTTPS</span><b>${S.https_required ? 'On' : 'Off'}</b></div><p class="sub">${S.https_required ? 'Connections are encrypted. Devices show a warning until they trust the Ledger certificate.' : 'Plain HTTP works without a certificate, but passwords and budgets can be read by others on your network.'} Stored data is always encrypted.</p>
+      <div class="setrow"><span>Require HTTPS</span><b>${S.https_required ? 'On' : 'Off'}</b></div><p class="sub">${S.https_required ? 'Plain HTTP redirects to HTTPS. Devices show a warning until they trust the Ledger certificate.' : 'Plain HTTP is allowed. Fine behind an HTTPS proxy; otherwise others on your network could read passwords and budgets.'}</p>
       <button class="ghost" data-act="https">${S.https_required ? 'Make HTTPS optional' : 'Require HTTPS'}</button></section>
-    <section class="card pad"><div><h2>People</h2><p class="sub">Everyone has their own private, encrypted budget.</p></div>
-      ${people ? people.people.map(p => `<div class="setrow"><span>${esc(p.username)}${p.is_admin ? ' <span class="sub">Admin</span>' : ''}</span>${p.id === S.user.id ? '' : `<button class="mini danger" data-person="${p.id}">Remove</button>`}</div>`).join('') + people.invites.map(i => `<div class="setrow"><span class="sub">Invitation, expires ${new Date(i.expires * 1000).toLocaleDateString()}</span><button class="mini danger" data-invite="${i.id}">Cancel</button></div>`).join('') : '<p class="sub">Loading…</p>'}
+    <section class="card pad"><div><h2>People</h2><p class="sub">Everyone has their own private budget.</p></div>
+      ${people ? people.people.map(p => `<div class="setrow"><span>${esc(p.username)}${p.is_admin ? ' <span class="sub">Admin</span>' : ''}</span>${p.id === S.user.id ? '' : `<span>${p.encrypted ? '' : `<button class="mini" data-reset="${p.id}">Reset password</button>`}<button class="mini danger" data-person="${p.id}">Remove</button></span>`}</div>`).join('') + people.invites.map(i => `<div class="setrow"><span class="sub">Invitation, expires ${new Date(i.expires * 1000).toLocaleDateString()}</span><button class="mini danger" data-invite="${i.id}">Cancel</button></div>`).join('') : '<p class="sub">Loading…</p>'}
       <button class="ghost" data-act="invite">Invite someone</button></section>` : ''}
-    <p class="sub">Ledger ${esc(S.version)}${S.https ? '' : ' · connection not encrypted'}</p>
+    <p class="sub">Ledger ${esc(S.version)}${S.https ? '' : ' · connection not encrypted'} · <a href="/source.tar.gz" download="ledger-source.tar.gz">Source code</a> (AGPL 3)</p>
   </div></div>`;
 }
 
@@ -404,9 +414,28 @@ function manageShared(id) {
 }
 function httpsSheet() {
   const off = S.https_required;
-  sheet(off ? 'Make HTTPS optional?' : 'Require HTTPS?', `<p>${off ? `People can then use http:// with no certificate. Anyone on your network could read passwords and budgets sent that way. Only do this on a network you trust.` : 'Plain HTTP will redirect to HTTPS, and anyone signed in over plain HTTP will be signed out.'}</p>${cur}`, {
-    label: off ? 'Make optional' : 'Require HTTPS', done: 'Saved',
-    save: async fd => { await api('PUT', 'https', {required: !off, current: fd.get('current')}); if (!off && !S.https) { location.reload(); return true; } await refresh(); }});
+  if (!off && !S.https) return sheet('Require HTTPS?', `<p>Sign in over HTTPS first, so we know it works on this device. Then come back to this setting.</p><a class="btn" href="${esc(httpsUrl(''))}">Open over HTTPS</a>`, {});
+  sheet(off ? 'Make HTTPS optional?' : 'Require HTTPS?', `<p>${off ? 'People can then use http:// with no certificate. Without a proxy that adds HTTPS, others on your network could read passwords and budgets.' : 'Plain HTTP will redirect to HTTPS, and anyone signed in over plain HTTP will be signed out.'}</p>${cur}`, {
+    label: off ? 'Make optional' : 'Require HTTPS',
+    save: async fd => { await api('PUT', 'https', {required: !off, current: fd.get('current')}); await refresh(); }});
+}
+function encryptionSheet() {
+  const on = S.user.encrypted;
+  sheet(`Turn ${on ? 'off' : 'on'} encryption?`, `<p>${on ? 'Anyone who gets the database file or a backup will be able to read your budgets, including any you share. The administrator will be able to reset your password.' : "You'll get a recovery code. If you lose it and your password, your data can't be recovered. Backups made while encryption was off stay readable."}</p>${cur}`, {
+    label: `Turn ${on ? 'off' : 'on'}`,
+    save: async fd => {
+      const r = await api('PUT', 'encryption', {encrypted: !on, current: fd.get('current')});
+      if (r.recovery) { $('#sheet').close(); S = await api('GET', 'state'); recoveryView(r.recovery); return true; }
+      await refresh();
+    }});
+}
+function resetPerson(id) {
+  const p = people.people.find(x => x.id === id);
+  sheet(`Reset ${esc(p.username)}'s password?`, `<p>You'll get a temporary password to give them, and they'll be signed out everywhere.</p>${cur.replace('Current', 'Your')}`, {label: 'Reset password', save: async fd => {
+    const r = await api('POST', `people/${id}/reset`, {current: fd.get('current')});
+    sheet('Temporary password', `<div class="code">${esc(r.password)}</div><p class="sub">Give this to ${esc(p.username)}. They should change it in Settings. It won't be shown again.</p>`, {});
+    return true;
+  }});
 }
 const removePerson = id => {
   const p = people.people.find(x => x.id === id);
@@ -423,9 +452,10 @@ $('#app').addEventListener('click', async e => {
   else if (D.cat) catSheet(data.categories.find(c => c.id === D.cat));
   else if (D.sub) catSheet(null, D.sub);
   else if (D.manage) manageShared(D.manage);
+  else if (D.reset) resetPerson(D.reset);
   else if (D.person) removePerson(D.person);
   else if (D.invite) { try { await api('DELETE', 'invites/' + D.invite); loadPeople(); } catch (x) { toast(x.message); } }
-  else if (D.act) ({add: () => data && txSheet(), newcat: () => catSheet(), retry: load, signout: signOut, password: passwordSheet, recovery: recoverySheet, invite, newshared: newShared, join: joinShared, https: httpsSheet,
+  else if (D.act) ({add: () => data && txSheet(), newcat: () => catSheet(), retry: load, signout: signOut, password: passwordSheet, recovery: recoverySheet, invite, newshared: newShared, join: joinShared, https: httpsSheet, encryption: encryptionSheet,
     theme: () => { setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'); render(); }})[D.act]?.();
 });
 $('#app').addEventListener('change', e => {
