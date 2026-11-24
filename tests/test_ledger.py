@@ -4,11 +4,14 @@
 
 Run from the project folder: python3 -m unittest discover -s tests
 """
+import base64
 import datetime as dt
 import http.client
+import http.server
 import io
 import json
 import os
+import re
 import socket
 import sqlite3
 import subprocess
@@ -555,6 +558,228 @@ class SearchAndTrends(Base):
             m = self.status(u("GET", f"trends?n={n}"), 200)["months"]
             self.assertEqual((len(m), m[-1]["m"], m[-1]["by"], m[-2]["by"]), (n, today.isoformat()[:7], {cat: 700}, {cat: 900}))
             self.assertEqual(sum(sum(x["by"].values()) for x in m), 1600)
+
+
+class FakeOllama(http.server.BaseHTTPRequestHandler):
+    """Answers like Ollama. `reply` is a list of functions taking the request body."""
+    seen, reply, delay = [], {}, 0
+
+    def log_message(self, *a):
+        pass
+
+    def answer(self, obj, code=200):
+        data = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        self.answer({"models": [{"name": "eyes:7b"}, {"name": "words:3b"}, {"name": "embed"}]})
+
+    def do_POST(self):
+        b = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path == "/api/show":
+            return self.answer({"capabilities": {"eyes:7b": ["completion", "vision"], "words:3b": ["completion"], "embed": ["embedding"]}[b["model"]]})
+        type(self).seen.append(b)
+        time.sleep(type(self).delay)
+        got = type(self).reply["read" if "images" in b["messages"][0] else "sort"](b)
+        self.answer(got if "error" in got else {"message": {"content": got if isinstance(got, str) else json.dumps(got)}}, 500 if "error" in got else 200)
+
+
+class Receipts(Base):
+    JPEG = base64.b64encode(b"\xff\xd8\xff" + b"SECRETPHOTO" * 20).decode()
+    RECEIPT = {"merchant": "Corner Mart #1234", "date": "", "discounts": 0, "tax": 0.75, "tip_and_fees": 0, "total": 15.75,
+               "items": [{"name": "MILK 1GAL 00412345", "amount": 4.0}, {"name": "PAPER TWL", "amount": 6.0}, {"name": "XQZ 9", "amount": 5.0}]}
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.ollama = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeOllama)
+        threading.Thread(target=cls.ollama.serve_forever, daemon=True).start()
+        cls.addClassCleanup(cls.ollama.server_close)
+        cls.addClassCleanup(cls.ollama.shutdown)
+        cls.url = f"http://127.0.0.1:{cls.ollama.server_port}"
+        st, out = cls.admin("PUT", "scanning", {"url": cls.url, "model": "eyes:7b", "text_model": "words:3b"})
+        assert st == 200, out
+
+    def setUp(self):
+        FakeOllama.seen, FakeOllama.delay = [], 0
+        FakeOllama.reply = {"read": lambda b: self.RECEIPT, "sort": self.sort}
+
+    def sort(self, b):
+        """Milk is food, towels might be home, and it has no idea about the rest."""
+        text = b["messages"][0]["content"]
+        number = {m[2]: int(m[1]) for m in re.finditer(r"(?m)^(\d+)\. (.+)$", text)}
+        out = []
+        for k, name in re.findall(r"(?m)^(\d+): (.+)$", text):
+            c, sure = (number["Food"], True) if "MILK" in name else (number["Home"], False) if "PAPER" in name else (0, False)
+            out.append({"item": int(k), "means": name.lower(), "category": c, "decoded": True, "other": 0 if sure else number["Food"]})
+        return {"items": out}
+
+    def user(self, name, **kw):
+        u = self.register(name, **kw)
+        u.food, u.home = self.category(u, name="Food"), self.category(u, name="Home")
+        return u
+
+    def scan(self, u, bid="", images=None):
+        q = f"?b={bid}" if bid else ""
+        id_ = self.status(u("POST", "receipts" + q, {"images": images or [self.JPEG]}), 200)["id"]
+        return id_, self.ready(u, id_, q)
+
+    def ready(self, u, id_, q=""):
+        for _ in range(100):
+            x = self.status(u("GET", f"receipts/{id_}{q}"), 200)
+            if x["status"] != "reading":
+                return x
+            time.sleep(.05)
+        self.fail("still reading")
+
+    def body(self, x, *cats):
+        return {"merchant": x["merchant"], "date": x["date"], "extra_cents": x["extra_cents"],
+                "items": [{**i, "category_id": c} for i, c in zip(x["items"], cats)]}
+
+    def test_setup_is_admin_only(self):
+        u = self.register("abe")
+        self.status(u("GET", "scanning"), 403)
+        self.status(u("PUT", "scanning", {"url": ""}), 403)
+        got = self.status(self.admin("POST", "scanning/models", {"url": self.url}), 200)["models"]
+        self.assertEqual([(m["name"], m["vision"]) for m in got], [("eyes:7b", True), ("words:3b", False)])
+        for bad in ("file:///etc/passwd", "http://u:p@host", "http://host/path", "", "http://127.0.0.1:1"):
+            self.status(self.admin("POST", "scanning/models", {"url": bad}), 400)
+
+    def test_scan_review_save_and_split(self):
+        u = self.user("bo")
+        id_, x = self.scan(u)
+        self.assertEqual((x["status"], x["merchant"], x["date_sure"], x["extra_cents"]), ("review", "Corner Mart #1234", False, 75))
+        self.assertEqual([(i["category_id"], i["guess"]) for i in x["items"]], [(u.food, None), (None, u.home), (None, None)])
+        self.assertEqual([b["model"] for b in FakeOllama.seen], ["eyes:7b", "words:3b"])
+        self.assertEqual(u.month()[1]["transactions"], [])  # nothing until confirmed
+        self.assertEqual([r["status"] for r in u.month()[1]["receipts"]], ["review"])
+        r, img = u.raw("GET", f"/api/receipts/{id_}/image/0")
+        self.assertEqual((r.getheader("Content-Type").split(";")[0], img), ("image/jpeg", base64.b64decode(self.JPEG)))
+        self.status(u("PUT", "receipts/" + id_, self.body(x, u.food, None, u.home)), 400)  # unsure items must be chosen
+        self.status(u("PUT", "receipts/" + id_, self.body(x, u.food, u.home, u.home)), 200)
+        tx = {t["category_id"]: t for t in u.month()[1]["transactions"]}
+        self.assertEqual((tx[u.food]["amount_cents"], tx[u.home]["amount_cents"]), (420, 1155))  # tax shared, adds up to 15.75
+        self.assertEqual([i["name"] for i in tx[u.home]["items"]], ["PAPER TWL", "XQZ 9"])
+        self.assertEqual(u("GET", "search?q=xqz")[1]["count"], 1)
+        self.assertEqual(u.month()[1]["receipts"], [])
+        self.assertEqual(u.raw("GET", f"/api/receipts/{id_}/image/0")[0].status, 404)  # photo erased
+
+    def test_memory(self):
+        u = self.user("cy")
+        id_, x = self.scan(u)
+        self.status(u("PUT", "receipts/" + id_, self.body(x, u.food, u.home, u.home)), 200)
+        kept = {m["label"]: m["category_id"] for m in u("GET", "memory")[1]["items"]}
+        self.assertEqual(kept, {"PAPER TWL": u.home, "XQZ 9": u.home})  # what the person decided, not what the AI was sure of
+        FakeOllama.seen = []
+        id2, x = self.scan(u)
+        self.assertEqual([(i["category_id"], i["by"]) for i in x["items"]], [(u.food, "ai"), (u.home, "memory"), (u.home, "memory")])
+        self.assertNotIn("XQZ", re.search(r"Items:(.*)", FakeOllama.seen[1]["messages"][0]["content"], re.S)[1])  # no need to ask again
+        # moving an item, even after saving, is remembered too
+        self.status(u("PUT", "receipts/" + id2, self.body(x, u.food, u.home, u.home)), 200)
+        x = u("GET", "receipts/" + id2)[1]
+        self.status(u("PUT", "receipts/" + id2, self.body(x, u.home, u.home, u.food)), 200)
+        tx = {t["category_id"]: t["amount_cents"] for t in u.month()[1]["transactions"] if t["receipt"] == id2}
+        self.assertEqual(sum(tx.values()), 1575)
+        _, x = self.scan(u)
+        self.assertEqual([i["category_id"] for i in x["items"]], [u.home, u.home, u.food])
+        # forgetting, and removed categories, are respected
+        forget = next(m["id"] for m in u("GET", "memory")[1]["items"] if m["label"] == "XQZ 9")
+        self.status(self.admin("DELETE", "memory/" + forget), 200)  # someone else's: no effect
+        self.assertEqual(len(u("GET", "memory")[1]["items"]), 3)
+        self.status(u("DELETE", "memory/" + forget), 200)
+        self.status(u("DELETE", "categories/" + u.home), 200)
+        FakeOllama.reply["sort"] = lambda b: {"items": []}
+        _, x = self.scan(u)
+        self.assertEqual([i["category_id"] for i in x["items"]], [None, None, None])
+
+    def test_bad_answers_are_contained(self):
+        u = self.user("di")
+        FakeOllama.reply["sort"] = lambda b: {"items": [{"item": 0, "category": 99, "decoded": True, "other": 0}, {"item": "1", "category": 1, "decoded": True, "other": 0},
+                                                         {"item": 2, "category": True, "decoded": True, "other": 0}, 7]}
+        self.assertEqual([i["category_id"] for i in self.scan(u)[1]["items"]], [None] * 3)
+        FakeOllama.reply["sort"] = lambda b: {"error": "boom"}
+        self.assertEqual(self.scan(u)[1]["status"], "review")  # still usable by hand
+        for bad in ("not json", {"items": []}, {"items": [{"name": 5, "amount": "x"}]}, {"error": "model not found"}):
+            FakeOllama.reply["read"] = lambda b, bad=bad: bad
+            id_, x = self.scan(u)
+            self.assertEqual(x["status"], "failed")
+            self.status(u("PUT", "receipts/" + id_, {"items": []}), 400)
+        FakeOllama.reply["read"] = lambda b: self.RECEIPT
+        self.status(u("POST", f"receipts/{id_}/scan"), 200)
+        self.assertEqual(self.ready(u, id_)["status"], "review")
+
+    def test_discount_listed_twice(self):
+        u = self.user("hal")
+        twice = {**self.RECEIPT, "discounts": 2, "items": self.RECEIPT["items"] + [{"name": "CARD DISC", "amount": -2.0}]}
+        FakeOllama.reply["read"] = lambda b: twice
+        x = self.scan(u)[1]
+        self.assertEqual((len(x["items"]), x["extra_cents"]), (3, -125))
+
+    def test_uploads(self):
+        u = self.user("ed")
+        for bad in ([], ["!!"], [base64.b64encode(b"<svg>").decode()], [self.JPEG] * 5, "x"):
+            self.status(u("POST", "receipts", {"images": bad}), 400)
+        big = json.dumps({"images": ["A" * 100_000]})
+        self.assertEqual(Client(self.port).raw("POST", "/api/receipts", big)[0].status, 403)  # signed out: refused unread
+        self.assertEqual(u.raw("POST", "/api/transactions", big)[0].status, 403)
+        self.assertEqual(self.scan(u, images=[self.JPEG] * 4)[1]["images"], 4)
+
+    def test_delete_and_undo(self):
+        u = self.user("fay")
+        id_, x = self.scan(u)
+        self.status(u("PUT", "receipts/" + id_, self.body(x, u.food, u.home, u.home)), 200)
+        tx = u.month()[1]["transactions"][0]["id"]
+        self.status(u("DELETE", "transactions/" + tx), 400)
+        self.status(u("DELETE", "receipts/" + id_), 200)
+        self.assertEqual(u.month()[1]["transactions"], [])
+        self.assertEqual([(i["table"], i["amount_cents"]) for i in u("GET", "trash")[1]["items"]], [("receipts", 1575)])
+        self.status(u("POST", "restore/transactions/" + tx), 400)
+        self.status(u("POST", "restore/receipts/" + id_), 200)
+        self.assertEqual(len(u.month()[1]["transactions"]), 2)
+        self.status(u("DELETE", "receipts/" + id_), 200)
+        self.status(u("DELETE", "trash"), 200)
+        self.assertEqual(self.db("SELECT count(*) FROM receipts WHERE id=?", id_), [(0,)])
+
+    def test_private_shared_and_encrypted(self):
+        a, u = self.admin, self.user("gil", encrypt=True)
+        FakeOllama.delay = .3
+        id_ = self.status(u("POST", "receipts", {"images": [self.JPEG]}), 200)["id"]
+        self.status(a("GET", "receipts/" + id_), 404)
+        self.status(a("DELETE", "receipts/" + id_), 404)
+        self.ready(u, id_)
+        raw = b"".join(Path(self.path + x).read_bytes() for x in ("", "-wal") if os.path.exists(self.path + x))
+        self.assertNotIn(b"SECRETPHOTO", raw)
+        self.assertNotIn(b"PAPER TWL", raw)
+        FakeOllama.delay = 0
+        s = self.new_shared(u, a)
+        FakeOllama.reply["sort"] = lambda b: {"items": []}
+        sid, x = self.scan(u, s)
+        cat = u.month(s)[1]["categories"][0]["id"]
+        self.status(a("PUT", f"receipts/{sid}?b={s}", self.body(x, cat, cat, cat)), 200)
+        self.assertEqual([t["by"] for t in a.month(s)[1]["transactions"] if t.get("receipt")], ["Gil"])
+        self.assertEqual((len(u("GET", f"memory?b={s}")[1]["items"]), a("GET", "memory")[1]["items"]), (3, []))
+
+    def test_splitting_and_matching(self):
+        sys.path.insert(0, str(ROOT))
+        sys.dont_write_bytecode = True
+        import receipts as m
+        items = [{"category_id": c, "amount_cents": v} for c, v in (("a", 333), ("b", 333), ("c", 334))]
+        for extra in (1, 2, 100, -1, -100, 0):
+            self.assertEqual(sum(m.split(items, extra).values()), 1000 + extra)
+        with self.assertRaises(m.ScanError):
+            m.split([{"category_id": "a", "amount_cents": -5}], 3)
+        self.assertEqual(m.norm("GV WHL-MILK 007874212345 2%"), "gv whl milk 2")
+        mem = [{"store": "mart", "item": "whole milk", "category_id": "f", "at": 1}, {"store": "shop", "item": "bags", "category_id": "x", "at": 1},
+               {"store": "mart", "item": "bags", "category_id": "y", "at": 2}]
+        self.assertEqual(m.recall(mem, "Mart #22", "WHOLE MILK"), ("f", True))
+        self.assertEqual(m.recall(mem, "Elsewhere", "Whole milk"), ("f", True))
+        self.assertEqual(m.recall(mem, "Elsewhere", "Bags"), ("y", False))  # stores disagree
+        self.assertEqual(m.recall(mem, "Mart", "Whole milks"), ("f", False))  # close, so only a suggestion
+        self.assertEqual(m.recall(mem, "Mart", "Batteries"), (None, False))
+        self.assertEqual(m.clean_url("192.168.1.50"), "http://192.168.1.50:11434")
 
 
 class Backups(Base):

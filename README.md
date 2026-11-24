@@ -29,6 +29,11 @@ VERSION names the release being worked towards, so the published code is identic
 - Schema changes: append to MIGRATIONS in server.py.
 - Reset dev: `systemctl stop ledger@dev; rm /var/lib/ledger-dev/ledger.db*; systemctl start ledger@dev`
 
+## Receipt scanning
+Optional. The administrator enters an Ollama address in Settings and picks a vision model to read photos, and optionally another model to choose categories. Photos go from the browser to Ledger to Ollama, and are erased when the receipt is saved or after 14 days. Nothing is saved until someone reviews it.
+
+Tested with made-up receipts: qwen3.5:9b to read and ministral-3:8b to choose categories worked best. Ollama must accept connections from this server (OLLAMA_HOST=0.0.0.0).
+
 ## Backups
 Ledger backs itself up every day, checks each copy, and keeps 30 days in a `backups` folder beside the database (/var/lib/ledger-prod/backups). It also makes a copy before upgrading the database or restoring. Settings shows the status, and warns the administrator if backups stop.
 

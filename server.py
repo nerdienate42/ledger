@@ -13,6 +13,7 @@ beside their data (users.open_key), so the database file alone can be read.
 import calendar
 import datetime as dt
 import hashlib
+import hmac
 import io
 import ipaddress
 import json
@@ -33,6 +34,8 @@ from urllib.parse import parse_qsl
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+import receipts
+
 ROOT = Path(__file__).resolve().parent
 ENV = os.environ.get("LEDGER_ENV", "dev")
 PORT = int(os.environ.get("LEDGER_PORT", "8081"))
@@ -41,10 +44,12 @@ HOSTS = set(os.environ.get("LEDGER_HOSTS", "localhost,ledger,ledger.local,ledger
 HTTPS_PORT = os.environ.get("LEDGER_HTTPS_PORT", "443")
 PROXY_IP = os.environ.get("LEDGER_PROXY_IP", "")  # an outer reverse proxy, if any
 HOSTS |= {h for h in re.split(r"[ ,]+", os.environ.get("LEDGER_DOMAIN", "").lower()) if h}
-VERSION, BUILD = "0.3", 9  # bump BUILD for every build handed over for review
+VERSION, BUILD = "0.3", 10  # bump BUILD for every build handed over for review
 SESSION_DAYS = 30
 INVITE_DAYS = 7
 TRASH_DAYS = 30
+UNSAVED_DAYS = 14  # scanned receipts nobody saved, and their photos
+MAX_UPLOAD = 12_000_000
 MAX_CENTS = 10**11
 BACKUPS = Path(os.environ.get("LEDGER_BACKUP_DIR") or Path(DB).resolve().parent / "backups")
 BACKUP_DAYS = int(os.environ.get("LEDGER_BACKUP_DAYS") or 30)  # 0 turns daily backups off
@@ -122,8 +127,20 @@ def m5(c):
     c.execute("CREATE INDEX recurring_budget ON recurring(budget_id)")
 
 
+def m6(c):
+    # status: reading, failed, review, saved. Photos are kept only until a receipt is saved.
+    c.execute("""CREATE TABLE receipts(id TEXT PRIMARY KEY, budget_id TEXT NOT NULL REFERENCES budgets(id) ON DELETE CASCADE,
+                 status TEXT NOT NULL, created INTEGER NOT NULL, data BLOB NOT NULL, deleted INTEGER)""")
+    c.execute("""CREATE TABLE receipt_images(receipt_id TEXT NOT NULL REFERENCES receipts(id) ON DELETE CASCADE, n INTEGER NOT NULL,
+                 data BLOB NOT NULL, PRIMARY KEY(receipt_id, n))""")
+    c.execute("""CREATE TABLE memory(id TEXT PRIMARY KEY, budget_id TEXT NOT NULL REFERENCES budgets(id) ON DELETE CASCADE,
+                 data BLOB NOT NULL)""")
+    for t in ("receipts", "memory"):
+        c.execute(f"CREATE INDEX {t}_budget ON {t}(budget_id)")
+
+
 # Append new migrations; never edit one that has been deployed.
-MIGRATIONS = [m1, m2, m3, m4, m5]
+MIGRATIONS = [m1, m2, m3, m4, m5, m6]
 
 
 def init_db():
@@ -142,8 +159,9 @@ def init_db():
 
 
 def empty_expired_trash(c):
-    for t in ("transactions", "recurring", "budgets"):
+    for t in ("transactions", "recurring", "receipts", "budgets"):
         c.execute(f"DELETE FROM {t} WHERE deleted<?", (int(time.time()) - TRASH_DAYS * 86400,))
+    c.execute("DELETE FROM receipts WHERE status<>'saved' AND created<?", (int(time.time()) - UNSAVED_DAYS * 86400,))
 
 
 def trash_loop():
@@ -644,7 +662,7 @@ def source_archive():
     """This exact version's source, which the AGPL entitles users to."""
     out = io.BytesIO()
     with tarfile.open(fileobj=out, mode="w:gz") as t:
-        for f in ("server.py", "static", "ops", "tests", "README.md", "CHANGELOG.md", "LICENSE"):
+        for f in ("server.py", "receipts.py", "static", "ops", "tests", "README.md", "CHANGELOG.md", "LICENSE"):
             t.add(ROOT / f, "ledger/" + f, filter=lambda i: i if i.isdir() or i.isfile() else None)
     return out.getvalue()
 
@@ -653,15 +671,18 @@ def aad(table, u, id_):
     return f"{table}:{u['id']}:{id_}"
 
 
+NO_TRASH = ("categories", "memory")
+
+
 def get_row(c, u, table, id_, deleted=False):
     r = c.execute(f"SELECT * FROM {table} WHERE id=? AND budget_id=?", (id_, u["id"])).fetchone()
-    if not r or (table != "categories" and (r["deleted"] is not None) != deleted):
+    if not r or (table not in NO_TRASH and (r["deleted"] is not None) != deleted):
         raise Bad("Not found.", 404)
     return open_json(u["dek"], r["data"], aad(table, u, id_))
 
 
 def list_rows(c, u, table, where="", args=(), deleted=False):
-    if table != "categories":
+    if table not in NO_TRASH:
         where += f" AND deleted IS {'NOT ' if deleted else ''}NULL"
     return [{"id": r["id"], **open_json(u["dek"], r["data"], aad(table, u, r["id"]))} for r in c.execute(
         f"SELECT * FROM {table} WHERE budget_id=? {where} ORDER BY rowid", (u["id"], *args))]
@@ -822,7 +843,7 @@ def search(c, bd, q):
     for t in list_rows(c, bd, "transactions", where, args):
         x = cats.get(t["category_id"]) or {}
         parent = cats.get(x.get("parent")) or {}
-        hay = " ".join((t["note"], x.get("name", ""), parent.get("name", ""), "income" if t["kind"] == "income" else "",
+        hay = " ".join((t["note"], *(i["name"] for i in t.get("items", ())), x.get("name", ""), parent.get("name", ""), "income" if t["kind"] == "income" else "",
                         f"{t['amount_cents'] / 100:.2f}")).casefold()
         if (all(w in hay for w in words) and (not kind or t["kind"] == kind) and (not who or t.get("by_id") == who)
                 and (not cat or cat in (t["category_id"], x.get("parent"))) and (lo is None or t["amount_cents"] >= lo)
@@ -846,6 +867,225 @@ def trends(c, bd, q, today):
     return {"months": [{"m": k, **v} for k, v in months.items()]}
 
 
+# ---------- receipts ----------
+SCANNING, SCAN_LOCK = set(), threading.Lock()
+OLLAMA_SLOT = threading.Semaphore(1)  # one photo at a time, so a home server isn't overwhelmed
+
+
+def scan_config(c):
+    r = c.execute("SELECT value FROM config WHERE key='scanning'").fetchone()
+    return json.loads(r["value"]) if r else None
+
+
+def category_choices(c, bd):
+    live = {x["id"]: x for x in list_rows(c, bd, "categories") if not x["archived"]}
+    return [(x["id"], (live[x["parent"]]["name"] + " > " if x["parent"] in live else "") + x["name"]) for x in live.values()]
+
+
+def put_receipt(c, bd, id_, status, data):
+    c.execute("UPDATE receipts SET status=?,data=? WHERE id=?", (status, seal_json(bd["dek"], data, aad("receipts", bd, id_)), id_))
+
+
+def scan_job(bd, id_, config, today):
+    """Runs in the background, holding the budget's key only until it finishes."""
+    try:
+        with OLLAMA_SLOT, closing(connect()) as c:
+            images = [unseal(bd["dek"], x["data"], f"image:{bd['id']}:{id_}:{x['n']}") for x in
+                      c.execute("SELECT n,data FROM receipt_images WHERE receipt_id=? ORDER BY n", (id_,)).fetchall()]
+            if not images:
+                return
+            try:
+                status, data = "review", receipts.read(config["url"], config["model"], images, today)
+                cats, memory = category_choices(c, bd), list_rows(c, bd, "memory")
+                try:
+                    receipts.categorize(config["url"], config["text_model"] or config["model"], data, cats, memory)
+                except receipts.ScanError:
+                    data["note"] = "Categories couldn't be suggested this time."
+            except receipts.ScanError as e:
+                status, data = "failed", {"error": str(e)}
+            except Exception as e:
+                print("Scan failed:", repr(e), file=sys.stderr, flush=True)
+                status, data = "failed", {"error": "Something went wrong reading the receipt."}
+            with writing(c):
+                r = c.execute("SELECT data FROM receipts WHERE id=? AND deleted IS NULL AND status='reading'", (id_,)).fetchone()
+                if r:
+                    old = open_json(bd["dek"], r["data"], aad("receipts", bd, id_))
+                    put_receipt(c, bd, id_, status, {**{k: old[k] for k in ("by", "by_id")}, **data})
+    except Exception as e:
+        print("Scan failed:", repr(e), file=sys.stderr, flush=True)
+    finally:
+        with SCAN_LOCK:
+            SCANNING.discard(id_)
+
+
+def start_scan(bd, id_, config, today):
+    with SCAN_LOCK:
+        if id_ in SCANNING:
+            return
+        SCANNING.add(id_)
+    threading.Thread(target=scan_job, args=(bd, id_, config, today), daemon=True).start()
+
+
+def receipt_out(r, x):
+    status = r["status"]
+    if status == "reading" and r["id"] not in SCANNING:  # e.g. the server restarted
+        status, x = "failed", {**x, "error": "Reading was interrupted."}
+    return {"id": r["id"], "status": status, "created": r["created"], **x}
+
+
+def pending_receipts(c, bd):
+    return [{k: x.get(k) for k in ("id", "status", "created", "merchant", "by")} for x in (
+        receipt_out(r, open_json(bd["dek"], r["data"], aad("receipts", bd, r["id"]))) for r in c.execute(
+            "SELECT * FROM receipts WHERE budget_id=? AND deleted IS NULL AND status<>'saved' ORDER BY created", (bd["id"],)).fetchall())]
+
+
+def receipt_row(c, bd, id_):
+    r = c.execute("SELECT * FROM receipts WHERE id=? AND budget_id=? AND deleted IS NULL", (id_, bd["id"])).fetchone()
+    if not r:
+        raise Bad("Not found.", 404)
+    return r, open_json(bd["dek"], r["data"], aad("receipts", bd, id_))
+
+
+def remember(c, bd, store, name, cat):
+    entry = {"store": receipts.norm_store(store), "item": receipts.norm(name), "label": name, "category_id": cat, "at": time.time()}
+    if not entry["item"]:
+        return
+    # One entry per store and item; the keyed id reveals neither.
+    id_ = hmac.new(bd["dek"], f"{entry['store']}|{entry['item']}".encode(), "sha256").hexdigest()[:16]
+    c.execute("INSERT OR REPLACE INTO memory VALUES(?,?,?)", (id_, bd["id"], seal_json(bd["dek"], entry, aad("memory", bd, id_))))
+
+
+def save_receipt(c, bd, u, id_, b):
+    r, old = receipt_row(c, bd, id_)
+    if r["status"] not in ("review", "saved"):
+        raise Bad("That receipt isn't ready yet.")
+    raw = b.get("items")
+    if not isinstance(raw, list) or not 1 <= len(raw) <= receipts.MAX_ITEMS or not all(isinstance(x, dict) for x in raw):
+        raise Bad("A receipt needs at least one item.")
+    before = {x["k"]: x for x in old["items"]}
+    used = {t["category_id"] for t in old["items"]}
+    live = {x["id"] for x in list_rows(c, bd, "categories") if not x["archived"] or x["id"] in used}
+    items = []
+    for x in raw:
+        if not isinstance(x.get("category_id"), str) or x["category_id"] not in live:
+            raise Bad("Choose a category for every item.")
+        a = x.get("amount_cents")
+        if type(a) is not int or not 0 < abs(a) <= MAX_CENTS:
+            raise Bad("Enter a valid amount for every item.")
+        items.append({"k": x["k"] if type(x.get("k")) is int else -1, "name": text(x.get("name"), 80, True), "amount_cents": a, "category_id": x["category_id"]})
+    extra = b.get("extra_cents", 0)
+    if type(extra) is not int or abs(extra) > MAX_CENTS:
+        raise Bad("Enter a valid amount.")
+    store = text(b.get("merchant"), 60)
+    try:
+        date = dt.date.fromisoformat(b["date"]).isoformat()
+    except (KeyError, TypeError, ValueError):
+        raise Bad("Choose a valid date.")
+    try:
+        totals = receipts.split(items, extra)
+    except receipts.ScanError as e:
+        raise Bad(str(e))
+    if any(not 0 < v <= MAX_CENTS for v in totals.values()):
+        raise Bad("Each category's items must add up to more than zero.")
+    # Remember what a person decided: anything we weren't sure of, or that they changed.
+    for x in items:
+        if (before.get(x["k"]) or {}).get("category_id") != x["category_id"]:
+            remember(c, bd, store, x["name"], x["category_id"])
+    for k, x in enumerate(items):
+        x["k"] = k
+    by = {"by": old["by"], "by_id": old["by_id"]}
+    for t in old.get("tx", ()):
+        c.execute("DELETE FROM transactions WHERE id=? AND budget_id=?", (t, bd["id"]))
+    tx = []
+    for cat, v in totals.items():
+        tid = hashlib.sha256(f"{id_}:{cat}".encode()).hexdigest()[:16]
+        t = {"date": date, "kind": "expense", "amount_cents": v, "category_id": cat, "note": store or "Receipt", **by, "receipt": id_,
+             "items": [{"name": x["name"], "amount_cents": x["amount_cents"]} for x in items if x["category_id"] == cat]}
+        c.execute("INSERT INTO transactions(id,budget_id,month,data) VALUES(?,?,?,?)",
+                  (tid, bd["id"], date[:7], seal_json(bd["dek"], t, aad("transactions", bd, tid))))
+        tx.append(tid)
+    put_receipt(c, bd, id_, "saved", {"merchant": store, "date": date, "items": items, "extra_cents": extra, "tx": tx, **by})
+    c.execute("DELETE FROM receipt_images WHERE receipt_id=?", (id_,))
+
+
+def route_receipts(h, c, u, bd, method, path, b, today):
+    config = scan_config(c)
+    if (method, path) == ("POST", "/api/receipts"):
+        if not config:
+            raise Bad("Receipt scanning isn't set up on this server.")
+        try:
+            images = receipts.decode_images(b.get("images"))
+        except receipts.ScanError as e:
+            raise Bad(str(e))
+        with writing(c):
+            if c.execute("SELECT count(*) FROM receipts WHERE budget_id=? AND deleted IS NULL AND status<>'saved'", (bd["id"],)).fetchone()[0] >= 20:
+                raise Bad("Review or delete some waiting receipts first.")
+            id_ = new_id()
+            c.execute("INSERT INTO receipts(id,budget_id,status,created,data) VALUES(?,?,'reading',?,?)",
+                      (id_, bd["id"], int(time.time()), seal_json(bd["dek"], {"by": u["name"], "by_id": u["id"]}, aad("receipts", bd, id_))))
+            for n, raw in enumerate(images):
+                c.execute("INSERT INTO receipt_images VALUES(?,?,?)", (id_, n, seal(bd["dek"], raw, f"image:{bd['id']}:{id_}:{n}")))
+        start_scan(bd, id_, config, today)
+        return {"id": id_}
+    m = re.fullmatch(r"/api/receipts/([0-9a-f]{16})(?:/(scan|image)(?:/(\d))?)?", path)
+    if not m:
+        raise Bad("Not found.", 404)
+    id_, what, n = m.groups()
+    r, x = receipt_row(c, bd, id_)
+    if (method, what) == ("GET", None):
+        count = c.execute("SELECT count(*) FROM receipt_images WHERE receipt_id=?", (id_,)).fetchone()[0]
+        return {**receipt_out(r, x), "images": count}
+    if (method, what) == ("GET", "image") and n:
+        i = c.execute("SELECT data FROM receipt_images WHERE receipt_id=? AND n=?", (id_, int(n))).fetchone()
+        if not i:
+            raise Bad("Not found.", 404)
+        raw = unseal(bd["dek"], i["data"], f"image:{bd['id']}:{id_}:{n}")
+        return receipts.image_type(raw), raw
+    if (method, what) == ("POST", "scan"):
+        if not config:
+            raise Bad("Receipt scanning isn't set up on this server.")
+        if r["status"] == "saved":
+            raise Bad("That receipt is already saved.")
+        with writing(c):
+            put_receipt(c, bd, id_, "reading", {k: x[k] for k in ("by", "by_id")})
+        start_scan(bd, id_, config, today)
+        return {"ok": True}
+    if (method, what) == ("PUT", None):
+        with writing(c):
+            save_receipt(c, bd, u, id_, b)
+        return {"ok": True}
+    if (method, what) == ("DELETE", None):
+        with writing(c):
+            now = int(time.time())
+            c.execute("UPDATE receipts SET deleted=? WHERE id=?", (now, id_))
+            for t in x.get("tx", ()):
+                c.execute("UPDATE transactions SET deleted=? WHERE id=? AND budget_id=?", (now, t, bd["id"]))
+        return {"ok": True}
+    raise Bad("Not found.", 404)
+
+
+def route_scanning(c, method, path, b):
+    """Administrator only: where Ollama is and which models to use."""
+    try:
+        if (method, path) == ("GET", "/api/scanning"):
+            return scan_config(c) or {"url": "", "model": "", "text_model": ""}
+        if (method, path) == ("POST", "/api/scanning/models"):
+            url = receipts.clean_url(b.get("url"))
+            return {"url": url, "models": receipts.models(url)}
+        if (method, path) == ("PUT", "/api/scanning"):
+            if not b.get("url"):
+                with writing(c):
+                    c.execute("DELETE FROM config WHERE key='scanning'")
+                return {"ok": True}
+            v = {"url": receipts.clean_url(b["url"]), "model": text(b.get("model"), 120, True), "text_model": text(b.get("text_model"), 120)}
+            with writing(c):
+                c.execute("INSERT OR REPLACE INTO config VALUES('scanning',?)", (json.dumps(v),))
+            return {"ok": True}
+    except receipts.ScanError as e:
+        raise Bad(str(e))
+    raise Bad("Not found.", 404)
+
+
 def route(h, c, method, path, q, b):
     key = (method, path)
     if key == ("GET", "/api/health"):
@@ -865,6 +1105,7 @@ def route(h, c, method, path, q, b):
                 "https_required": https_required(c), "https": h.https(), "https_port": HTTPS_PORT,
                 "backup": backup_state() if u and u["is_admin"] else None,
                 "shared": shared_budgets(c, u) if u else [],
+                "scanning": bool(u and scan_config(c)),
                 "user": u and {k: u[k] for k in ("id", "username", "name", "is_admin", "encrypted", "settings")}}
     if not u:
         raise Bad("Please sign in.", 401)
@@ -951,7 +1192,21 @@ def route(h, c, method, path, q, b):
             set_https(c, b["required"])
         return {"ok": True}
 
+    if path.startswith("/api/scanning"):
+        if not u["is_admin"]:
+            raise Bad("Only the administrator can do that.", 403)
+        return route_scanning(c, method, path, b)
+
     bd, today = open_budget(c, u, q.get("b")), local_today(q)
+    if path.startswith("/api/receipts"):
+        return route_receipts(h, c, u, bd, method, path, b, today)
+    if key == ("GET", "/api/memory"):
+        return {"items": sorted(list_rows(c, bd, "memory"), key=lambda x: -x["at"])}
+    m = re.fullmatch(r"/api/memory/([0-9a-f]{16})", path)
+    if m and method == "DELETE":
+        with writing(c):
+            c.execute("DELETE FROM memory WHERE id=? AND budget_id=?", (m[1], bd["id"]))
+        return {"ok": True}
     if key in (("GET", "/api/month"), ("GET", "/api/search"), ("GET", "/api/trends")):
         run_recurring(c, bd, today)
     if key == ("GET", "/api/search"):
@@ -964,6 +1219,7 @@ def route(h, c, method, path, q, b):
             raise Bad("Invalid month.")
         txs = list_rows(c, bd, "transactions", "AND month=?", (m,))
         return {"settings": bd["settings"], "categories": list_rows(c, bd, "categories"),
+                "receipts": pending_receipts(c, bd),
                 "recurring": [{**x, "next": next_date(x)} for x in list_rows(c, bd, "recurring")],
                 "transactions": sorted(txs[::-1], key=lambda t: t["date"], reverse=True)}
     if key == ("PUT", "/api/settings"):
@@ -1001,19 +1257,29 @@ def route(h, c, method, path, q, b):
         gone = [{**t, "table": table, "deleted": when[t["id"]]} for table in ("transactions", "recurring")
                 for when in [dict(c.execute(f"SELECT id,deleted FROM {table} WHERE budget_id=? AND deleted IS NOT NULL", (bd["id"],)).fetchall())]
                 for t in list_rows(c, bd, table, deleted=True)]
+        gone = [t for t in gone if not t.get("receipt")]  # they come back with their receipt
+        for x in c.execute("SELECT * FROM receipts WHERE budget_id=? AND deleted IS NOT NULL", (bd["id"],)).fetchall():
+            v = open_json(bd["dek"], x["data"], aad("receipts", bd, x["id"]))
+            gone.append({"id": x["id"], "table": "receipts", "deleted": x["deleted"], "merchant": v.get("merchant") or "Receipt",
+                         "amount_cents": sum(i["amount_cents"] for i in v.get("items", ())) + v.get("extra_cents", 0)})
         return {"items": sorted(gone, key=lambda t: -t["deleted"])[:200], "days": TRASH_DAYS, "budgets": deleted_budgets(c, u),
                 "categories": [x for x in list_rows(c, bd, "categories") if x["archived"]]}
     if key == ("DELETE", "/api/trash"):
         with writing(c):
-            for table in ("transactions", "recurring"):
+            for table in ("transactions", "recurring", "receipts"):
                 c.execute(f"DELETE FROM {table} WHERE budget_id=? AND deleted IS NOT NULL", (bd["id"],))
         return {"ok": True}
 
-    m = re.fullmatch(r"/api/restore/(transactions|categories|recurring)/([0-9a-f]{16})", path)
+    m = re.fullmatch(r"/api/restore/(transactions|categories|recurring|receipts)/([0-9a-f]{16})", path)
     if m and method == "POST":
         table, id_ = m.groups()
         with writing(c):
             old = get_row(c, bd, table, id_, deleted=True)
+            if table == "transactions" and old.get("receipt"):
+                raise Bad("Restore its receipt instead.")
+            if table == "receipts":
+                for t in old.get("tx", ()):
+                    c.execute("UPDATE transactions SET deleted=NULL WHERE id=? AND budget_id=?", (t, bd["id"]))
             if table != "categories":
                 c.execute(f"UPDATE {table} SET deleted=NULL WHERE id=?", (id_,))
                 if table == "recurring":  # don't backfill the time it was deleted
@@ -1030,6 +1296,8 @@ def route(h, c, method, path, q, b):
         table, id_ = m.groups()
         with writing(c):
             old = get_row(c, bd, table, id_)
+            if table == "transactions" and old.get("receipt"):
+                raise Bad("This is part of a receipt. Change the receipt instead.")
             if method == "DELETE" and table != "categories":
                 c.execute(f"UPDATE {table} SET deleted=? WHERE id=?", (int(time.time()), id_))
             elif table == "transactions":
@@ -1131,7 +1399,11 @@ class Handler(BaseHTTPRequestHandler):
             if self.command != "GET":
                 # A custom header forces a CORS preflight, which is never granted: blocks CSRF.
                 n = self.headers.get("Content-Length") or "0"
-                if self.headers.get("X-Ledger") != "1" or not n.isdigit() or int(n) > 30000:
+                limit = 30000
+                if (self.command, path) == ("POST", "/api/receipts"):  # large uploads only from someone signed in
+                    with closing(connect()) as c:
+                        limit = MAX_UPLOAD if session_user(self, c) else 0
+                if self.headers.get("X-Ledger") != "1" or not n.isdigit() or int(n) > limit:
                     self.close_connection = True
                     raise Bad("Request refused.", 403)
                 try:
@@ -1153,6 +1425,8 @@ class Handler(BaseHTTPRequestHandler):
             q = dict(parse_qsl(qs))
             with closing(connect()) as c:
                 out = route(self, c, self.command, path, q, body)
+            if isinstance(out, tuple):
+                return self.send(200, out[1], out[0])
             code = 200
         except Bad as e:
             out, code = {"error": str(e)}, e.code

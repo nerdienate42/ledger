@@ -23,6 +23,7 @@ const amount = (s, what) => { const c = toCents(s); if (Number.isNaN(c)) throw E
 const P = {
   overview: '<path d="M4 11l8-7 8 7v9h-5v-6H9v6H4z"/>', activity: '<path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"/>',
   settings: '<path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/>',
+  camera: '<path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/>',
   trends: '<path d="M5 20V11M12 20V4M19 20v-6"/>', search: '<circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/>', filter: '<path d="M4 6h16M7 12h10M10 18h4"/>',
   plus: '<path d="M12 5v14M5 12h14"/>', left: '<path d="M14 6l-6 6 6 6"/>', right: '<path d="M10 6l6 6-6 6"/>', x: '<path d="M6 6l12 12M18 6L6 18"/>',
   out: '<path d="M10 4H5v16h5M15 8l4 4-4 4M19 12H9"/>', sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.5 1.5M17.5 17.5L19 19M5 19l1.5-1.5M17.5 6.5L19 5"/>',
@@ -37,7 +38,7 @@ let F = {...NOFILTER}, filtersOpen = false, trend = null, trendN = 6, trendCat =
 let S = null, data = null, people = null, month = thisMonth();
 let tab = TABS[location.hash.slice(1)] ? location.hash.slice(1) : 'overview';
 
-const BUDGETED = /^(month|settings|onboard|transactions|categories|recurring|restore|trash|search|trends)\b/;
+const BUDGETED = /^(month|settings|onboard|transactions|categories|recurring|restore|trash|search|trends|receipts|memory)\b/;
 async function api(method, path, body, b = bid) {
   if (BUDGETED.test(path)) path += `${path.includes('?') ? '&' : '?'}today=${today()}${b ? '&b=' + b : ''}`;
   let r;
@@ -207,7 +208,7 @@ async function load() {
   try {
     const d = await api('GET', 'month?m=' + m);
     if (m !== month || b0 !== bid) return;
-    data = d; render();
+    data = d; render(); watchReceipts();
     if (tab === 'trends') loadTrends();
     if (tab === 'settings') loadTrash();
   } catch (e) {
@@ -267,7 +268,7 @@ function overview() {
   }).join('');
   const recent = data.transactions.slice(0, 7);
   const warn = backupBad(S.backup) ? '<div class="card pad notice"><span>⚠ Backups aren\'t working.</span><button class="link" data-tab="settings">See details</button></div>' : '';
-  return `${warn}<section class="stats"><div class="card hero">${hero}</div><div class="card"><span class="sub">Income</span><strong>${money(income)}</strong></div><div class="card"><span class="sub">Spent</span><strong>${money(spent)}</strong></div></section>
+  return `${warn}${receiptCard()}<section class="stats"><div class="card hero">${hero}</div><div class="card"><span class="sub">Income</span><strong>${money(income)}</strong></div><div class="card"><span class="sub">Spent</span><strong>${money(spent)}</strong></div></section>
   <div class="cols"><section class="card list"><div class="chead"><h2>Categories</h2><button class="link" data-tab="settings">Edit</button></div>${rows || '<div class="empty"><p>No categories yet.</p><button class="ghost" data-tab="settings">Add categories</button></div>'}</section>
   <div class="stack"><section class="card list"><div class="chead"><h2>Recent</h2>${recent.length ? '<button class="link" data-tab="activity">View all</button>' : ''}</div>${recent.map(t => txRow(t, true)).join('') || '<div class="empty"><p>No transactions this month.</p><button class="ghost" data-act="add">Add one</button></div>'}</section>${upcoming()}</div></div>`;
 }
@@ -279,8 +280,8 @@ function catName(id) {
 const byName = t => cur_budget()?.members.find(m => m.id === t.by_id)?.name ?? t.by;
 function txRow(t, withDate) {
   const inc = t.kind === 'income', c = inc ? {icon: '💰', name: 'Income'} : catName(t.category_id);
-  const meta = [t.note ? c.name : '', bid ? byName(t) : '', t.recurring ? 'Repeats' : '', withDate ? dayName(t.date) : ''].filter(Boolean).join(' · ');
-  return `<button class="row" data-tx="${t.id}"><span class="ico">${esc(c.icon)}</span><span class="grow"><span class="line"><span class="name">${esc(t.note || c.name)}</span><span class="amt">${inc ? '+' : ''}${exact(t.amount_cents)}</span></span>${meta ? `<span class="sub">${esc(meta)}</span>` : ''}</span></button>`;
+  const meta = [t.note ? c.name : '', bid ? byName(t) : '', t.recurring ? 'Repeats' : '', t.receipt ? `Receipt, ${t.items.length} item${t.items.length === 1 ? '' : 's'}` : '', withDate ? dayName(t.date) : ''].filter(Boolean).join(' · ');
+  return `<button class="row" ${t.receipt ? `data-receipt="${t.receipt}"` : `data-tx="${t.id}"`}><span class="ico">${esc(c.icon)}</span><span class="grow"><span class="line"><span class="name">${esc(t.note || c.name)}</span><span class="amt">${inc ? '+' : ''}${exact(t.amount_cents)}</span></span>${meta ? `<span class="sub">${esc(meta)}</span>` : ''}</span></button>`;
 }
 function dayName(d) {
   const [y, m, dd] = d.split('-');
@@ -400,6 +401,171 @@ function upcoming() {
 const recurringCard = () => `<section class="card list"><div class="chead"><h2>Recurring</h2><button class="link" data-act="newrule">Add recurring</button></div>${[...data.recurring].sort((a, b) => (a.next || '9') < (b.next || '9') ? -1 : 1).map(x =>
   ruleRow(x, `${FREQS[x.freq]} · ${x.paused ? 'Paused' : x.next ? 'next ' + dayName(x.next) : 'Ended'}`)).join('') || '<p class="empty">Rent, paychecks and subscriptions can add themselves.</p>'}</section>`;
 
+/* ---------- receipts ---------- */
+const MAX_PHOTOS = 4;
+async function shrink(file) {
+  // Re-encoding keeps uploads small and drops location data from the photo.
+  let img;
+  try { img = await createImageBitmap(file); } catch { throw Error("That file isn't a photo this browser can read."); }
+  const k = Math.min(1, 1500 / Math.min(img.width, img.height), 4000 / Math.max(img.width, img.height));
+  const c = document.createElement('canvas');
+  c.width = Math.round(img.width * k); c.height = Math.round(img.height * k);
+  const g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height); g.drawImage(img, 0, 0, c.width, c.height);
+  return c;
+}
+function scanSheet() {
+  const shots = [], touch = matchMedia('(pointer:coarse)').matches;
+  const f = sheet('Scan a receipt', `<p class="sub">Lay it flat in good light and get the whole receipt in. For a long one, add photos from top to bottom.</p>
+    <div class="shots"></div>
+    <div class="pick">${touch ? `<label class="ghost">${icon('camera')} Take photo<input type="file" accept="image/*" capture="environment" hidden></label>` : ''}<label class="ghost">Choose photo<input type="file" accept="image/*" multiple hidden></label></div>`, {
+    label: 'Scan',
+    save: async () => {
+      if (!shots.length) throw Error('Add a photo first.');
+      const b0 = bid, r = await api('POST', 'receipts', {images: shots.map(c => c.toDataURL('image/jpeg', .85).split(',')[1])});
+      $('#sheet').close(); await load();
+      if (b0 === bid) toast("Reading your receipt. This can take a few minutes.");
+      return true;
+    }});
+  const draw = () => {
+    $('.shots', f).replaceChildren(...shots.map((c, i) => {
+      const b = document.createElement('button'); b.type = 'button'; b.className = 'shot'; b.setAttribute('aria-label', `Remove photo ${i + 1}`);
+      const t = document.createElement('canvas'); t.height = 220; t.width = Math.round(c.width * 220 / c.height); t.getContext('2d').drawImage(c, 0, 0, t.width, t.height);
+      b.append(t, '×'); b.onclick = () => { shots.splice(i, 1); draw(); };
+      return b;
+    }));
+    $('.pick', f).hidden = shots.length >= MAX_PHOTOS;
+  };
+  $$('input[type=file]', f).forEach(i => i.onchange = async () => {
+    $('.err', f).textContent = '';
+    try { for (const x of [...i.files].slice(0, MAX_PHOTOS - shots.length)) shots.push(await shrink(x)); }
+    catch (e) { $('.err', f).textContent = e.message; }
+    i.value = ''; draw();
+  });
+}
+function receiptCard() {
+  if (!data.receipts.length) return '';
+  const text = {reading: 'Reading…', review: 'Ready to review', failed: "Couldn't be read"};
+  return `<section class="card list waiting"><div class="chead"><h2>Receipts</h2></div>${data.receipts.map(x => `<button class="row" data-receipt="${x.id}"><span class="ico">${x.status === 'reading' ? '<span class="spin"></span>' : x.status === 'failed' ? '⚠' : '🧾'}</span><span class="grow"><span class="name">${esc(x.merchant || 'New receipt')}</span><br><span class="sub">${text[x.status]}${bid ? ' · ' + esc(x.by) : ''}</span></span></button>`).join('')}</section>`;
+}
+// Watch receipts being read, and say when they're done.
+function watchReceipts() {
+  clearTimeout(watchReceipts.t);
+  if (!data?.receipts.some(x => x.status === 'reading')) return;
+  const b0 = bid;
+  watchReceipts.t = setTimeout(async () => {
+    if (!S?.user || bid !== b0 || !data) return;
+    if (document.hidden) return watchReceipts();
+    try {
+      const was = data.receipts.filter(x => x.status === 'reading').map(x => x.id), d = await api('GET', 'month?m=' + month);
+      if (bid !== b0) return;
+      data.receipts = d.receipts;
+      const done = d.receipts.filter(x => was.includes(x.id) && x.status !== 'reading');
+      if (done.length) { toast(done[0].status === 'review' ? 'Receipt ready to review' : "A receipt couldn't be read"); if (!$('#sheet').open && tab === 'overview') render(); }
+    } catch {}
+    watchReceipts();
+  }, 4000);
+}
+async function openReceipt(id) {
+  let x;
+  try { x = await api('GET', 'receipts/' + id); } catch (e) { return toast(e.message); }
+  const b0 = bid, del = async () => { await api('DELETE', 'receipts/' + id); };
+  const photos = n => Array.from({length: n}, (_, i) => `<img src="/api/receipts/${id}/image/${i}${bid ? '?b=' + bid : ''}" alt="Receipt photo ${i + 1}" loading="lazy">`).join('');
+  if (x.status === 'reading') return sheet('Reading receipt', '<div class="empty"><span class="spin"></span><p>This can take a few minutes. You can close this; it will be waiting on the Overview page.</p></div>', {del, delLabel: 'Discard', undo: `restore/receipts/${id}`});
+  if (x.status === 'failed') return sheet("Couldn't read receipt", `<p class="err">${esc(x.error)}</p><div class="photos">${photos(x.images)}</div>`, {
+    label: 'Try again', done: 'Reading again', save: async () => { await api('POST', `receipts/${id}/scan`, {}); }, del, delLabel: 'Discard', undo: `restore/receipts/${id}`});
+  reviewReceipt(x, id, b0, photos, del);
+}
+function reviewReceipt(x, id, b0, photos, del) {
+  const saved = x.status === 'saved', used = x.items.map(i => i.category_id);
+  let items = x.items.map(i => ({...i}));
+  const f = sheet(saved ? 'Receipt' : 'Review receipt', `
+    ${x.note ? `<p class="err">${esc(x.note)}</p>` : ''}
+    ${x.images ? `<details><summary>Show photo</summary><div class="photos">${photos(x.images)}</div></details>` : ''}
+    <div class="half"><label>Store<input name="merchant" maxlength="60" autocomplete="off" value="${esc(x.merchant)}"></label><label><span>Date${!saved && !x.date_sure ? ' <b class="warn">check</b>' : ''}</span><input type="date" name="date" value="${x.date}"></label></div>
+    <p id="unsure" aria-live="polite"></p><div id="lines"></div>
+    <button type="button" class="link" id="addline">Add an item</button>
+    <label class="extra"><span>Tax, tips and discounts</span><input name="extra" inputmode="decimal" autocomplete="off" value="${x.extra_cents ? (x.extra_cents / 100).toFixed(2) : ''}" placeholder="0.00"></label>
+    <p id="sumline" class="num"></p><p class="sub">Each category becomes one transaction, with tax and discounts shared between them. Categories you choose or change are remembered.${saved || !x.images ? '' : ' The photo is erased when you save.'}</p>`, {
+    label: saved ? 'Save changes' : 'Save', del, delLabel: saved ? 'Delete receipt' : 'Discard', doneDel: 'Deleted', undo: `restore/receipts/${id}`,
+    save: async fd => {
+      if (!items.length) throw Error('Add at least one item.');
+      if (items.some(i => !i.category_id)) { $('.line.ask', f)?.scrollIntoView({block: 'center'}); throw Error('Choose a category for every item.'); }
+      if (items.some(i => !i.name.trim())) throw Error('Every item needs a name.');
+      if (items.some(i => !i.amount_cents)) throw Error('Every item needs an amount, like 12.50.');
+      const extra = signed(fd.get('extra'));
+      if (Number.isNaN(extra)) throw Error('Enter tax, tips and discounts as a number, like 3.91 or -2.00.');
+      await api('PUT', 'receipts/' + id, {merchant: fd.get('merchant'), date: fd.get('date'), extra_cents: extra, items: items.map(({k, name, amount_cents, category_id}) => ({k, name, amount_cents, category_id}))}, b0);
+    }});
+  $('#sheet').classList.add('wide');
+  const signed = v => { v = String(v ?? '').trim(); const neg = /^[-−]/.test(v), c = toCents(v.replace(/^[-−]/, '')); return neg ? -c : c; };
+  const ok = c => !c.archived || used.includes(c.id);
+  const totals = () => {
+    const left = items.filter(i => !i.category_id).length, add = items.reduce((t, i) => t + (i.amount_cents || 0), 0) + (signed(f.elements.extra.value) || 0);
+    $('#unsure').textContent = left ? `${left} item${left === 1 ? ' needs' : 's need'} a category` : '';
+    const off = x.total_cents ? add - x.total_cents : 0;
+    $('#sumline').innerHTML = `<b>Total ${exact(add)}</b>${off ? ` <span class="warn">⚠ The receipt says ${exact(x.total_cents)}. Check for a missed or misread item.</span>` : ''}`;
+  };
+  const draw = () => {
+    $('#lines').innerHTML = items.map((i, n) => {
+      const g = !i.category_id && i.guess && data.categories.find(c => c.id === i.guess && !c.archived);
+      return `<div class="line ${i.category_id ? '' : 'ask'}" data-n="${n}"><div class="l1"><input name="n" maxlength="80" aria-label="Item" autocomplete="off" value="${esc(i.name)}"><input name="a" inputmode="decimal" aria-label="Amount" autocomplete="off" value="${i.amount_cents ? (i.amount_cents / 100).toFixed(2) : ''}"><button type="button" class="iconbtn" data-rm aria-label="Remove ${esc(i.name)}">${icon('x')}</button></div>
+        ${i.means && norm(i.means) !== norm(i.name) ? `<span class="sub">${esc(i.means)}</span>` : ''}
+        <div class="l2"><select name="c" aria-label="Category for ${esc(i.name)}"><option value="">Choose a category…</option>${catOptions(i.category_id, ok)}</select>${g ? `<button type="button" class="mini" data-guess>${esc(catName(g.id).name)}?</button>` : i.by === 'memory' ? '<span class="sub">Remembered</span>' : ''}</div></div>`;
+    }).join('');
+    totals();
+  };
+  const norm = v => v.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  const pick = (n, c) => { Object.assign(items[n], {category_id: c || null, by: null}); const y = $('#sheet').scrollTop; draw(); $('#sheet').scrollTop = y; };
+  $('#lines').onclick = e => {
+    const n = +e.target.closest('[data-n]')?.dataset.n;
+    if (e.target.closest('[data-rm]')) { items.splice(n, 1); draw(); }
+    else if (e.target.closest('[data-guess]')) pick(n, items[n].guess);
+  };
+  $('#lines').onchange = e => { if (e.target.name === 'c') pick(+e.target.closest('[data-n]').dataset.n, e.target.value); };
+  f.oninput = e => {
+    const i = items[e.target.closest('[data-n]')?.dataset.n];
+    if (e.target.name === 'n') i.name = e.target.value;
+    if (e.target.name === 'a') i.amount_cents = signed(e.target.value) || 0;
+    if (['a', 'extra'].includes(e.target.name)) totals();
+  };
+  $('#addline').onclick = () => { items.push({k: -1, name: '', amount_cents: 0, category_id: null}); draw(); $('#lines .line:last-child input').focus(); };
+  draw();
+}
+async function memorySheet() {
+  let m;
+  try { m = (await api('GET', 'memory')).items; } catch (e) { return toast(e.message); }
+  const live = id => data.categories.some(c => c.id === id && !c.archived);
+  const f = sheet('Remembered items', `<p class="sub">Used to sort your receipts. To change one, change its category on a receipt, or forget it here.</p><div class="trash">${m.map(x => `<div class="setrow"><span class="grow"><span class="name">${esc(x.label)}</span><br><span class="sub">${esc(live(x.category_id) ? catName(x.category_id).name : 'Removed category')}${x.store ? ' · ' + esc(x.store) : ''}</span></span><button type="button" class="mini danger" data-forget="${x.id}">Forget</button></div>`).join('') || '<p class="sub">Nothing yet. Choices you make while reviewing receipts appear here.</p>'}</div>`, {});
+  $$('[data-forget]', f).forEach(b => b.onclick = async () => { try { await api('DELETE', 'memory/' + b.dataset.forget); b.closest('.setrow').remove(); } catch (e) { $('.err', f).textContent = e.message; } });
+}
+async function scanningSheet() {
+  let v;
+  try { v = await api('GET', 'scanning'); } catch (e) { return toast(e.message); }
+  const f = sheet('Receipt scanning', `<p class="sub">Uses AI models on your own Ollama server. Receipt photos and your category names are sent there and nowhere else.</p>
+    <label>Ollama address<span class="inline"><input name="url" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="http://192.168.1.50:11434" value="${esc(v.url)}"><button type="button" class="ghost" id="connect">Connect</button></span></label>
+    <div id="models" class="stack" hidden><label>Reads the photo<select name="model"></select></label><label>Chooses categories<select name="text_model"></select></label><p class="sub" id="mnote"></p></div>`, {
+    save: async fd => {
+      if ($('#models').hidden) throw Error('Connect first.');
+      if (!fd.get('model')) throw Error('Choose a model that can read photos.');
+      await api('PUT', 'scanning', {url: fd.get('url'), model: fd.get('model'), text_model: fd.get('text_model')}); S = await api('GET', 'state');
+    },
+    del: v.url && (async () => { await api('PUT', 'scanning', {url: ''}); S = await api('GET', 'state'); }), delLabel: 'Turn off scanning', doneDel: 'Turned off'});
+  const connect = async () => {
+    const b = $('#connect'); b.disabled = true; $('.err', f).textContent = '';
+    try {
+      const r = await api('POST', 'scanning/models', {url: f.elements.url.value}), eyes = r.models.filter(m => m.vision !== false);
+      f.elements.url.value = r.url;
+      const opts = (l, cur) => l.map(m => `<option ${m.name === cur ? 'selected' : ''}>${esc(m.name)}</option>`).join('');
+      f.elements.model.innerHTML = opts(eyes, v.model);
+      f.elements.text_model.innerHTML = `<option value="">Same model</option>` + opts(r.models, v.text_model);
+      $('#mnote').textContent = eyes.length ? 'Only models that can see photos are listed for reading. Using a different model to choose categories can catch mistakes.' : '⚠ None of the models there can read photos. Add a vision model in Ollama first.';
+      $('#models').hidden = false;
+    } catch (e) { $('.err', f).textContent = e.message; } finally { b.disabled = false; }
+  };
+  $('#connect').onclick = connect;
+  if (v.url) connect();
+}
+
 /* ---------- recently deleted ---------- */
 async function loadTrash() {
   const b0 = bid;
@@ -415,9 +581,9 @@ function trashSheet() {
   const when = t => new Date(t * 1000).toLocaleDateString('en-US', {month: 'short', day: 'numeric'});
   const row = (path, name, sub) => `<div class="setrow"><span class="grow"><span class="name">${esc(name)}</span><br><span class="sub">${esc(sub)}</span></span><button type="button" class="mini" data-restore="${path}">Restore</button></div>`;
   const items = trash.budgets.map(b => row(`shared/${b.id}/restore`, b.name, `Shared budget · deleted ${when(b.deleted)}`)).join('') +
-    trash.items.map(t => row(`restore/${t.table}/${t.id}`, `${ruleName(t)} · ${exact(t.amount_cents)}`, `${t.table === 'recurring' ? 'Recurring' : dayName(t.date)} · deleted ${when(t.deleted)}`)).join('') +
+    trash.items.map(t => row(`restore/${t.table}/${t.id}`, `${t.table === 'receipts' ? t.merchant : ruleName(t)} · ${exact(t.amount_cents)}`, `${t.table === 'recurring' ? 'Recurring' : t.table === 'receipts' ? 'Receipt' : dayName(t.date)} · deleted ${when(t.deleted)}`)).join('') +
     trash.categories.map(c => row(`restore/categories/${c.id}`, catName(c.id).name, 'Category')).join('');
-  const f = sheet('Recently deleted', `<p class="sub">Transactions, recurring items and shared budgets are erased after ${trash.days} days. Categories can always be restored.</p><div class="trash">${items || '<p class="sub">Nothing here.</p>'}</div>`, {
+  const f = sheet('Recently deleted', `<p class="sub">Transactions, recurring items, receipts and shared budgets are erased after ${trash.days} days. Categories can always be restored.</p><div class="trash">${items || '<p class="sub">Nothing here.</p>'}</div>`, {
     del: trash.items.length ? (async () => { await api('DELETE', 'trash'); }) : null, delLabel: 'Erase deleted items now', doneDel: 'Erased'});
   $$('[data-restore]', f).forEach(b => b.onclick = async () => {
     b.disabled = true;
@@ -461,6 +627,7 @@ function settings() {
     <section class="card pad"><div><h2>Shared budgets</h2><p class="sub">Optional. Budget together with someone else on this Ledger. Your own budget stays private.</p></div>
       ${S.shared.map(b => `<div class="sharebox"><div class="setrow"><b>${esc(b.name)}</b><button class="mini" data-manage="${b.id}">Manage</button></div><p class="sub">${b.members.map(m => esc(m.name) + (m.is_owner ? ' (owner)' : '')).join(', ')}</p>${b.members.every(m => m.encrypted) ? '' : '<p class="sub">⚠ Not encrypted, because a member has encryption off.</p>'}</div>`).join('')}
       <button class="ghost" data-act="newshared">Create a shared budget</button><button class="ghost" data-act="join">Join with a link</button></section>
+    ${S.scanning || S.user.is_admin ? `<section class="card pad"><div><h2>Receipt scanning</h2><p class="sub">${S.scanning ? 'Scan a receipt from Add transaction.' : 'Photograph a receipt and have its items sorted into categories. Needs an Ollama server.'}</p></div>${S.scanning ? '<button class="ghost" data-act="memory">Remembered items</button>' : ''}${S.user.is_admin ? `<button class="ghost" data-act="scanning">${S.scanning ? 'Change setup' : 'Set up'}</button>` : ''}</section>` : ''}
     ${S.user.is_admin ? backupCard() : ''}
     ${S.user.is_admin ? `<section class="card pad"><div><h2>Security</h2><p class="sub">Applies to everyone on this server.</p></div>
       <div class="setrow"><span>Require HTTPS</span><b>${S.https_required ? 'On' : 'Off'}</b></div><p class="sub">${S.https_required ? 'Plain HTTP redirects to HTTPS. Devices show a warning until they trust the Ledger certificate.' : 'Plain HTTP is allowed. Fine behind an HTTPS proxy; otherwise others on your network could read passwords and budgets.'}</p>
@@ -475,6 +642,7 @@ function settings() {
 /* ---------- dialogs ---------- */
 function sheet(title, inner, {save, label = 'Save', done = 'Saved', del, delLabel, doneDel = 'Removed', undo}) {
   const d = $('#sheet');
+  d.classList.remove('wide');
   d.innerHTML = `<form novalidate><div class="dtop"><h2>${title}</h2><button type="button" class="iconbtn" data-x aria-label="Close">${icon('x')}</button></div>${inner}
     <p class="err" role="alert"></p>${save ? `<button type="submit" class="btn">${label}</button>` : ''}${del ? `<button type="button" class="link danger">${delLabel}</button>` : ''}</form>`;
   const f = d.firstChild;
@@ -498,7 +666,7 @@ function txSheet(t, rule, repeat = '') {
   const x = t || rule;
   const on = k => (x?.kind ?? 'expense') === k ? 'checked' : '';
   const freq = rule?.freq ?? repeat;
-  const f = sheet(rule ? 'Edit recurring' : t ? 'Edit transaction' : 'Add transaction', `
+  const f = sheet(rule ? 'Edit recurring' : t ? 'Edit transaction' : 'Add transaction', `${!x && !repeat && S.scanning ? `<button type="button" class="ghost scanbtn" id="scan">${icon('camera')} Scan a receipt</button>` : ''}
     <div class="seg"><label><input type="radio" name="kind" value="expense" ${on('expense')}><span>Expense</span></label><label><input type="radio" name="kind" value="income" ${on('income')}><span>Income</span></label></div>
     <input class="big" name="amount" inputmode="decimal" autocomplete="off" placeholder="$0.00" aria-label="Amount" value="${x ? plain(x.amount_cents) : ''}" ${x ? '' : 'autofocus'}>
     <label id="catf">Category<select name="cat"><option value="">Choose…</option>${catOptions(x?.category_id, c => !c.archived || c.id === x?.category_id)}</select></label>
@@ -521,6 +689,7 @@ function txSheet(t, rule, repeat = '') {
     $('#catf').hidden = f.elements.kind.value === 'income';
     if (!t) { const r = !!f.elements.freq.value; $('#rep').hidden = !r; $('#datel').textContent = r ? 'Starts' : 'Date'; }
   };
+  if ($('#scan')) $('#scan').onclick = scanSheet;
   $$('[name=kind],[name=freq]', f).forEach(e => e.addEventListener('change', sync)); sync();
 }
 function catSheet(c, parent = c?.parent ?? null) {
@@ -633,6 +802,7 @@ $('#app').addEventListener('click', async e => {
   if (D.tab) { tab = D.tab; history.replaceState(null, '', '#' + tab); render(); scrollTo(0, 0); if (tab === 'trends') loadTrends(); if (tab === 'settings') { loadPeople(); loadTrash(); if (S.user.is_admin) api('GET', 'backup').then(b => { S.backup = b; if (tab === 'settings') render(); }, () => {}); } }
   else if (D.shift) { const [y, m] = month.split('-'); month = iso(new Date(y, m - 1 + +D.shift, 1)).slice(0, 7); load(); }
   else if (D.tx) txSheet(data.transactions.find(t => t.id === D.tx) ?? found.find(t => t.id === D.tx));
+  else if (D.receipt) openReceipt(D.receipt);
   else if (D.rule) txSheet(null, data.recurring.find(x => x.id === D.rule));
   else if (D.trend) { trendCat = trendCat === D.trend ? '' : D.trend; render(); scrollTo(0, 0); }
   else if (D.cat) catSheet(data.categories.find(c => c.id === D.cat));
@@ -641,7 +811,7 @@ $('#app').addEventListener('click', async e => {
   else if (D.reset) resetPerson(D.reset);
   else if (D.person) removePerson(D.person);
   else if (D.invite) { try { await api('DELETE', 'invites/' + D.invite); loadPeople(); } catch (x) { toast(x.message); } }
-  else if (D.act) ({add: () => data && txSheet(), newrule: () => txSheet(null, null, 'monthly'), trash: () => trash && trashSheet(),
+  else if (D.act) ({add: () => data && txSheet(), scan: scanSheet, memory: memorySheet, scanning: scanningSheet, newrule: () => txSheet(null, null, 'monthly'), trash: () => trash && trashSheet(),
     filters: () => { filtersOpen = !filtersOpen; $('.filters').hidden = !filtersOpen; b.setAttribute('aria-expanded', filtersOpen); },
     clearfilters: () => { F = {...NOFILTER}; render(); }, newcat: () => catSheet(), retry: load, signout: signOut, password: passwordSheet, backup: backupNow, name: nameSheet, recovery: recoverySheet, invite, newshared: newShared, join: joinShared, https: httpsSheet, encryption: encryptionSheet,
     theme: () => { setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'); render(); }})[D.act]?.();

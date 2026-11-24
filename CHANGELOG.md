@@ -2,7 +2,10 @@
 
 Newest first. Every build is a git tag; "released" means it went to production.
 
-## v0.3 (build 9, in progress)
+## v0.3 (build 10, in progress)
+- Receipt scanning with your own Ollama server: photograph a receipt, review its items, and have them split between categories. Choices are remembered.
+
+## v0.3 (build 9)
 - Recurring transactions that add themselves, with an Upcoming list.
 - Search and filters across all transactions.
 - Trends: spending and income by month and category.
