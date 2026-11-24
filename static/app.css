@@ -217,3 +217,7 @@ details summary{cursor:pointer;color:var(--accent);font-weight:550;min-height:44
 }
 @media(min-width:641px){.chart[data-n="24"] .bar:nth-child(odd) em{display:none}.chart[data-n="24"] .bar:nth-child(even) em{display:block}}
 @media(max-width:360px){.stats strong{font-size:18px}.stats .card{padding:14px 12px}.side{padding-inline:2px}.nav{font-size:11px}}
+@media(max-width:640px){
+ .chart{position:relative}.bar{position:static}
+ .bar .tip,.bar:first-child .tip,.bar:nth-child(2) .tip,.bar:last-child .tip,.bar:nth-last-child(2) .tip{left:50%;right:auto;transform:translateX(-50%)}
+}
