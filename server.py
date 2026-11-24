@@ -39,7 +39,7 @@ HOSTS = set(os.environ.get("LEDGER_HOSTS", "localhost,ledger,ledger.local,ledger
 HTTPS_PORT = os.environ.get("LEDGER_HTTPS_PORT", "443")
 PROXY_IP = os.environ.get("LEDGER_PROXY_IP", "")  # an outer reverse proxy, if any
 HOSTS |= {h for h in re.split(r"[ ,]+", os.environ.get("LEDGER_DOMAIN", "").lower()) if h}
-VERSION, BUILD = "0.1", 4  # bump BUILD for every build handed over for review
+VERSION, BUILD = "0.1", 5  # bump BUILD for every build handed over for review
 SESSION_DAYS = 30
 INVITE_DAYS = 7
 MAX_CENTS = 10**11
@@ -265,7 +265,7 @@ def unwrap(secret_, salt, blob, uid, kind):
 def register(h, c, b):
     name, pw = username(b), new_password(b)
     invite = b.get("invite") if isinstance(b.get("invite"), str) else ""
-    encrypt, want_https = b.get("encrypt") is not False, b.get("require_https") is True
+    encrypt, want_https = b.get("encrypt") is True, b.get("require_https") is True
     if want_https and not h.https():
         raise Bad("Open Ledger over https:// to turn that on.")
     keys = limit_keys(h.ip(), "register")

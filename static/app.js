@@ -100,7 +100,7 @@ function authView(mode, invite) {
     again: '<label>Confirm password<input name="again" type="password" autocomplete="new-password" required></label>',
     go: t => `<p class="err" role="alert"></p><button type="submit" class="btn">${t}</button>`
   };
-  const enc = `<label class="check"><input type="checkbox" name="encrypt" checked><span>Encrypt my data<span class="sub hint">You'll get a recovery code. Without it, a forgotten password can't be reset. If off, anyone with the database file can read your data, and the administrator can reset your password.</span></span></label>`;
+  const enc = `<label class="check"><input type="checkbox" name="encrypt"><span>Encrypt my data<span class="sub hint">If off, anyone with the database file can read your data, and the administrator can reset your password. If on, you'll get a recovery code, and without it a forgotten password can't be reset.</span></span></label>`;
   const tls = S.first_run ? `<label class="check"><input type="checkbox" name="require_https" ${S.https && location.hash === '#https' ? 'checked' : ''}><span>Require HTTPS<span class="sub hint">Uses Ledger's own certificate. Leave off if a reverse proxy handles HTTPS.${S.https ? '' : ' Ticking this reopens the page over HTTPS first.'}</span></span></label>` : '';
   const V = {
     login: ['Sign in', '', F.user + F.pass() + F.go('Sign in') + '<button type="button" class="link" data-m="recover">Forgot your password?</button>'],

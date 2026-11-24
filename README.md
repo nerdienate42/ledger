@@ -22,7 +22,7 @@ Needs `python3-cryptography`, and Caddy for HTTPS.
 - Each account has a random AES-256-GCM data key, wrapped by password and recovery code (scrypt) and by session tokens. Amounts, dates, notes, categories and settings are encrypted; usernames and the month of each transaction are not.
 - No one can reset a password without the recovery code.
 - HTTPS is off by default and can be required at first setup or in Settings. Plain-HTTP sessions use a separate cookie and are revoked when HTTPS becomes required.
-- Encryption is each person's choice (on by default). When off, the data key is stored beside the data, so treat the database as readable. Turning it back on doesn't protect older backups.
+- Encryption is each person's choice (off by default). When off, the data key is stored beside the data, so treat the database as readable. Turning it back on doesn't protect older backups.
 - `ledger-reset-password prod NAME` resets an account that has encryption off.
 
 ## Behind another reverse proxy
