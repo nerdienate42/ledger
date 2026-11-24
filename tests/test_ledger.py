@@ -269,7 +269,72 @@ class Budgets(Base):
         body = {"budget_cents": 1000, "categories": [{"name": "A", "icon": "", "limit_cents": 5}]}
         self.status(u("POST", "onboard", body), 200)
         self.status(u("POST", "onboard", body), 400)
-        self.assertEqual(u.month()[1]["settings"], {"budget_cents": 1000, "onboarded": True})
+        self.assertEqual(u.month()[1]["settings"], {"budget_cents": 1000, "budget_now": 1000, "budget_next": 1000, "onboarded": True})
+
+
+class History(Base):
+    def setUp(self):
+        t = dt.date.today()
+        at = lambda n: f"{(t.year * 12 + t.month - 1 + n) // 12:04}-{(t.year * 12 + t.month - 1 + n) % 12 + 1:02}"
+        self.past, self.this, self.next, self.later = at(-1), at(0), at(1), at(2)
+
+    def see(self, u, m, cat=None):
+        x = self.status(u("GET", "month?m=" + m), 200)
+        return x["settings"]["budget_cents"], next((c["limit_cents"] for c in x["categories"] if c["id"] == cat), None)
+
+    def start(self, name):
+        u = self.register(name)
+        self.status(u("POST", "onboard", {"budget_cents": 1000, "categories": [{"name": "A", "icon": "", "limit_cents": 400}]}), 200)
+        return u, u.month()[1]["categories"][0]["id"]
+
+    def all(self, u, cat):
+        return [self.see(u, m, cat) for m in (self.past, self.this, self.next, self.later)]
+
+    def test_past_months_keep_their_budget(self):
+        u, cat = self.start("una")
+        self.assertEqual(self.all(u, cat), [(1000, 400)] * 4)
+        self.status(u("PUT", "settings", {"budget_cents": 2000}), 200)
+        self.status(u("PUT", "categories/" + cat, {"name": "A", "limit_cents": 500}), 200)
+        self.assertEqual(self.all(u, cat), [(1000, 400)] + [(2000, 500)] * 3)
+        # twice in a month: the last one counts
+        self.status(u("PUT", "settings", {"budget_cents": 2500}), 200)
+        self.assertEqual([x[0] for x in self.all(u, cat)], [1000, 2500, 2500, 2500])
+
+    def test_next_month_and_all_months(self):
+        u, cat = self.start("vic")
+        self.status(u("PUT", "settings", {"budget_cents": 3000, "when": "next"}), 200)
+        self.status(u("PUT", "categories/" + cat, {"name": "A", "limit_cents": 700, "when": "next"}), 200)
+        self.assertEqual(self.all(u, cat), [(1000, 400)] * 2 + [(3000, 700)] * 2)
+        x = u.month()[1]
+        self.assertEqual((x["settings"]["budget_now"], x["settings"]["budget_next"], x["categories"][0]["limit_next"]), (1000, 3000, 700))
+        # a later "from now on" replaces the planned change
+        self.status(u("PUT", "settings", {"budget_cents": 1000}), 200)
+        self.assertEqual([x[0] for x in self.all(u, cat)], [1000] * 4)
+        self.status(u("PUT", "categories/" + cat, {"name": "A", "limit_cents": 9, "when": "all"}), 200)
+        self.assertEqual([x[1] for x in self.all(u, cat)], [9] * 4)
+        self.status(u("PUT", "settings", {"budget_cents": 1, "when": "never"}), 400)
+
+    def test_new_and_removed_categories(self):
+        u, cat = self.start("wes")
+        new = self.category(u, limit_cents=800)
+        self.assertEqual([self.see(u, m, new)[1] for m in (self.past, self.this)], [0, 800])
+        self.status(u("DELETE", "categories/" + cat), 200)
+        x = next(c for c in u.month()[1]["categories"] if c["id"] == cat)
+        self.assertEqual((x["archived"], x["archived_m"]), (True, self.this))
+        self.assertEqual(self.see(u, self.past, cat)[1], 400)
+
+    def test_records_from_before_history(self):
+        sys.path.insert(0, str(ROOT))
+        sys.dont_write_bytecode = True
+        import server as s
+        day = dt.date(2026, 12, 5)
+        old = {"name": "A", "limit_cents": 400}
+        h = s.change_amount(s.history(old, "limits", "limit_cents"), 500, "now", day)
+        self.assertEqual([s.amount_in(h, m) for m in ("2020-01", "2026-11", "2026-12", "2027-06")], [400, 400, 500, 500])
+        h = s.change_amount(h, 600, "next", day)  # into a new year
+        self.assertEqual([s.amount_in(h, m) for m in ("2026-12", "2027-01")], [500, 600])
+        self.assertEqual(s.change_amount({s.ALWAYS: 5}, 5, "now", day), {s.ALWAYS: 5})
+        self.assertEqual(s.settings_out({"budget_cents": 7, "onboarded": True}, "2026-01", day)["budget_cents"], 7)
 
 
 class Shared(Base):

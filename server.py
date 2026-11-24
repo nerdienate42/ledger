@@ -44,7 +44,7 @@ HOSTS = set(os.environ.get("LEDGER_HOSTS", "localhost,ledger,ledger.local,ledger
 HTTPS_PORT = os.environ.get("LEDGER_HTTPS_PORT", "443")
 PROXY_IP = os.environ.get("LEDGER_PROXY_IP", "")  # an outer reverse proxy, if any
 HOSTS |= {h for h in re.split(r"[ ,]+", os.environ.get("LEDGER_DOMAIN", "").lower()) if h}
-VERSION, BUILD = "0.3", 11  # bump BUILD for every build handed over for review
+VERSION, BUILD = "0.3", 12  # bump BUILD for every build handed over for review
 SESSION_DAYS = 30
 INVITE_DAYS = 7
 TRASH_DAYS = 30
@@ -701,18 +701,64 @@ def put_cat(c, u, obj, id_=None):
     return id_
 
 
+# ---------- budget history ----------
+# Amounts are kept as {month: cents}, each applying from that month until the next entry.
+# ALWAYS is the amount before any change. Records from before history existed hold one amount.
+ALWAYS = "0000-00"
+
+
+def history(x, key, old):
+    return x[key] if isinstance(x.get(key), dict) else {ALWAYS: x.get(old, 0)}
+
+
+def amount_in(h, month):
+    return h[max((m for m in h if m <= month), default=None)] if any(m <= month for m in h) else 0
+
+
+def next_month(month):
+    y, m = map(int, month.split("-"))
+    return f"{y + m // 12:04}-{m % 12 + 1:02}"
+
+
+def change_amount(h, v, when, today):
+    """when: now (this month on), next (next month on), or all (every month, past ones too)."""
+    if when not in ("now", "next", "all"):
+        raise Bad("Choose when the change applies.")
+    this = today.isoformat()[:7]
+    if when == "all":
+        return {ALWAYS: v}
+    start = this if when == "now" else next_month(this)
+    if amount_in(h, start) == v and not any(m > start for m in h):
+        return h
+    h = {m: a for m, a in h.items() if m < start}
+    return h if amount_in(h, start) == v else {**h, start: v}
+
+
+def cat_out(x, month, today):
+    h, this = history(x, "limits", "limit_cents"), today.isoformat()[:7]
+    return {**{k: v for k, v in x.items() if k != "limits"}, "limit_cents": amount_in(h, month), "limit_now": amount_in(h, this),
+            "limit_next": amount_in(h, next_month(this))}
+
+
+def settings_out(v, month, today):
+    h, this = history(v, "budgets", "budget_cents"), today.isoformat()[:7]
+    return {**{k: x for k, x in v.items() if k != "budgets"}, "budget_cents": amount_in(h, month), "budget_now": amount_in(h, this),
+            "budget_next": amount_in(h, next_month(this))}
+
+
 def parse_cat(b, parent):
     return {"name": text(b.get("name"), 40, True), "icon": text(b.get("icon"), 16),
-            "limit_cents": cents(b.get("limit_cents", 0)), "parent": parent, "archived": False}
+            "limits": {ALWAYS: cents(b.get("limit_cents", 0))}, "parent": parent, "archived": False}
 
 
-def add_cat(c, u, b):
+def add_cat(c, u, b, today):
     parent = b.get("parent")
     if parent is not None:
         p = get_row(c, u, "categories", parent if isinstance(parent, str) else "")
         if p["parent"] or p["archived"]:
             raise Bad("Sub-categories can't be nested further.")
-    return put_cat(c, u, parse_cat(b, parent))
+    x, this = parse_cat(b, parent), today.isoformat()[:7]
+    return put_cat(c, u, {**x, "limits": {this: x["limits"][ALWAYS]}, "created_m": this})  # past months didn't have it
 
 
 def parse_tx(c, u, b, current=None):
@@ -1286,14 +1332,15 @@ def route(h, c, method, path, q, b):
         if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", m):
             raise Bad("Invalid month.")
         txs = list_rows(c, bd, "transactions", "AND month=?", (m,))
-        return {"settings": bd["settings"], "categories": list_rows(c, bd, "categories"),
+        return {"settings": settings_out(bd["settings"], m, today), "categories": [cat_out(x, m, today) for x in list_rows(c, bd, "categories")],
                 "receipts": pending_receipts(c, bd),
                 "recurring": [{**x, "next": next_date(x)} for x in list_rows(c, bd, "recurring")],
                 "transactions": sorted(txs[::-1], key=lambda t: t["date"], reverse=True)}
     if key == ("PUT", "/api/settings"):
         with writing(c):
             bd = open_budget(c, session_user(h, c), q.get("b"))
-            save_settings(c, bd, budget_cents=cents(b.get("budget_cents")))
+            h = history(bd["settings"], "budgets", "budget_cents")
+            save_settings(c, bd, budgets=change_amount(h, cents(b.get("budget_cents")), b.get("when", "now"), today))
         return {"ok": True}
     if key == ("POST", "/api/onboard"):
         cats = b.get("categories")
@@ -1305,7 +1352,7 @@ def route(h, c, method, path, q, b):
                 raise Bad("Setup is already complete.")
             for x in cats:
                 put_cat(c, bd, parse_cat(x, None))
-            save_settings(c, bd, budget_cents=cents(b.get("budget_cents")), onboarded=True)
+            save_settings(c, bd, budgets={ALWAYS: cents(b.get("budget_cents"))}, onboarded=True)
         return {"ok": True}
     if key == ("POST", "/api/transactions"):
         with writing(c):
@@ -1315,7 +1362,7 @@ def route(h, c, method, path, q, b):
         return {"id": id_}
     if key == ("POST", "/api/categories"):
         with writing(c):
-            return {"id": add_cat(c, bd, b)}
+            return {"id": add_cat(c, bd, b, today)}
 
     if key == ("POST", "/api/recurring"):
         with writing(c):
@@ -1378,12 +1425,14 @@ def route(h, c, method, path, q, b):
                 if old["paused"] and not rule["paused"]:
                     skip_missed(c, bd, rule, id_, today)
             elif method == "PUT":
-                put_cat(c, bd, {**old, **parse_cat(b, old["parent"]), "archived": old["archived"]}, id_)
+                new, h = parse_cat(b, old["parent"]), history(old, "limits", "limit_cents")
+                put_cat(c, bd, {**old, **new, "archived": old["archived"],
+                                "limits": change_amount(h, new["limits"][ALWAYS], b.get("when", "now"), today)}, id_)
             else:  # archive, so past transactions keep their category
                 now = time.time()
                 for x in list_rows(c, bd, "categories"):
                     if id_ in (x["id"], x["parent"]) and not x["archived"]:
-                        put_cat(c, bd, {**x, "archived": True, "archived_at": now}, x["id"])
+                        put_cat(c, bd, {**x, "archived": True, "archived_at": now, "archived_m": today.isoformat()[:7]}, x["id"])
         return {"ok": True}
 
     raise Bad("Not found.", 404)

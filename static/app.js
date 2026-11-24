@@ -242,12 +242,20 @@ function render() {
 function tree() {
   const ex = data.transactions.filter(t => t.kind === 'expense');
   const own = c => sum(ex.filter(t => t.category_id === c.id));
+  // A month shows the categories it had: not ones added later, and still ones removed later.
+  const gone = c => c.archived && (!c.archived_m || c.archived_m <= month);
+  const inUse = c => !gone(c) && !(c.created_m > month);
   return data.categories.filter(c => !c.parent).map(c => {
-    const kids = data.categories.filter(k => k.parent === c.id).map(k => ({...k, spent: own(k)})).filter(k => !k.archived || k.spent);
+    const kids = data.categories.filter(k => k.parent === c.id).map(k => ({...k, archived: gone(k), spent: own(k)})).filter(k => inUse(k) || k.spent);
     const spent = own(c) + kids.reduce((t, k) => t + k.spent, 0);
-    return {...c, kids, spent, limit: Math.max(c.limit_cents, kids.reduce((t, k) => t + (k.archived ? 0 : k.limit_cents), 0))};
-  }).filter(c => !c.archived || c.spent);
+    return {...c, archived: gone(c), kids, spent, limit: Math.max(c.limit_cents, kids.reduce((t, k) => t + (k.archived ? 0 : k.limit_cents), 0))};
+  }).filter(c => (inUse(c) || c.spent));
 }
+// What categories add up to today, whichever month is being viewed.
+const assignedNow = () => {
+  const live = data.categories.filter(c => !c.archived);
+  return live.filter(c => !c.parent).reduce((t, c) => t + Math.max(c.limit_now, live.filter(k => k.parent === c.id).reduce((a, k) => a + k.limit_now, 0)), 0);
+};
 const assigned = () => tree().reduce((t, c) => t + (c.archived ? 0 : c.limit), 0);
 const meter = (spent, limit) => {
   const p = limit ? spent / limit : 0, cls = p > 1 ? 'over' : p >= .9 && p < 1 ? 'near' : '';
@@ -649,14 +657,16 @@ function backupCard() {
 async function backupNow() {
   try { S.backup = await api('POST', 'backup'); toast('Backed up'); render(); } catch (e) { toast(e.message); }
 }
+const monthWord = n => { const d = new Date(); return new Date(d.getFullYear(), d.getMonth() + n, 1).toLocaleDateString('en-US', {month: 'long'}); };
+const whenField = () => `<label>Applies<select name="when"><option value="now">From ${monthWord(0)} on</option><option value="next">From ${monthWord(1)} on</option><option value="all">All months, including past ones</option></select></label>`;
 function settings() {
-  const b = data.settings.budget_cents, a = assigned(), live = data.categories.filter(c => !c.archived);
-  const catRow = (c, kid) => `<div class="setcat ${kid ? 'kid' : ''}"><button class="row" data-cat="${c.id}">${kid ? "" : `<span class="ico">${esc(c.icon || "•")}</span>`}<span class="grow"><span class="line"><span class="name">${esc(c.name)}</span><span class="amt sub">${c.limit_cents ? money(c.limit_cents) : 'No budget'}</span></span></span></button>${kid ? '' : `<button class="mini" data-sub="${c.id}" aria-label="Add sub-category to ${esc(c.name)}">+ Sub</button>`}</div>`;
+  const b = data.settings.budget_now, a = assignedNow(), live = data.categories.filter(c => !c.archived);
+  const catRow = (c, kid) => `<div class="setcat ${kid ? 'kid' : ''}"><button class="row" data-cat="${c.id}">${kid ? "" : `<span class="ico">${esc(c.icon || "•")}</span>`}<span class="grow"><span class="line"><span class="name">${esc(c.name)}</span><span class="amt sub">${c.limit_now ? money(c.limit_now) : 'No budget'}${c.limit_next !== c.limit_now ? ` → ${c.limit_next ? money(c.limit_next) : 'none'}` : ''}</span></span></span></button>${kid ? '' : `<button class="mini" data-sub="${c.id}" aria-label="Add sub-category to ${esc(c.name)}">+ Sub</button>`}</div>`;
   const status = !b ? `${money(a)} assigned to categories` : a > b ? `⚠ Categories add up to ${money(a)}, which is ${money(a - b)} over your budget` : `${money(a)} assigned to categories, ${money(b - a)} unassigned`;
   const th = getTheme();
   return `<div class="settings"><div class="stack">
     <section class="card pad"><div><h2>Spending budget${bid ? ': ' + esc(cur_budget().name) : ''}</h2><p class="sub">The most you want to spend each month.${bid ? ' Shared with everyone in this budget.' : ''}</p></div>
-      <form data-form="budget"><div class="inline"><input name="budget" inputmode="decimal" placeholder="$0" autocomplete="off" aria-label="Monthly spending budget" value="${plain(b)}"><button type="submit" class="btn">Save</button></div><p class="err" role="alert"></p></form>
+      <form data-form="budget"><div class="inline"><input name="budget" inputmode="decimal" placeholder="$0" autocomplete="off" aria-label="Monthly spending budget" value="${plain(b)}"><button type="submit" class="btn">Save</button></div>${whenField()}${data.settings.budget_next !== b ? `<p class="sub">Changes to ${money(data.settings.budget_next)} next month.</p>` : ''}<p class="err" role="alert"></p></form>
       ${b ? meter(a, b).replace(' near', '') : ''}<p class="sub">${status}</p></section>
     <section class="card list"><div class="chead"><h2>Categories</h2><button class="link" data-act="newcat">Add category</button></div>
       ${live.filter(c => !c.parent).map(c => catRow(c) + live.filter(k => k.parent === c.id).map(k => catRow(k, true)).join('')).join('') || '<p class="empty">No categories yet.</p>'}</section>
@@ -742,8 +752,8 @@ function catSheet(c, parent = c?.parent ?? null) {
   const hasKids = c && data.categories.some(k => k.parent === c.id && !k.archived);
   const name = `<label>Name<input name="name" maxlength="40" autocomplete="off" value="${esc(c?.name)}" ${c ? '' : 'autofocus'}></label>`;
   sheet(`${c ? 'Edit' : 'Add'} ${p ? 'sub-category' : 'category'}`, `${p ? `<p class="sub">In ${esc(p.icon)} ${esc(p.name)}</p>${name}` : `<div class="two"><label>Icon<input name="icon" maxlength="16" autocomplete="off" placeholder="🎁" value="${esc(c?.icon)}"></label>${name}</div>`}
-    <label>Monthly budget${p ? ' (optional)' : ''}<input name="limit" inputmode="decimal" autocomplete="off" placeholder="$0" value="${plain(c?.limit_cents)}"></label>${hasKids ? '<p class="sub">This covers its sub-categories too.</p>' : ''}`, {
-    save: async fd => { await api(c ? 'PUT' : 'POST', 'categories' + (c ? '/' + c.id : ''), {name: fd.get('name'), icon: fd.get('icon') ?? '', limit_cents: amount(fd.get('limit'), 'the budget'), parent}); },
+    <label>Monthly budget${p ? ' (optional)' : ''}<input name="limit" inputmode="decimal" autocomplete="off" placeholder="$0" value="${plain(c?.limit_now)}"></label>${c ? whenField() : ''}${c && c.limit_next !== c.limit_now ? `<p class="sub">Changes to ${money(c.limit_next)} next month.</p>` : ''}${hasKids ? '<p class="sub">This covers its sub-categories too.</p>' : ''}`, {
+    save: async fd => { await api(c ? 'PUT' : 'POST', 'categories' + (c ? '/' + c.id : ''), {name: fd.get('name'), icon: fd.get('icon') ?? '', limit_cents: amount(fd.get('limit'), 'the budget'), parent, when: fd.get('when') ?? 'now'}); },
     del: c && (async () => { await api('DELETE', 'categories/' + c.id); }), undo: c && `restore/categories/${c.id}`, delLabel: hasKids ? 'Remove with its sub-categories' : 'Remove'});
 }
 const cur = '<label>Current password<input type="password" name="current" autocomplete="current-password" autofocus></label>';
@@ -876,7 +886,7 @@ $('#app').addEventListener('submit', async e => {
   if (['search', 'filters'].includes(e.target.dataset.form)) { e.preventDefault(); document.activeElement?.blur(); return; }
   if (e.target.dataset.form !== 'budget') return;
   e.preventDefault();
-  try { await api('PUT', 'settings', {budget_cents: amount(new FormData(e.target).get('budget'), 'your budget')}); toast('Saved'); await load(); }
+  try { await api('PUT', 'settings', {budget_cents: amount(new FormData(e.target).get('budget'), 'your budget'), when: new FormData(e.target).get('when')}); toast('Saved'); await load(); }
   catch (x) { $('.err', e.target).textContent = x.message; }
 });
 $('#sheet').onclick = e => { if (e.target === e.currentTarget) e.currentTarget.close(); };
