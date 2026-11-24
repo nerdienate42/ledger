@@ -19,7 +19,12 @@ Needs `python3-cryptography`, and Caddy for HTTPS.
 5. Once approved: `git switch main`, `git merge --no-ff short-name`, `git tag v0.1-build.N`.
 6. To release: `ledger-deploy --check TAG`, then `ledger-deploy TAG`. It refuses tags that aren't on `main` or fail their tests, backs up the production database to /var/backups/ledger, and rolls back if unhealthy.
 
-Released versions get a plain tag too: v0.1.1 for fixes, v0.2 for features. Ideas and known gaps are in TODO.md.
+### From build to public release (once Ledger is on GitHub)
+1. Development: build and review, as above.
+2. Production: deploy the approved build with `ledger-deploy` and use it for real for a while. Problems go back to step 1 as a new build, and the trial starts again.
+3. GitHub: give the exact commit that passed its trial a plain tag, and publish only up to that commit. Nothing is published that hasn't run in production.
+
+VERSION names the release being worked towards, so the published code is identical to what was tried. Use v0.1.1 for fixes, v0.2 for features. Ideas and known gaps are in TODO.md.
 
 - Schema changes: append to MIGRATIONS in server.py.
 - Reset dev: `systemctl stop ledger@dev; rm /var/lib/ledger-dev/ledger.db*; systemctl start ledger@dev`

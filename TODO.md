@@ -10,6 +10,8 @@
 - [ ] Test behind the real Caddy server
 
 ## Before GitHub
+- [ ] Release only builds that have been tried in production first (see README); add a publish script that enforces it
+- [ ] Daily backups running before production is used for trials
 - [ ] Move this server's address out of ops/*.caddy, ops/Caddyfile and README.md
 - [ ] Install instructions for other people
 - [ ] Check the whole history for secrets; decide whether to publish it or start fresh
