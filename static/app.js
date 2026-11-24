@@ -289,7 +289,7 @@ function catName(id) {
 const byName = t => cur_budget()?.members.find(m => m.id === t.by_id)?.name ?? t.by;
 function txRow(t, withDate) {
   const inc = t.kind === 'income', c = inc ? {icon: '💰', name: 'Income'} : catName(t.category_id);
-  const meta = [t.note ? c.name : '', bid ? byName(t) : '', t.recurring ? 'Repeats' : '', t.receipt ? `Receipt, ${t.items.length} item${t.items.length === 1 ? '' : 's'}` : '', withDate ? dayName(t.date) : ''].filter(Boolean).join(' · ');
+  const meta = [t.note ? c.name : '', bid ? byName(t) : '', t.recurring ? 'Repeats' : '', t.fuel?.quantity ? `${t.fuel.quantity.toFixed(1)} ${t.fuel.unit === 'liters' ? 'L' : 'gal'}` : t.receipt ? `Receipt, ${t.items.length} item${t.items.length === 1 ? '' : 's'}` : '', withDate ? dayName(t.date) : ''].filter(Boolean).join(' · ');
   return `<button class="row" ${t.receipt ? `data-receipt="${t.receipt}"` : `data-tx="${t.id}"`}><span class="ico">${esc(c.icon)}</span><span class="grow"><span class="line"><span class="name">${esc(t.note || c.name)}</span><span class="amt">${inc ? '+' : ''}${exact(t.amount_cents)}</span></span>${meta ? `<span class="sub">${esc(meta)}</span>` : ''}</span></button>`;
 }
 function dayName(d) {
@@ -422,17 +422,18 @@ async function shrink(file) {
   const g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height); g.drawImage(img, 0, 0, c.width, c.height);
   return c;
 }
-function scanSheet() {
-  const shots = [], touch = matchMedia('(pointer:coarse)').matches;
-  const f = sheet('Scan a receipt', `<p class="sub">Lay it flat in good light and get the whole receipt in. For a long one, add photos from top to bottom.</p>
+function scanSheet(kind = '') {
+  let taken = '';
+  const shots = [], pump = kind === 'pump', most = pump ? 1 : MAX_PHOTOS, touch = matchMedia('(pointer:coarse)').matches;
+  const f = sheet(pump ? 'Scan a gas pump' : 'Scan a receipt', `<p class="sub">${pump ? 'After fueling, fill the photo with the sale, gallons and price. Tilt to avoid glare.' : 'Lay it flat in good light and get the whole receipt in. For a long one, add photos from top to bottom.'}</p>
     <div class="shots"></div>
-    <div class="pick">${touch ? `<label class="ghost">${icon('camera')} Take photo<input type="file" accept="image/*" capture="environment" hidden></label>` : ''}<label class="ghost">Choose photo<input type="file" accept="image/*" multiple hidden></label></div>`, {
+    <div class="pick">${touch ? `<label class="ghost">${icon('camera')} Take photo<input type="file" accept="image/*" capture="environment" hidden></label>` : ''}<label class="ghost">Choose photo<input type="file" accept="image/*" ${pump ? '' : 'multiple'} hidden></label></div>`, {
     label: 'Scan',
     save: async () => {
       if (!shots.length) throw Error('Add a photo first.');
-      const b0 = bid, r = await api('POST', 'receipts', {images: shots.map(c => c.toDataURL('image/jpeg', .85).split(',')[1])});
+      const b0 = bid, r = await api('POST', 'receipts', {images: shots.map(c => c.toDataURL('image/jpeg', .85).split(',')[1]), ...(pump ? {kind, taken} : {})});
       $('#sheet').close(); await load();
-      if (b0 === bid) toast('Reading your receipt');
+      if (b0 === bid) toast(pump ? 'Reading the pump' : 'Reading your receipt');
       return true;
     }});
   const draw = () => {
@@ -442,11 +443,11 @@ function scanSheet() {
       b.append(t, '×'); b.onclick = () => { shots.splice(i, 1); draw(); };
       return b;
     }));
-    $('.pick', f).hidden = shots.length >= MAX_PHOTOS;
+    $('.pick', f).hidden = shots.length >= most;
   };
   $$('input[type=file]', f).forEach(i => i.onchange = async () => {
     $('.err', f).textContent = '';
-    try { for (const x of [...i.files].slice(0, MAX_PHOTOS - shots.length)) shots.push(await shrink(x)); }
+    try { for (const x of [...i.files].slice(0, most - shots.length)) { shots.push(await shrink(x)); taken = iso(new Date(x.lastModified)); } }
     catch (e) { $('.err', f).textContent = e.message; }
     i.value = ''; draw();
   });
@@ -454,13 +455,13 @@ function scanSheet() {
 function receiptCard() {
   if (!data.receipts.length) return '';
   const text = {reading: 'Reading…', review: 'Ready to review', failed: "Couldn't be read"};
-  return `<section class="card list waiting"><div class="chead"><h2>Receipts</h2></div>${data.receipts.map(x => `<button class="row" data-receipt="${x.id}"><span class="ico">${x.status === 'reading' ? '<span class="spin"></span>' : x.status === 'failed' ? '⚠' : '🧾'}</span><span class="grow"><span class="name">${esc(x.merchant || 'New receipt')}</span>${bid ? ` <span class="sub">${esc(x.by)}</span>` : ''}${x.status === 'reading' ? `<span class="prog" data-progress="${x.id}">${bar(x.progress)}<span class="sub">${progressText(x.progress)}</span></span>` : `<br><span class="sub">${text[x.status]}</span>`}</span></button>`).join('')}</section>`;
+  return `<section class="card list waiting"><div class="chead"><h2>Receipts</h2></div>${data.receipts.map(x => `<button class="row" data-receipt="${x.id}"><span class="ico">${x.status === 'reading' ? '<span class="spin"></span>' : x.status === 'failed' ? '⚠' : x.kind === 'pump' ? '⛽' : '🧾'}</span><span class="grow"><span class="name">${esc(x.merchant || (x.kind === 'pump' ? 'Gas pump' : 'New receipt'))}</span>${bid ? ` <span class="sub">${esc(x.by)}</span>` : ''}${x.status === 'reading' ? `<span class="prog" data-progress="${x.id}">${bar(x.progress)}<span class="sub">${progressText(x.progress)}</span></span>` : `<br><span class="sub">${text[x.status]}</span>`}</span></button>`).join('')}</section>`;
 }
 function progressText(p) {
   if (!p || p.stage === 'queued') return 'Waiting its turn';
   const left = p.left > 90 ? `about ${Math.round(p.left / 60)} min left` : p.left > 20 ? 'about a minute left' : 'almost done';
-  const what = {looking: 'Looking at the photo', reading: `Reading items${p.n ? ` · ${p.n} found` : ''}`, sorting: `Choosing categories · ${p.n} of ${p.of}`}[p.stage];
-  return p.stage === 'sorting' || p.stage === 'reading' || p.left > 20 ? `${what} · ${left}` : what;
+  const what = {looking: 'Looking at the photo', reading: p.kind === 'pump' ? 'Reading the numbers' : `Reading items${p.n ? ` · ${p.n} found` : ''}`, sorting: `Choosing categories · ${p.n} of ${p.of}`, checking: `Second opinion · ${p.n} of ${p.of}`}[p.stage];
+  return p.stage !== 'looking' || p.left > 20 ? `${what} · ${left}` : what;
 }
 const ring = p => `<span class="ring" style="--p:${p?.percent ?? 0}"></span>`;
 const bar = p => `<div class="meter work" role="progressbar" aria-valuenow="${p?.percent ?? 0}" aria-valuemin="0" aria-valuemax="100" aria-label="Reading receipt"><i style="width:${p?.percent ?? 0}%"></i></div>`;
@@ -505,7 +506,7 @@ async function openReceipt(id) {
   if (x.status === 'failed') {
     sheet("Couldn't read receipt", `<p class="err">${esc(x.error)}</p><button type="button" class="ghost" id="byhand">Enter it by hand</button><div class="photos">${photos(x.images)}</div>`, {
     label: 'Try again', done: 'Reading again', save: async () => { await api('POST', `receipts/${id}/scan`, {}); }, del, delLabel: 'Discard', undo: `restore/receipts/${id}`});
-    $('#byhand').onclick = () => reviewReceipt({...blankReceipt(), status: 'failed', images: x.images}, id, b0, photos, del);
+    $('#byhand').onclick = () => reviewReceipt({...blankReceipt(), status: 'failed', images: x.images, ...(x.kind === 'pump' ? {kind: 'pump', date: x.taken, items: [{k: -1, name: 'Fuel', amount_cents: 0, category_id: null}]} : {})}, id, b0, photos, del);
     return;
   }
   reviewReceipt(x, id, b0, photos, del);
@@ -514,17 +515,18 @@ const blankReceipt = () => ({status: 'new', merchant: '', date: today(), date_su
 const manualReceipt = () => reviewReceipt(blankReceipt(), null, bid, () => '', null);
 // id is null for a receipt entered by hand.
 function reviewReceipt(x, id, b0, photos, del) {
-  const saved = x.status === 'saved', used = x.items.map(i => i.category_id);
+  const pump = x.kind === 'pump', fuel = x.fuel, saved = x.status === 'saved', used = x.items.map(i => i.category_id);
   let items = x.items.map(i => ({...i}));
-  const f = sheet(saved ? 'Receipt' : x.status === 'review' ? 'Review receipt' : 'Enter a receipt', `
+  const f = sheet(pump ? (saved ? 'Gas' : 'Review gas') : saved ? 'Receipt' : x.status === 'review' ? 'Review receipt' : 'Enter a receipt', `
     ${x.note ? `<p class="err">${esc(x.note)}</p>` : ''}
     ${x.images ? `<details><summary>Show photo</summary><div class="photos">${photos(x.images)}</div></details>` : ''}
-    <div class="half"><label>Store<input name="merchant" maxlength="60" autocomplete="off" value="${esc(x.merchant)}"></label><label><span>Date${!saved && !x.date_sure ? ' <b class="warn">check</b>' : ''}</span><input type="date" name="date" value="${x.date}"></label></div>
+    ${fuel ? `<p class="num">${[fuel.quantity && `${fuel.quantity.toFixed(3)} ${fuel.unit || 'units'}`, fuel.price && `$${fuel.price.toFixed(3)} each`, esc(fuel.grade)].filter(Boolean).join(' · ')}</p>${saved ? '' : fuel.checked === true ? '<p class="sub">✓ The numbers on the pump agree with each other.</p>' : `<p class="warn">⚠ ${fuel.checked === false ? "The sale, quantity and price don't agree. Check the amount against the photo." : fuel.total_read ? "The amount couldn't be confirmed from the other numbers, so check it." : "The sale amount couldn't be read, so this was worked out. Check it."}</p>`}` : ''}
+    <div class="half"><label>${pump ? 'Station (optional)' : 'Store'}<input name="merchant" maxlength="60" autocomplete="off" value="${esc(x.merchant)}"></label><label><span>Date${!saved && !x.date_sure ? ' <b class="warn">check</b>' : ''}</span><input type="date" name="date" value="${x.date}"></label></div>
     <p id="unsure" aria-live="polite"></p><div id="lines"></div>
-    <button type="button" class="link" id="addline">Add an item</button>
-    <label class="extra"><span>Tax, tips and discounts</span><input name="extra" inputmode="decimal" autocomplete="off" value="${x.extra_cents ? (x.extra_cents / 100).toFixed(2) : ''}" placeholder="0.00"></label>
-    <p id="sumline" class="num"></p><p class="sub">Each category becomes one transaction, with tax and discounts shared between them. Categories you choose or change are remembered.${x.images ? ' The photo is erased 14 days after scanning; the items stay.' : ''}</p>`, {
-    label: saved ? 'Save changes' : 'Save', del, delLabel: saved ? 'Delete receipt' : 'Discard', doneDel: 'Deleted', undo: id && `restore/receipts/${id}`,
+    <button type="button" class="link" id="addline" ${pump ? 'hidden' : ''}>Add an item</button>
+    <label class="extra" ${pump && !x.extra_cents ? 'hidden' : ''}><span>Tax, tips and discounts</span><input name="extra" inputmode="decimal" autocomplete="off" value="${x.extra_cents ? (x.extra_cents / 100).toFixed(2) : ''}" placeholder="0.00"></label>
+    <p id="sumline" class="num"></p><p class="sub">${pump ? '' : 'Each category becomes one transaction, with tax and discounts shared between them. '}Categories you choose or change are remembered.${x.images ? ' The photo is erased 14 days after scanning; the items stay.' : ''}</p>`, {
+    label: saved ? 'Save changes' : 'Save', del, delLabel: saved ? (pump ? 'Delete' : 'Delete receipt') : 'Discard', doneDel: 'Deleted', undo: id && `restore/receipts/${id}`,
     save: async fd => {
       if (!items.length) throw Error('Add at least one item.');
       if (items.some(i => !i.category_id)) { $('.line.ask', f)?.scrollIntoView({block: 'center'}); throw Error('Choose a category for every item.'); }
@@ -545,10 +547,10 @@ function reviewReceipt(x, id, b0, photos, del) {
   };
   const draw = () => {
     $('#lines').innerHTML = items.map((i, n) => {
-      const g = !i.category_id && i.guess && data.categories.find(c => c.id === i.guess && !c.archived);
+      const live = id => !i.category_id && id && data.categories.find(c => c.id === id && !c.archived), g = live(i.guess), g2 = live(i.guess2);
       return `<div class="line ${i.category_id ? '' : 'ask'}" data-n="${n}"><div class="l1"><input name="n" maxlength="80" aria-label="Item" autocomplete="off" value="${esc(i.name)}"><input name="a" inputmode="decimal" aria-label="Amount" autocomplete="off" value="${i.amount_cents ? (i.amount_cents / 100).toFixed(2) : ''}"><button type="button" class="iconbtn" data-rm aria-label="Remove ${esc(i.name)}">${icon('x')}</button></div>
         ${i.means && norm(i.means) !== norm(i.name) ? `<span class="sub">${esc(i.means)}</span>` : ''}
-        <div class="l2"><select name="c" aria-label="Category for ${esc(i.name)}"><option value="">Choose a category…</option>${catOptions(i.category_id, ok)}</select>${g ? `<button type="button" class="mini" data-guess>${esc(catName(g.id).name)}?</button>` : i.by === 'memory' ? '<span class="sub">Remembered</span>' : ''}</div></div>`;
+        <div class="l2"><select name="c" aria-label="Category for ${esc(i.name)}"><option value="">Choose a category…</option>${catOptions(i.category_id, ok)}</select>${g ? `<button type="button" class="mini" data-guess>${esc(catName(g.id).name)}?</button>${g2 ? `<button type="button" class="mini" data-guess2>${esc(catName(g2.id).name)}?</button>` : ''}` : i.by === 'memory' ? '<span class="sub">Remembered</span>' : ''}</div></div>`;
     }).join('');
     totals();
   };
@@ -558,6 +560,7 @@ function reviewReceipt(x, id, b0, photos, del) {
     const n = +e.target.closest('[data-n]')?.dataset.n;
     if (e.target.closest('[data-rm]')) { items.splice(n, 1); draw(); }
     else if (e.target.closest('[data-guess]')) pick(n, items[n].guess);
+    else if (e.target.closest('[data-guess2]')) pick(n, items[n].guess2);
   };
   $('#lines').onchange = e => { if (e.target.name === 'c') pick(+e.target.closest('[data-n]').dataset.n, e.target.value); };
   f.oninput = e => {
@@ -595,11 +598,11 @@ async function scanningSheet() {
   try { v = await api('GET', 'scanning'); } catch (e) { return toast(e.message); }
   const f = sheet('Receipt scanning', `<p class="sub">Uses AI models on your own Ollama server. Receipt photos and your category names are sent there and nowhere else.</p>
     <label>Ollama address<span class="inline"><input name="url" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="http://192.168.1.50:11434" value="${esc(v.url)}"><button type="button" class="ghost" id="connect">Connect</button></span></label>
-    <div id="models" class="stack" hidden><label>Reads the photo<select name="model"></select></label><label>Chooses categories<select name="text_model"></select></label><p class="sub" id="mnote"></p></div>`, {
+    <div id="models" class="stack" hidden><label>Reads the photo<select name="model"></select></label><label>Chooses categories<select name="text_model"></select></label><label>Second opinion on categories<select name="check_model"></select></label><p class="sub" id="mnote"></p></div>`, {
     save: async fd => {
       if ($('#models').hidden) throw Error('Connect first.');
       if (!fd.get('model')) throw Error('Choose a model that can read photos.');
-      await api('PUT', 'scanning', {url: fd.get('url'), model: fd.get('model'), text_model: fd.get('text_model')}); S = await api('GET', 'state');
+      await api('PUT', 'scanning', {url: fd.get('url'), model: fd.get('model'), text_model: fd.get('text_model'), check_model: fd.get('check_model')}); S = await api('GET', 'state');
     },
     del: v.url && (async () => { await api('PUT', 'scanning', {url: ''}); S = await api('GET', 'state'); }), delLabel: 'Turn off scanning', doneDel: 'Turned off'});
   const connect = async () => {
@@ -607,10 +610,13 @@ async function scanningSheet() {
     try {
       const r = await api('POST', 'scanning/models', {url: f.elements.url.value}), eyes = r.models.filter(m => m.vision !== false);
       f.elements.url.value = r.url;
-      const opts = (l, cur) => l.map(m => `<option ${m.name === cur ? 'selected' : ''}>${esc(m.name)}</option>`).join('');
+      const gone = cur => cur && !r.models.some(m => m.name === cur);
+      const opts = (l, cur) => (gone(cur) ? `<option value="${esc(cur)}" selected>${esc(cur)} (not on the server)</option>` : '') + l.map(m => `<option ${m.name === cur ? 'selected' : ''}>${esc(m.name)}</option>`).join('');
       f.elements.model.innerHTML = opts(eyes, v.model);
       f.elements.text_model.innerHTML = `<option value="">Same model</option>` + opts(r.models, v.text_model);
-      $('#mnote').textContent = eyes.length ? 'Only models that can see photos are listed for reading. Using a different model to choose categories can catch mistakes.' : '⚠ None of the models there can read photos. Add a vision model in Ollama first.';
+      f.elements.check_model.innerHTML = `<option value="">None (faster)</option>` + opts(r.models, v.check_model);
+      const missing = [...new Set([v.model, v.text_model, v.check_model].filter(gone))];
+      $('#mnote').textContent = missing.length ? `⚠ No longer on the server: ${missing.join(', ')}. Choose another.` : eyes.length ? 'Only models that can see photos are listed for reading. With a second opinion, you\'re asked about any item the two models disagree on.' : '⚠ None of the models there can read photos. Add a vision model in Ollama first.';
       $('#models').hidden = false;
     } catch (e) { $('.err', f).textContent = e.message; } finally { b.disabled = false; }
   };
@@ -720,7 +726,7 @@ function txSheet(t, rule, repeat = '') {
   const x = t || rule;
   const on = k => (x?.kind ?? 'expense') === k ? 'checked' : '';
   const freq = rule?.freq ?? repeat;
-  const f = sheet(rule ? 'Edit recurring' : t ? 'Edit transaction' : 'Add transaction', `${!x && !repeat ? `<div class="pick">${S.scanning ? `<button type="button" class="ghost scanbtn" id="scan">${icon('camera')} Scan a receipt</button>` : ''}<button type="button" class="ghost scanbtn" id="manual">Enter a receipt</button></div>` : ''}
+  const f = sheet(rule ? 'Edit recurring' : t ? 'Edit transaction' : 'Add transaction', `${!x && !repeat ? `<div class="pick">${S.scanning ? `<button type="button" class="ghost scanbtn" id="scan">${icon('camera')} Scan receipt</button><button type="button" class="ghost scanbtn" id="pump">${icon('camera')} Gas pump</button>` : ''}<button type="button" class="ghost scanbtn" id="manual">Enter receipt</button></div>` : ''}
     <div class="seg"><label><input type="radio" name="kind" value="expense" ${on('expense')}><span>Expense</span></label><label><input type="radio" name="kind" value="income" ${on('income')}><span>Income</span></label></div>
     <input class="big" name="amount" inputmode="decimal" autocomplete="off" placeholder="$0.00" aria-label="Amount" value="${x ? plain(x.amount_cents) : ''}" ${x ? '' : 'autofocus'}>
     <label id="catf">Category<select name="cat"><option value="">Choose…</option>${catOptions(x?.category_id, c => !c.archived || c.id === x?.category_id)}</select></label>
@@ -743,7 +749,8 @@ function txSheet(t, rule, repeat = '') {
     $('#catf').hidden = f.elements.kind.value === 'income';
     if (!t) { const r = !!f.elements.freq.value; $('#rep').hidden = !r; $('#datel').textContent = r ? 'Starts' : 'Date'; }
   };
-  if ($('#scan')) $('#scan').onclick = scanSheet;
+  if ($('#scan')) $('#scan').onclick = () => scanSheet();
+  if ($('#pump')) $('#pump').onclick = () => scanSheet('pump');
   if ($('#manual')) $('#manual').onclick = manualReceipt;
   $$('[name=kind],[name=freq]', f).forEach(e => e.addEventListener('change', sync)); sync();
 }
@@ -866,7 +873,7 @@ $('#app').addEventListener('click', async e => {
   else if (D.reset) resetPerson(D.reset);
   else if (D.person) removePerson(D.person);
   else if (D.invite) { try { await api('DELETE', 'invites/' + D.invite); loadPeople(); } catch (x) { toast(x.message); } }
-  else if (D.act) ({add: () => data && txSheet(), scan: scanSheet, memory: memorySheet, scanning: scanningSheet, newrule: () => txSheet(null, null, 'monthly'), trash: () => trash && trashSheet(),
+  else if (D.act) ({add: () => data && txSheet(), scan: () => scanSheet(), memory: memorySheet, scanning: scanningSheet, newrule: () => txSheet(null, null, 'monthly'), trash: () => trash && trashSheet(),
     filters: () => { filtersOpen = !filtersOpen; $('.filters').hidden = !filtersOpen; b.setAttribute('aria-expanded', filtersOpen); },
     clearfilters: () => { F = {...NOFILTER}; render(); }, newcat: () => catSheet(), retry: load, signout: signOut, password: passwordSheet, backup: backupNow, name: nameSheet, recovery: recoverySheet, invite, newshared: newShared, join: joinShared, https: httpsSheet, encryption: encryptionSheet,
     theme: () => { setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'); render(); }})[D.act]?.();
