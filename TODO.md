@@ -4,7 +4,7 @@
 - [x] Daily backups, and a tested restore
 - [ ] A copy of the backups somewhere other than this server
 - [ ] Try it on a real phone, iPad and laptop
-- [ ] Release to production (the release script's web server step has never run for real)
+- [x] Release to production
 
 ## Before opening it outside the home network
 - [ ] Two-factor sign-in
