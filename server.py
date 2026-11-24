@@ -39,10 +39,12 @@ HOSTS = set(os.environ.get("LEDGER_HOSTS", "localhost,ledger,ledger.local,ledger
 HTTPS_PORT = os.environ.get("LEDGER_HTTPS_PORT", "443")
 PROXY_IP = os.environ.get("LEDGER_PROXY_IP", "")  # an outer reverse proxy, if any
 HOSTS |= {h for h in re.split(r"[ ,]+", os.environ.get("LEDGER_DOMAIN", "").lower()) if h}
-VERSION, BUILD = "0.1", 7  # bump BUILD for every build handed over for review
+VERSION, BUILD = "0.1", 8  # bump BUILD for every build handed over for review
 SESSION_DAYS = 30
 INVITE_DAYS = 7
 MAX_CENTS = 10**11
+BACKUPS = Path(os.environ.get("LEDGER_BACKUP_DIR") or Path(DB).resolve().parent / "backups")
+BACKUP_DAYS = int(os.environ.get("LEDGER_BACKUP_DAYS") or 30)  # 0 turns daily backups off
 
 
 # ---------- database ----------
@@ -116,13 +118,111 @@ MIGRATIONS = [m1, m2, m3, m4]
 def init_db():
     with closing(connect()) as c:
         c.execute("PRAGMA journal_mode=WAL")
+        v = c.execute("PRAGMA user_version").fetchone()[0]
+        if 0 < v < len(MIGRATIONS) and BACKUP_DAYS:
+            snapshot("before-upgrade")
         with writing(c):
-            v = c.execute("PRAGMA user_version").fetchone()[0]
             for i, fn in enumerate(MIGRATIONS[v:], v + 1):
                 fn(c)
                 c.execute(f"PRAGMA user_version={i}")
             for t in ("sessions", "invites", "share_invites"):
                 c.execute(f"DELETE FROM {t} WHERE expires<?", (int(time.time()),))
+
+
+# ---------- backups ----------
+BACKUP_NAME = re.compile(r"ledger-(\d{4}-\d\d-\d\d)(-\d{6}-before-(upgrade|restore))?\.db")
+BACKUP_LOCK = threading.Lock()
+backup_error = None
+
+
+def backups():
+    """Our own backup files, oldest first. Anything else in the folder is ignored."""
+    return sorted((f for f in BACKUPS.glob("ledger-*.db") if BACKUP_NAME.fullmatch(f.name)),
+                  key=lambda f: f.stat().st_mtime) if BACKUPS.is_dir() else []
+
+
+def verify(path):
+    with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as c:
+        if c.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+            raise OSError("the backup failed its integrity check")
+        return c.execute("PRAGMA user_version").fetchone()[0]
+
+
+def snapshot(why=""):
+    """Write a verified copy of the database; it only gets its real name once it's known good."""
+    with BACKUP_LOCK:
+        BACKUPS.mkdir(mode=0o700, parents=True, exist_ok=True)
+        now = dt.datetime.now()
+        name = f"ledger-{now:%Y-%m-%d}" + (f"-{now:%H%M%S}-{why}" if why else "") + ".db"
+        while why and (BACKUPS / name).exists():  # safety copies never overwrite each other
+            time.sleep(1)
+            name = f"ledger-{dt.datetime.now():%Y-%m-%d-%H%M%S}-{why}.db"
+        tmp = BACKUPS / "in-progress.tmp"
+        os.close(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600))
+        with closing(sqlite3.connect(DB, timeout=10)) as src, closing(sqlite3.connect(tmp)) as dst:
+            src.backup(dst)
+            dst.execute("PRAGMA journal_mode=DELETE")  # a single self-contained file
+        verify(tmp)
+        with open(tmp, "rb") as f:
+            os.fsync(f.fileno())
+        os.replace(tmp, BACKUPS / name)
+        return BACKUPS / name
+
+
+def prune():
+    oldest = (dt.date.today() - dt.timedelta(days=BACKUP_DAYS)).isoformat()
+    for f in backups()[:-1]:  # never the newest
+        if BACKUP_NAME.fullmatch(f.name)[1] < oldest:
+            f.unlink()
+
+
+def daily_backup():
+    """Back up if today's is missing. Old backups are only removed after a new one succeeds."""
+    global backup_error
+    try:
+        if (BACKUPS / f"ledger-{dt.date.today():%Y-%m-%d}.db").exists():
+            return
+        with closing(connect()) as c:
+            if not c.execute("SELECT 1 FROM users").fetchone():
+                return
+        snapshot()
+        prune()
+        backup_error = None
+    except Exception as e:
+        backup_error = str(e) or repr(e)
+        print("Backup failed:", backup_error, file=sys.stderr, flush=True)
+
+
+def backup_loop():
+    while True:
+        daily_backup()
+        time.sleep(600)
+
+
+def backup_state():
+    if not BACKUP_DAYS:
+        return {"on": False}
+    files = backups()
+    last = files[-1].stat().st_mtime if files else None
+    return {"on": True, "last": last, "count": len(files), "days": BACKUP_DAYS, "error": backup_error,
+            "stale": bool(last and time.time() - last > 2 * 86400)}
+
+
+def restore(path):
+    """Replace the database's contents with a backup. The server must be stopped."""
+    try:
+        v = verify(path)
+    except (sqlite3.Error, OSError) as e:
+        sys.exit(f"Can't use {path}: {e}")
+    if not 2 <= v <= len(MIGRATIONS):
+        sys.exit("That backup is from an incompatible version of Ledger.")
+    if Path(DB).exists():
+        print("Current data saved as", snapshot("before-restore"))
+    with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as src, closing(sqlite3.connect(DB)) as dst:
+        src.backup(dst)
+    with closing(connect()) as c:
+        c.execute("DELETE FROM sessions")  # don't revive sessions ended since the backup
+    print("Restored", path)
 
 
 # ---------- crypto ----------
@@ -584,6 +684,7 @@ def route(h, c, method, path, q, b):
         return {"env": ENV, "version": f"v{VERSION} (build {BUILD})",
                 "first_run": not c.execute("SELECT 1 FROM users").fetchone(),
                 "https_required": https_required(c), "https": h.https(), "https_port": HTTPS_PORT,
+                "backup": backup_state() if u and u["is_admin"] else None,
                 "shared": shared_budgets(c, u) if u else [],
                 "user": u and {k: u[k] for k in ("id", "username", "name", "is_admin", "encrypted", "settings")}}
     if not u:
@@ -646,6 +747,19 @@ def route(h, c, method, path, q, b):
     if path.startswith("/api/shared"):
         with writing(c):
             return route_shared(c, u, method, path, b)
+    if path == "/api/backup":
+        if not u["is_admin"]:
+            raise Bad("Only the administrator can do that.", 403)
+        if method == "POST":
+            if not BACKUP_DAYS:
+                raise Bad("Backups are turned off on this server.")
+            try:
+                snapshot()
+            except (OSError, sqlite3.Error) as e:
+                raise Bad(f"Backup failed: {e}", 500)
+            global backup_error
+            backup_error = None
+        return backup_state()
     if key == ("PUT", "/api/https"):
         if not u["is_admin"]:
             raise Bad("Only the administrator can do that.", 403)
@@ -838,6 +952,15 @@ if __name__ == "__main__":
             except Bad as e:
                 sys.exit(str(e))
         sys.exit()
+    if sys.argv[1:2] == ["restore"]:
+        if len(sys.argv) < 3:
+            for f in backups():
+                print(f, f"{f.stat().st_size // 1024} KB")
+        else:
+            restore(sys.argv[2])
+        sys.exit()
     init_db()
+    if BACKUP_DAYS:
+        threading.Thread(target=backup_loop, daemon=True).start()
     print(f"Ledger [{ENV}] on 127.0.0.1:{PORT}, db {DB}", flush=True)
     ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()

@@ -29,6 +29,14 @@ VERSION names the release being worked towards, so the published code is identic
 - Schema changes: append to MIGRATIONS in server.py.
 - Reset dev: `systemctl stop ledger@dev; rm /var/lib/ledger-dev/ledger.db*; systemctl start ledger@dev`
 
+## Backups
+Ledger backs itself up every day, checks each copy, and keeps 30 days in a `backups` folder beside the database (/var/lib/ledger-prod/backups). It also makes a copy before upgrading the database or restoring. Settings shows the status, and warns the administrator if backups stop.
+
+- `ledger-restore prod` lists backups; `ledger-restore prod FILE` restores one, after saving the current data. Everyone is signed out, and passwords and memberships return to how they were.
+- LEDGER_BACKUP_DIR moves them, for example to a mounted NAS; LEDGER_BACKUP_DAYS changes how long they're kept (0 turns them off). Set these in /etc/ledger/prod.env.
+- Backups on the same disk don't survive losing the disk, so keep a copy elsewhere.
+- Data from deleted accounts stays in backups until they expire. Unencrypted accounts can be read from a backup.
+
 ## Security
 - Caddy (ops/*.caddy, ops/Caddyfile -> /etc/caddy/; production's file is only replaced by ledger-deploy) terminates HTTPS with a private CA in /etc/ledger/ca, name-constrained to this server. Devices can fetch the public certificate from http://HOST/ledger-ca.crt. The server's address appears in ops/Caddyfile and the CA's name constraints.
 - Each account has a random AES-256-GCM data key, wrapped by password and recovery code (scrypt) and by session tokens. Amounts, dates, notes, categories and settings are encrypted; names, usernames and the month of each transaction are not.

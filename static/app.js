@@ -250,7 +250,8 @@ function overview() {
       c.kids.map(k => `<div class="row child"><span class="grow"><span class="line"><span class="name">${esc(k.name)}${k.limit_cents && k.spent > k.limit_cents ? ' ⚠' : ''}</span>${ofLimit(k.spent, k.limit_cents)}</span>${k.limit_cents ? meter(k.spent, k.limit_cents) : ''}</span></div>`).join('');
   }).join('');
   const recent = data.transactions.slice(0, 7);
-  return `<section class="stats"><div class="card hero">${hero}</div><div class="card"><span class="sub">Income</span><strong>${money(income)}</strong></div><div class="card"><span class="sub">Spent</span><strong>${money(spent)}</strong></div></section>
+  const warn = backupBad(S.backup) ? '<div class="card pad notice"><span>⚠ Backups aren\'t working.</span><button class="link" data-tab="settings">See details</button></div>' : '';
+  return `${warn}<section class="stats"><div class="card hero">${hero}</div><div class="card"><span class="sub">Income</span><strong>${money(income)}</strong></div><div class="card"><span class="sub">Spent</span><strong>${money(spent)}</strong></div></section>
   <div class="cols"><section class="card list"><div class="chead"><h2>Categories</h2><button class="link" data-tab="settings">Edit</button></div>${rows || '<div class="empty"><p>No categories yet.</p><button class="ghost" data-tab="settings">Add categories</button></div>'}</section>
   <section class="card list"><div class="chead"><h2>Recent</h2>${recent.length ? '<button class="link" data-tab="activity">View all</button>' : ''}</div>${recent.map(t => txRow(t, true)).join('') || '<div class="empty"><p>No transactions this month.</p><button class="ghost" data-act="add">Add one</button></div>'}</section></div>`;
 }
@@ -277,6 +278,18 @@ function activity() {
 }
 
 /* ---------- settings ---------- */
+const backupBad = b => b?.on && (b.error || b.stale);
+function backupCard() {
+  const b = S.backup;
+  if (!b?.on) return '<section class="card pad"><div><h2>Backups</h2><p class="sub">⚠ Turned off on this server.</p></div></section>';
+  const last = b.last ? new Date(b.last * 1000).toLocaleString('en-US', {month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit'}) : 'Not yet';
+  return `<section class="card pad"><div><h2>Backups</h2><p class="sub">Made automatically every day and kept for ${b.days} days, on this server.</p></div>
+    <div class="setrow"><span>Last backup</span><b>${last}</b></div>${b.error ? `<p class="err">⚠ The last backup failed: ${esc(b.error)}</p>` : b.stale ? '<p class="err">⚠ There hasn\'t been a backup for over two days.</p>' : `<p class="sub">${b.count} kept</p>`}
+    <button class="ghost" data-act="backup">Back up now</button></section>`;
+}
+async function backupNow() {
+  try { S.backup = await api('POST', 'backup'); toast('Backed up'); render(); } catch (e) { toast(e.message); }
+}
 function settings() {
   const b = data.settings.budget_cents, a = assigned(), live = data.categories.filter(c => !c.archived);
   const catRow = (c, kid) => `<div class="setcat ${kid ? 'kid' : ''}"><button class="row" data-cat="${c.id}">${kid ? "" : `<span class="ico">${esc(c.icon || "•")}</span>`}<span class="grow"><span class="line"><span class="name">${esc(c.name)}</span><span class="amt sub">${c.limit_cents ? money(c.limit_cents) : 'No budget'}</span></span></span></button>${kid ? '' : `<button class="mini" data-sub="${c.id}" aria-label="Add sub-category to ${esc(c.name)}">+ Sub</button>`}</div>`;
@@ -297,6 +310,7 @@ function settings() {
     <section class="card pad"><div><h2>Shared budgets</h2><p class="sub">Optional. Budget together with someone else on this Ledger. Your own budget stays private.</p></div>
       ${S.shared.map(b => `<div class="sharebox"><div class="setrow"><b>${esc(b.name)}</b><button class="mini" data-manage="${b.id}">Manage</button></div><p class="sub">${b.members.map(m => esc(m.name) + (m.is_owner ? ' (owner)' : '')).join(', ')}</p>${b.members.every(m => m.encrypted) ? '' : '<p class="sub">⚠ Not encrypted, because a member has encryption off.</p>'}</div>`).join('')}
       <button class="ghost" data-act="newshared">Create a shared budget</button><button class="ghost" data-act="join">Join with a link</button></section>
+    ${S.user.is_admin ? backupCard() : ''}
     ${S.user.is_admin ? `<section class="card pad"><div><h2>Security</h2><p class="sub">Applies to everyone on this server.</p></div>
       <div class="setrow"><span>Require HTTPS</span><b>${S.https_required ? 'On' : 'Off'}</b></div><p class="sub">${S.https_required ? 'Plain HTTP redirects to HTTPS. Devices show a warning until they trust the Ledger certificate.' : 'Plain HTTP is allowed. Fine behind an HTTPS proxy; otherwise others on your network could read passwords and budgets.'}</p>
       <button class="ghost" data-act="https">${S.https_required ? 'Make HTTPS optional' : 'Require HTTPS'}</button></section>
@@ -429,7 +443,7 @@ function httpsSheet() {
 }
 function encryptionSheet() {
   const on = S.user.encrypted;
-  sheet(`Turn ${on ? 'off' : 'on'} encryption?`, `<p>${on ? 'Anyone who gets the database file or a backup will be able to read your budgets, including any you share. The administrator will be able to reset your password.' : "You'll get a recovery code. If you lose it and your password, your data can't be recovered. Backups made while encryption was off stay readable."}</p>${cur}`, {
+  sheet(`Turn ${on ? 'off' : 'on'} encryption?`, `<p>${on ? 'Anyone who gets the database file or a backup will be able to read your budgets, including any you share. The administrator will be able to reset your password.' : "You'll get a recovery code. If you lose it and your password, your data can't be recovered. Backups made while encryption was off stay readable until they expire."}</p>${cur}`, {
     label: `Turn ${on ? 'off' : 'on'}`,
     save: async fd => {
       const r = await api('PUT', 'encryption', {encrypted: !on, current: fd.get('current')});
@@ -454,7 +468,7 @@ const removePerson = id => {
 $('#app').addEventListener('click', async e => {
   const b = e.target.closest('button'); if (!b || !S?.user) return;
   const D = b.dataset;
-  if (D.tab) { tab = D.tab; history.replaceState(null, '', '#' + tab); render(); scrollTo(0, 0); if (tab === 'settings') loadPeople(); }
+  if (D.tab) { tab = D.tab; history.replaceState(null, '', '#' + tab); render(); scrollTo(0, 0); if (tab === 'settings') { loadPeople(); if (S.user.is_admin) api('GET', 'backup').then(b => { S.backup = b; if (tab === 'settings') render(); }, () => {}); } }
   else if (D.shift) { const [y, m] = month.split('-'); month = iso(new Date(y, m - 1 + +D.shift, 1)).slice(0, 7); load(); }
   else if (D.tx) txSheet(data.transactions.find(t => t.id === D.tx));
   else if (D.cat) catSheet(data.categories.find(c => c.id === D.cat));
@@ -463,7 +477,7 @@ $('#app').addEventListener('click', async e => {
   else if (D.reset) resetPerson(D.reset);
   else if (D.person) removePerson(D.person);
   else if (D.invite) { try { await api('DELETE', 'invites/' + D.invite); loadPeople(); } catch (x) { toast(x.message); } }
-  else if (D.act) ({add: () => data && txSheet(), newcat: () => catSheet(), retry: load, signout: signOut, password: passwordSheet, name: nameSheet, recovery: recoverySheet, invite, newshared: newShared, join: joinShared, https: httpsSheet, encryption: encryptionSheet,
+  else if (D.act) ({add: () => data && txSheet(), newcat: () => catSheet(), retry: load, signout: signOut, password: passwordSheet, backup: backupNow, name: nameSheet, recovery: recoverySheet, invite, newshared: newShared, join: joinShared, https: httpsSheet, encryption: encryptionSheet,
     theme: () => { setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'); render(); }})[D.act]?.();
 });
 $('#app').addEventListener('change', e => {

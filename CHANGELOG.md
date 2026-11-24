@@ -2,6 +2,10 @@
 
 Newest first. Every build is a git tag; "released" means it went to production.
 
+## v0.1 (build 8)
+- Automatic daily backups, built in, with status in Settings and a warning if they stop.
+- `ledger-restore` to list and restore backups.
+
 ## v0.1 (build 7)
 - Project management: automated tests, this changelog, a to-do list, and a branch workflow.
 - `ledger-deploy` refuses to release anything that isn't on `main` or fails its tests.
