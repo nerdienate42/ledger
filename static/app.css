@@ -237,7 +237,7 @@ dialog.wide{max-width:620px}
 .photos img{width:100%;border-radius:10px;display:block;margin-top:8px}
 #unsure{font-weight:600;color:var(--warn)}#unsure:empty{display:none}.warn{color:var(--warn);font-weight:550}
 #lines{display:grid;gap:8px}
-#lines .line{display:grid;gap:6px;border:1px solid var(--line);border-radius:12px;padding:8px 4px 10px 12px}
+#lines .line{display:grid;grid-template-columns:minmax(0,1fr);justify-content:stretch;align-items:stretch;gap:6px;border:1px solid var(--line);border-radius:12px;padding:8px 4px 10px 12px}
 #lines .line.ask{border-color:var(--warn)}
 .l1{display:grid;grid-template-columns:minmax(0,1fr) 92px 44px;gap:8px}.l1 [name=a]{text-align:right}
 .l2{display:flex;gap:8px;align-items:center;padding-right:8px}.l2 select{flex:1}
