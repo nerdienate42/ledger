@@ -35,6 +35,7 @@ Ledger backs itself up every day, checks each copy, and keeps 30 days in a `back
 - `ledger-restore prod` lists backups; `ledger-restore prod FILE` restores one, after saving the current data. Everyone is signed out, and passwords and memberships return to how they were.
 - LEDGER_BACKUP_DIR moves them, for example to a mounted NAS; LEDGER_BACKUP_DAYS changes how long they're kept (0 turns them off). Set these in /etc/ledger/prod.env.
 - Backups on the same disk don't survive losing the disk, so keep a copy elsewhere.
+- Deleted transactions, recurring items and shared budgets can be restored in the app for 30 days, then are erased.
 - Data from deleted accounts stays in backups until they expire. Unencrypted accounts can be read from a backup.
 
 ## Security

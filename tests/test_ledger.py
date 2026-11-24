@@ -4,6 +4,7 @@
 
 Run from the project folder: python3 -m unittest discover -s tests
 """
+import datetime as dt
 import http.client
 import io
 import json
@@ -14,6 +15,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -313,9 +315,19 @@ class Shared(Base):
         a, b = self.admin, self.ben
         s = self.new_shared(a, b)
         self.status(b("DELETE", f"shared/{s}"), 403)
+        pending = a("POST", f"shared/{s}/invites")[1]["code"]
         self.status(a("DELETE", f"shared/{s}"), 200)
         self.status(b.month(s), 410)
-        self.assertEqual(self.rows(s), [0, 0, 0, 0])
+        self.status(a.month(s), 410)
+        self.status(self.cara("POST", "shared/join", {"code": pending}), 403)
+        # the owner, and only the owner, can bring it back
+        self.status(b("POST", f"shared/{s}/restore"), 403)
+        self.status(self.cara("POST", f"shared/{s}/restore"), 410)
+        self.assertIn(s, [x["id"] for x in a("GET", "trash")[1]["budgets"]])
+        self.assertEqual(b("GET", "trash")[1]["budgets"], [])
+        self.status(a("POST", f"shared/{s}/restore"), 200)
+        self.assertEqual(len(b.month(s)[1]["transactions"]), 1)
+        self.status(a("POST", f"shared/{s}/restore"), 410)
         self.status(a("DELETE", f"shared/{a.id}"), 404)  # never a personal budget
         self.status(a.month(), 200)
 
@@ -366,6 +378,183 @@ class Connections(Base):
         self.status(plain.login("anna"), 403)
         self.status(secure("PUT", "https", {**want, "required": False}), 200)
         self.status(plain.month(), 401)  # the old plain session was revoked
+
+
+class Undo(Base):
+    def test_transactions(self):
+        a, u = self.admin, self.register("una")
+        cat = self.category(u)
+        tx = self.spend(u, cat)
+        self.status(u("DELETE", "transactions/" + tx), 200)
+        self.assertEqual(u.month()[1]["transactions"], [])
+        self.assertEqual(u("GET", "search?q=lunch")[1]["count"], 0)
+        self.assertEqual(u("GET", "trends")[1]["months"][-1]["by"].get(cat, 0), 0)
+        self.status(u("DELETE", "transactions/" + tx), 404)
+        self.assertEqual([x["id"] for x in u("GET", "trash")[1]["items"]], [tx])
+        self.assertEqual(a("GET", "trash")[1]["items"], [])
+        self.status(a("POST", "restore/transactions/" + tx), 404)
+        self.status(u("POST", "restore/transactions/" + tx), 200)
+        self.assertEqual([t["id"] for t in u.month()[1]["transactions"]], [tx])
+        self.status(u("POST", "restore/transactions/" + tx), 404)
+        self.status(u("DELETE", "transactions/" + tx), 200)
+        self.status(u("DELETE", "trash"), 200)
+        self.status(u("POST", "restore/transactions/" + tx), 404)
+        self.assertEqual(self.db("SELECT count(*) FROM transactions WHERE id=?", tx), [(0,)])
+
+    def test_categories(self):
+        u = self.register("uri")
+        cat = self.category(u)
+        early, kid = self.category(u, parent=cat), self.category(u, parent=cat)
+        self.status(u("DELETE", "categories/" + early), 200)
+        self.status(u("DELETE", "categories/" + cat), 200)
+        self.status(u("POST", "restore/categories/" + cat), 200)
+        live = {c["id"] for c in u.month()[1]["categories"] if not c["archived"]}
+        self.assertEqual(live, {cat, kid})  # not the one removed separately before
+        self.status(u("DELETE", "categories/" + cat), 200)
+        self.status(u("POST", "restore/categories/" + early), 200)  # brings its parent back too
+        live = {c["id"] for c in u.month()[1]["categories"] if not c["archived"]}
+        self.assertEqual(live, {cat, early})
+
+    def test_deleted_items_expire(self):
+        with tempfile.TemporaryDirectory() as d:
+            p, port = start(d + "/x.db")
+            c = Client(port)
+            c("POST", "register", {"username": "pat", "name": "Pat", "password": "pat-password-1"})
+            cat = self.category(c)
+            old, new = self.spend(c, cat), self.spend(c, cat)
+            for t in (old, new):
+                self.status(c("DELETE", "transactions/" + t), 200)
+            p.terminate()
+            p.wait()
+            x = sqlite3.connect(d + "/x.db")
+            x.execute("UPDATE transactions SET deleted=deleted-31*86400 WHERE id=?", (old,))
+            x.commit()
+            x.close()
+            p, c.port = start(d + "/x.db")
+            try:
+                self.assertEqual([i["id"] for i in c("GET", "trash")[1]["items"]], [new])
+            finally:
+                p.terminate()
+                p.wait()
+
+
+class Recurring(Base):
+    def rule(self, u, start, freq="monthly", **kw):
+        cat = self.category(u)
+        body = {"kind": "expense", "amount_cents": 1500, "category_id": cat, "note": "gym", "date": start.isoformat(), "freq": freq, **kw}
+        return self.status(u("POST", "recurring", body), 200)["id"], body
+
+    def all(self, u):
+        return sorted(t["date"] for t in u("GET", "search")[1]["transactions"])
+
+    def test_catches_up_once(self):
+        u, today = self.register("rob"), dt.date.today()
+        start = today - dt.timedelta(days=15)
+        rid, _ = self.rule(u, start, "weekly")
+        want = [(start + dt.timedelta(days=7 * i)).isoformat() for i in range(3)]
+        self.assertEqual(self.all(u), want)
+        self.assertEqual(self.all(u), want)
+        rule = u.month()[1]["recurring"][0]
+        self.assertEqual((rule["next"], rule["id"]), ((start + dt.timedelta(days=21)).isoformat(), rid))
+        # deleting one added entry doesn't bring it back
+        tx = u("GET", "search")[1]["transactions"][0]
+        self.assertEqual((tx["recurring"], tx["by"]), (rid, "Rob"))
+        self.status(u("DELETE", "transactions/" + tx["id"]), 200)
+        self.assertEqual(self.all(u), want[:2])
+
+    def test_simultaneous_opens_add_once(self):
+        u = self.register("rex")
+        self.rule(u, dt.date.today() - dt.timedelta(days=70), "weekly")
+        threads = [threading.Thread(target=u.month) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(len(self.all(u)), 11)
+
+    def test_future_end_pause_and_edit(self):
+        u, today = self.register("ria"), dt.date.today()
+        rid, body = self.rule(u, today + dt.timedelta(days=3), "weekly")
+        self.assertEqual(self.all(u), [])
+        # moved into the past but paused: nothing is added, and resuming doesn't backfill
+        moved = {**body, "date": (today - dt.timedelta(days=14)).isoformat()}
+        self.status(u("PUT", "recurring/" + rid, {**moved, "paused": True}), 200)
+        self.assertEqual((self.all(u), u.month()[1]["recurring"][0]["next"]), ([], None))
+        self.status(u("PUT", "recurring/" + rid, moved), 200)
+        self.assertEqual(self.all(u), [today.isoformat()])
+        self.status(u("PUT", "recurring/" + rid, {**moved, "amount_cents": 9900}), 200)
+        self.assertEqual(u("GET", "search")[1]["transactions"][0]["amount_cents"], 1500)  # past entries stay
+        self.status(u("PUT", "recurring/" + rid, {**moved, "end": today.isoformat()}), 200)
+        self.assertIsNone(u.month()[1]["recurring"][0]["next"])
+        self.status(u("DELETE", "recurring/" + rid), 200)
+        self.assertEqual(u.month()[1]["recurring"], [])
+        self.status(u("POST", "restore/recurring/" + rid), 200)
+        self.assertEqual(len(u.month()[1]["recurring"]), 1)
+
+    def test_bad_input(self):
+        u, today = self.register("ron"), dt.date.today()
+        _, body = self.rule(u, today + dt.timedelta(days=1))
+        for bad in ({"freq": "hourly"}, {"end": "soon"}, {"end": today.isoformat()}, {"date": "2001-01-01"}, {"date": "9999-12-31"}, {"amount_cents": 0}):
+            self.status(u("POST", "recurring", {**body, **bad}), 400)
+
+    def test_month_ends_and_leap_years(self):
+        sys.path.insert(0, str(ROOT))
+        sys.dont_write_bytecode = True
+        import server
+        get = lambda freq, date, n, after="": [d for d, _ in zip(server.occurrences({"date": date, "freq": freq, "end": ""}, after), range(n))]
+        self.assertEqual(get("monthly", "2027-01-31", 4), ["2027-01-31", "2027-02-28", "2027-03-31", "2027-04-30"])
+        self.assertEqual(get("yearly", "2028-02-29", 2), ["2028-02-29", "2029-02-28"])
+        self.assertEqual(get("quarterly", "2026-11-30", 2), ["2026-11-30", "2027-02-28"])
+        self.assertEqual(get("biweekly", "2026-12-25", 2, "2026-12-25"), ["2027-01-08", "2027-01-22"])
+
+    def test_encrypted_and_shared(self):
+        a, b = self.admin, self.register("enc", encrypt=True)
+        s, today = self.new_shared(a, b), dt.date.today()
+        cat = a.month(s)[1]["categories"][0]["id"]
+        self.status(b("POST", f"recurring?b={s}", {"kind": "expense", "amount_cents": 1, "category_id": cat, "note": "Xylophone",
+                                                   "date": today.isoformat(), "freq": "yearly"}), 200)
+        got = a("GET", f"search?q=xylo&b={s}")[1]["transactions"]  # another member opening it adds the entry
+        self.assertEqual([(t["by"], t["date"]) for t in got], [("Enc", today.isoformat())])
+        self.assertEqual(a("GET", "search?q=xylo")[1]["count"], 0)
+
+
+class SearchAndTrends(Base):
+    def test_filters(self):
+        u = self.register("sia")
+        food = self.category(u, name="Food")
+        fruit, fun = self.category(u, name="Fruit", parent=food), self.category(u, name="Fun")
+        self.spend(u, food, note="Corner shop", amount_cents=1250, date="2026-01-31")
+        self.spend(u, fruit, note="Apples & pears", amount_cents=300, date="2026-02-01")
+        self.spend(u, fun, note="Cinema", amount_cents=2000, date="2026-03-05")
+        self.status(u("POST", "transactions", {"kind": "income", "amount_cents": 100000, "date": "2026-02-10", "note": "Pay"}), 200)
+        find = lambda q: [t["note"] for t in self.status(u("GET", "search?" + q), 200)["transactions"]]
+        self.assertEqual(find(""), ["Cinema", "Pay", "Apples & pears", "Corner shop"])
+        self.assertEqual(find("q=SHOP"), ["Corner shop"])
+        self.assertEqual(find("q=apples+%26"), ["Apples & pears"])
+        self.assertEqual(find("q=food"), ["Apples & pears", "Corner shop"])
+        self.assertEqual(find("q=12.50"), ["Corner shop"])
+        self.assertEqual(find("cat=" + food), ["Apples & pears", "Corner shop"])
+        self.assertEqual(find("cat=" + fruit), ["Apples & pears"])
+        self.assertEqual(find("kind=income"), ["Pay"])
+        self.assertEqual(find("min=1250&max=2000"), ["Cinema", "Corner shop"])
+        self.assertEqual(find("from=2026-02-01&to=2026-02-28"), ["Pay", "Apples & pears"])
+        self.assertEqual(find("from=2026-02-02&kind=expense"), ["Cinema"])
+        self.assertEqual(find("q=x&min=abc&from=%27"), [])
+        r = u("GET", "search?q=")[1]
+        self.assertEqual((r["count"], r["expense"], r["income"]), (4, 3550, 100000))
+        self.assertEqual(self.admin("GET", "search")[1]["count"], 0)
+
+    def test_trends(self):
+        u, today = self.register("tom"), dt.date.today()
+        cat = self.category(u)
+        self.spend(u, cat, amount_cents=700, date=today.replace(day=1).isoformat())
+        last = today.replace(day=1) - dt.timedelta(days=1)
+        self.spend(u, cat, amount_cents=900, date=last.isoformat())
+        self.spend(u, cat, amount_cents=5, date=(today - dt.timedelta(days=900)).isoformat())
+        for n in (6, 12, 24):
+            m = self.status(u("GET", f"trends?n={n}"), 200)["months"]
+            self.assertEqual((len(m), m[-1]["m"], m[-1]["by"], m[-2]["by"]), (n, today.isoformat()[:7], {cat: 700}, {cat: 900}))
+            self.assertEqual(sum(sum(x["by"].values()) for x in m), 1600)
 
 
 class Backups(Base):

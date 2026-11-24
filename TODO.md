@@ -20,7 +20,8 @@
 
 ## Known limits
 - A budget has one amount for every month, so changing it changes how past months look
-- Deleting can't be undone
+- Deleting an account can't be undone
+- Recurring entries appear when someone opens the budget, because the server can't read encrypted data on its own
 - Removing a member from a shared budget doesn't change its encryption key
 - Browser behavior isn't covered by the automated tests, only the server
 
