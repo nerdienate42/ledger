@@ -16,7 +16,7 @@ Needs `python3-cryptography`, and Caddy for HTTPS.
 2. Make the change, with tests. `systemctl restart ledger@dev` after changing server.py; static files are live.
 3. Run `python3 -m unittest discover -s tests`.
 4. Raise BUILD in server.py, add it to CHANGELOG.md, and commit. This is the build to review.
-5. Once approved: `git switch main`, `git merge --no-ff short-name`, `git tag v0.1-build.N`.
+5. Once approved: `git switch main`, `git merge --no-ff short-name`, `git tag vVERSION-build.N`.
 6. To release: `ledger-deploy --check TAG`, then `ledger-deploy TAG`. It refuses tags that aren't on `main` or fail their tests, backs up the production database to /var/backups/ledger, and rolls back if unhealthy.
 
 ### From build to public release (once Ledger is on GitHub)
@@ -29,12 +29,18 @@ VERSION names the release being worked towards, so the published code is identic
 - Schema changes: append to MIGRATIONS in server.py.
 - Reset dev: `systemctl stop ledger@dev; rm /var/lib/ledger-dev/ledger.db*; systemctl start ledger@dev`
 
+## Receipt scanning
+Optional. The administrator enters an Ollama address in Settings and picks a vision model to read photos, and optionally another model to choose categories. Photos go from the browser to Ledger to Ollama, and are erased after 14 days; the items stay. Without Ollama, receipts can be entered by hand. Nothing is saved until someone reviews it.
+
+Tested with made-up receipts: qwen3.5:9b to read and ministral-3:8b to choose categories worked best. Ollama must accept connections from this server (OLLAMA_HOST=0.0.0.0).
+
 ## Backups
 Ledger backs itself up every day, checks each copy, and keeps 30 days in a `backups` folder beside the database (/var/lib/ledger-prod/backups). It also makes a copy before upgrading the database or restoring. Settings shows the status, and warns the administrator if backups stop.
 
 - `ledger-restore prod` lists backups; `ledger-restore prod FILE` restores one, after saving the current data. Everyone is signed out, and passwords and memberships return to how they were.
 - LEDGER_BACKUP_DIR moves them, for example to a mounted NAS; LEDGER_BACKUP_DAYS changes how long they're kept (0 turns them off). Set these in /etc/ledger/prod.env.
 - Backups on the same disk don't survive losing the disk, so keep a copy elsewhere.
+- Deleted transactions, recurring items and shared budgets can be restored in the app for 30 days, then are erased.
 - Data from deleted accounts stays in backups until they expire. Unencrypted accounts can be read from a backup.
 
 ## Security

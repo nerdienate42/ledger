@@ -4,16 +4,21 @@
 
 Run from the project folder: python3 -m unittest discover -s tests
 """
+import base64
+import datetime as dt
 import http.client
+import http.server
 import io
 import json
 import os
+import re
 import socket
 import sqlite3
 import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -313,9 +318,19 @@ class Shared(Base):
         a, b = self.admin, self.ben
         s = self.new_shared(a, b)
         self.status(b("DELETE", f"shared/{s}"), 403)
+        pending = a("POST", f"shared/{s}/invites")[1]["code"]
         self.status(a("DELETE", f"shared/{s}"), 200)
         self.status(b.month(s), 410)
-        self.assertEqual(self.rows(s), [0, 0, 0, 0])
+        self.status(a.month(s), 410)
+        self.status(self.cara("POST", "shared/join", {"code": pending}), 403)
+        # the owner, and only the owner, can bring it back
+        self.status(b("POST", f"shared/{s}/restore"), 403)
+        self.status(self.cara("POST", f"shared/{s}/restore"), 410)
+        self.assertIn(s, [x["id"] for x in a("GET", "trash")[1]["budgets"]])
+        self.assertEqual(b("GET", "trash")[1]["budgets"], [])
+        self.status(a("POST", f"shared/{s}/restore"), 200)
+        self.assertEqual(len(b.month(s)[1]["transactions"]), 1)
+        self.status(a("POST", f"shared/{s}/restore"), 410)
         self.status(a("DELETE", f"shared/{a.id}"), 404)  # never a personal budget
         self.status(a.month(), 200)
 
@@ -366,6 +381,510 @@ class Connections(Base):
         self.status(plain.login("anna"), 403)
         self.status(secure("PUT", "https", {**want, "required": False}), 200)
         self.status(plain.month(), 401)  # the old plain session was revoked
+
+
+class Undo(Base):
+    def test_transactions(self):
+        a, u = self.admin, self.register("una")
+        cat = self.category(u)
+        tx = self.spend(u, cat)
+        self.status(u("DELETE", "transactions/" + tx), 200)
+        self.assertEqual(u.month()[1]["transactions"], [])
+        self.assertEqual(u("GET", "search?q=lunch")[1]["count"], 0)
+        self.assertEqual(u("GET", "trends")[1]["months"][-1]["by"].get(cat, 0), 0)
+        self.status(u("DELETE", "transactions/" + tx), 404)
+        self.assertEqual([x["id"] for x in u("GET", "trash")[1]["items"]], [tx])
+        self.assertEqual(a("GET", "trash")[1]["items"], [])
+        self.status(a("POST", "restore/transactions/" + tx), 404)
+        self.status(u("POST", "restore/transactions/" + tx), 200)
+        self.assertEqual([t["id"] for t in u.month()[1]["transactions"]], [tx])
+        self.status(u("POST", "restore/transactions/" + tx), 404)
+        self.status(u("DELETE", "transactions/" + tx), 200)
+        self.status(u("DELETE", "trash"), 200)
+        self.status(u("POST", "restore/transactions/" + tx), 404)
+        self.assertEqual(self.db("SELECT count(*) FROM transactions WHERE id=?", tx), [(0,)])
+
+    def test_categories(self):
+        u = self.register("uri")
+        cat = self.category(u)
+        early, kid = self.category(u, parent=cat), self.category(u, parent=cat)
+        self.status(u("DELETE", "categories/" + early), 200)
+        self.status(u("DELETE", "categories/" + cat), 200)
+        self.status(u("POST", "restore/categories/" + cat), 200)
+        live = {c["id"] for c in u.month()[1]["categories"] if not c["archived"]}
+        self.assertEqual(live, {cat, kid})  # not the one removed separately before
+        self.status(u("DELETE", "categories/" + cat), 200)
+        self.status(u("POST", "restore/categories/" + early), 200)  # brings its parent back too
+        live = {c["id"] for c in u.month()[1]["categories"] if not c["archived"]}
+        self.assertEqual(live, {cat, early})
+
+    def test_deleted_items_expire(self):
+        with tempfile.TemporaryDirectory() as d:
+            p, port = start(d + "/x.db")
+            c = Client(port)
+            c("POST", "register", {"username": "pat", "name": "Pat", "password": "pat-password-1"})
+            cat = self.category(c)
+            old, new = self.spend(c, cat), self.spend(c, cat)
+            for t in (old, new):
+                self.status(c("DELETE", "transactions/" + t), 200)
+            p.terminate()
+            p.wait()
+            x = sqlite3.connect(d + "/x.db")
+            x.execute("UPDATE transactions SET deleted=deleted-31*86400 WHERE id=?", (old,))
+            x.commit()
+            x.close()
+            p, c.port = start(d + "/x.db")
+            try:
+                self.assertEqual([i["id"] for i in c("GET", "trash")[1]["items"]], [new])
+            finally:
+                p.terminate()
+                p.wait()
+
+
+class Recurring(Base):
+    def rule(self, u, start, freq="monthly", **kw):
+        cat = self.category(u)
+        body = {"kind": "expense", "amount_cents": 1500, "category_id": cat, "note": "gym", "date": start.isoformat(), "freq": freq, **kw}
+        return self.status(u("POST", "recurring", body), 200)["id"], body
+
+    def all(self, u):
+        return sorted(t["date"] for t in u("GET", "search")[1]["transactions"])
+
+    def test_catches_up_once(self):
+        u, today = self.register("rob"), dt.date.today()
+        start = today - dt.timedelta(days=15)
+        rid, _ = self.rule(u, start, "weekly")
+        want = [(start + dt.timedelta(days=7 * i)).isoformat() for i in range(3)]
+        self.assertEqual(self.all(u), want)
+        self.assertEqual(self.all(u), want)
+        rule = u.month()[1]["recurring"][0]
+        self.assertEqual((rule["next"], rule["id"]), ((start + dt.timedelta(days=21)).isoformat(), rid))
+        # deleting one added entry doesn't bring it back
+        tx = u("GET", "search")[1]["transactions"][0]
+        self.assertEqual((tx["recurring"], tx["by"]), (rid, "Rob"))
+        self.status(u("DELETE", "transactions/" + tx["id"]), 200)
+        self.assertEqual(self.all(u), want[:2])
+
+    def test_simultaneous_opens_add_once(self):
+        u = self.register("rex")
+        self.rule(u, dt.date.today() - dt.timedelta(days=70), "weekly")
+        threads = [threading.Thread(target=u.month) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(len(self.all(u)), 11)
+
+    def test_future_end_pause_and_edit(self):
+        u, today = self.register("ria"), dt.date.today()
+        rid, body = self.rule(u, today + dt.timedelta(days=3), "weekly")
+        self.assertEqual(self.all(u), [])
+        # moved into the past but paused: nothing is added, and resuming doesn't backfill
+        moved = {**body, "date": (today - dt.timedelta(days=14)).isoformat()}
+        self.status(u("PUT", "recurring/" + rid, {**moved, "paused": True}), 200)
+        self.assertEqual((self.all(u), u.month()[1]["recurring"][0]["next"]), ([], None))
+        self.status(u("PUT", "recurring/" + rid, moved), 200)
+        self.assertEqual(self.all(u), [today.isoformat()])
+        self.status(u("PUT", "recurring/" + rid, {**moved, "amount_cents": 9900}), 200)
+        self.assertEqual(u("GET", "search")[1]["transactions"][0]["amount_cents"], 1500)  # past entries stay
+        self.status(u("PUT", "recurring/" + rid, {**moved, "end": today.isoformat()}), 200)
+        self.assertIsNone(u.month()[1]["recurring"][0]["next"])
+        self.status(u("DELETE", "recurring/" + rid), 200)
+        self.assertEqual(u.month()[1]["recurring"], [])
+        self.status(u("POST", "restore/recurring/" + rid), 200)
+        self.assertEqual(len(u.month()[1]["recurring"]), 1)
+
+    def test_bad_input(self):
+        u, today = self.register("ron"), dt.date.today()
+        _, body = self.rule(u, today + dt.timedelta(days=1))
+        for bad in ({"freq": "hourly"}, {"end": "soon"}, {"end": today.isoformat()}, {"date": "2001-01-01"}, {"date": "9999-12-31"}, {"amount_cents": 0}):
+            self.status(u("POST", "recurring", {**body, **bad}), 400)
+
+    def test_month_ends_and_leap_years(self):
+        sys.path.insert(0, str(ROOT))
+        sys.dont_write_bytecode = True
+        import server
+        get = lambda freq, date, n, after="": [d for d, _ in zip(server.occurrences({"date": date, "freq": freq, "end": ""}, after), range(n))]
+        self.assertEqual(get("monthly", "2027-01-31", 4), ["2027-01-31", "2027-02-28", "2027-03-31", "2027-04-30"])
+        self.assertEqual(get("yearly", "2028-02-29", 2), ["2028-02-29", "2029-02-28"])
+        self.assertEqual(get("quarterly", "2026-11-30", 2), ["2026-11-30", "2027-02-28"])
+        self.assertEqual(get("biweekly", "2026-12-25", 2, "2026-12-25"), ["2027-01-08", "2027-01-22"])
+
+    def test_encrypted_and_shared(self):
+        a, b = self.admin, self.register("enc", encrypt=True)
+        s, today = self.new_shared(a, b), dt.date.today()
+        cat = a.month(s)[1]["categories"][0]["id"]
+        self.status(b("POST", f"recurring?b={s}", {"kind": "expense", "amount_cents": 1, "category_id": cat, "note": "Xylophone",
+                                                   "date": today.isoformat(), "freq": "yearly"}), 200)
+        got = a("GET", f"search?q=xylo&b={s}")[1]["transactions"]  # another member opening it adds the entry
+        self.assertEqual([(t["by"], t["date"]) for t in got], [("Enc", today.isoformat())])
+        self.assertEqual(a("GET", "search?q=xylo")[1]["count"], 0)
+
+
+class SearchAndTrends(Base):
+    def test_filters(self):
+        u = self.register("sia")
+        food = self.category(u, name="Food")
+        fruit, fun = self.category(u, name="Fruit", parent=food), self.category(u, name="Fun")
+        self.spend(u, food, note="Corner shop", amount_cents=1250, date="2026-01-31")
+        self.spend(u, fruit, note="Apples & pears", amount_cents=300, date="2026-02-01")
+        self.spend(u, fun, note="Cinema", amount_cents=2000, date="2026-03-05")
+        self.status(u("POST", "transactions", {"kind": "income", "amount_cents": 100000, "date": "2026-02-10", "note": "Pay"}), 200)
+        find = lambda q: [t["note"] for t in self.status(u("GET", "search?" + q), 200)["transactions"]]
+        self.assertEqual(find(""), ["Cinema", "Pay", "Apples & pears", "Corner shop"])
+        self.assertEqual(find("q=SHOP"), ["Corner shop"])
+        self.assertEqual(find("q=apples+%26"), ["Apples & pears"])
+        self.assertEqual(find("q=food"), ["Apples & pears", "Corner shop"])
+        self.assertEqual(find("q=12.50"), ["Corner shop"])
+        self.assertEqual(find("cat=" + food), ["Apples & pears", "Corner shop"])
+        self.assertEqual(find("cat=" + fruit), ["Apples & pears"])
+        self.assertEqual(find("kind=income"), ["Pay"])
+        self.assertEqual(find("min=1250&max=2000"), ["Cinema", "Corner shop"])
+        self.assertEqual(find("from=2026-02-01&to=2026-02-28"), ["Pay", "Apples & pears"])
+        self.assertEqual(find("from=2026-02-02&kind=expense"), ["Cinema"])
+        self.assertEqual(find("q=x&min=abc&from=%27"), [])
+        r = u("GET", "search?q=")[1]
+        self.assertEqual((r["count"], r["expense"], r["income"]), (4, 3550, 100000))
+        self.assertEqual(self.admin("GET", "search")[1]["count"], 0)
+
+    def test_trends(self):
+        u, today = self.register("tom"), dt.date.today()
+        cat = self.category(u)
+        self.spend(u, cat, amount_cents=700, date=today.replace(day=1).isoformat())
+        last = today.replace(day=1) - dt.timedelta(days=1)
+        self.spend(u, cat, amount_cents=900, date=last.isoformat())
+        self.spend(u, cat, amount_cents=5, date=(today - dt.timedelta(days=900)).isoformat())
+        for n in (6, 12, 24):
+            m = self.status(u("GET", f"trends?n={n}"), 200)["months"]
+            self.assertEqual((len(m), m[-1]["m"], m[-1]["by"], m[-2]["by"]), (n, today.isoformat()[:7], {cat: 700}, {cat: 900}))
+            self.assertEqual(sum(sum(x["by"].values()) for x in m), 1600)
+
+
+class FakeOllama(http.server.BaseHTTPRequestHandler):
+    """Answers like Ollama. `reply` is a list of functions taking the request body."""
+    seen, reply, delay, drip = [], {}, 0, 0
+
+    def log_message(self, *a):
+        pass
+
+    def answer(self, obj, code=200):
+        data = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        self.answer({"models": [{"name": "eyes:7b"}, {"name": "words:3b"}, {"name": "embed"}]})
+
+    def do_POST(self):
+        b = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path == "/api/show":
+            return self.answer({"capabilities": {"eyes:7b": ["completion", "vision"], "words:3b": ["completion"], "embed": ["embedding"]}[b["model"]]})
+        type(self).seen.append(b)
+        time.sleep(type(self).delay)
+        got = type(self).reply["read" if "images" in b["messages"][0] else "sort"](b)
+        if "error" in got:
+            return self.answer(got, 500)
+        text = got if isinstance(got, str) else json.dumps(got)
+        try:
+            self.send_response(200)
+            self.end_headers()
+            for i in range(0, len(text), 40):
+                self.wfile.write(json.dumps({"message": {"content": text[i:i + 40]}, "done": False}).encode() + b"\n")
+                self.wfile.flush()
+                time.sleep(type(self).drip)
+            self.wfile.write(json.dumps({"message": {"content": ""}, "done": True}).encode() + b"\n")
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # Ledger stopped listening
+
+
+class Receipts(Base):
+    JPEG = base64.b64encode(b"\xff\xd8\xff" + b"SECRETPHOTO" * 20).decode()
+    RECEIPT = {"merchant": "Corner Mart #1234", "date": "", "discounts": 0, "tax": 0.75, "tip_and_fees": 0, "total": 15.75,
+               "items": [{"name": "MILK 1GAL 00412345", "amount": 4.0}, {"name": "PAPER TWL", "amount": 6.0}, {"name": "XQZ 9", "amount": 5.0}]}
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.ollama = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeOllama)
+        threading.Thread(target=cls.ollama.serve_forever, daemon=True).start()
+        cls.addClassCleanup(cls.ollama.server_close)
+        cls.addClassCleanup(cls.ollama.shutdown)
+        cls.url = f"http://127.0.0.1:{cls.ollama.server_port}"
+        st, out = cls.admin("PUT", "scanning", {"url": cls.url, "model": "eyes:7b", "text_model": "words:3b"})
+        assert st == 200, out
+
+    def setUp(self):
+        FakeOllama.seen, FakeOllama.delay, FakeOllama.drip = [], 0, 0
+        FakeOllama.reply = {"read": lambda b: self.RECEIPT, "sort": self.sort}
+
+    def sort(self, b):
+        """Milk is food, towels might be home, and it has no idea about the rest."""
+        text = b["messages"][0]["content"]
+        number = {m[2]: int(m[1]) for m in re.finditer(r"(?m)^(\d+)\. (.+)$", text)}
+        out = []
+        for k, name in re.findall(r"(?m)^(\d+): (.+)$", text):
+            c, sure = (number["Food"], True) if "MILK" in name else (number["Home"], False) if "PAPER" in name else (0, False)
+            out.append({"item": int(k), "means": name.lower(), "category": c, "understood": "clear", "other": 0 if sure else number["Food"]})
+        return {"items": out}
+
+    def user(self, name, **kw):
+        u = self.register(name, **kw)
+        u.food, u.home = self.category(u, name="Food"), self.category(u, name="Home")
+        return u
+
+    def scan(self, u, bid="", images=None):
+        q = f"?b={bid}" if bid else ""
+        id_ = self.status(u("POST", "receipts" + q, {"images": images or [self.JPEG]}), 200)["id"]
+        return id_, self.ready(u, id_, q)
+
+    def ready(self, u, id_, q=""):
+        for _ in range(100):
+            x = self.status(u("GET", f"receipts/{id_}{q}"), 200)
+            if x["status"] != "reading":
+                return x
+            time.sleep(.05)
+        self.fail("still reading")
+
+    def body(self, x, *cats):
+        return {"merchant": x["merchant"], "date": x["date"], "extra_cents": x["extra_cents"],
+                "items": [{**i, "category_id": c} for i, c in zip(x["items"], cats)]}
+
+    def test_setup_is_admin_only(self):
+        u = self.register("abe")
+        self.status(u("GET", "scanning"), 403)
+        self.status(u("PUT", "scanning", {"url": ""}), 403)
+        got = self.status(self.admin("POST", "scanning/models", {"url": self.url}), 200)["models"]
+        self.assertEqual([(m["name"], m["vision"]) for m in got], [("eyes:7b", True), ("words:3b", False)])
+        for bad in ("file:///etc/passwd", "http://u:p@host", "http://host/path", "", "http://127.0.0.1:1"):
+            self.status(self.admin("POST", "scanning/models", {"url": bad}), 400)
+
+    def test_scan_review_save_and_split(self):
+        u = self.user("bo")
+        id_, x = self.scan(u)
+        self.assertEqual((x["status"], x["merchant"], x["date_sure"], x["extra_cents"]), ("review", "Corner Mart #1234", False, 75))
+        self.assertEqual([(i["category_id"], i["guess"]) for i in x["items"]], [(u.food, None), (None, u.home), (None, None)])
+        self.assertEqual([b["model"] for b in FakeOllama.seen], ["eyes:7b", "words:3b"])
+        self.assertEqual(u.month()[1]["transactions"], [])  # nothing until confirmed
+        self.assertEqual([r["status"] for r in u.month()[1]["receipts"]], ["review"])
+        r, img = u.raw("GET", f"/api/receipts/{id_}/image/0")
+        self.assertEqual((r.getheader("Content-Type").split(";")[0], img), ("image/jpeg", base64.b64decode(self.JPEG)))
+        self.status(u("PUT", "receipts/" + id_, self.body(x, u.food, None, u.home)), 400)  # unsure items must be chosen
+        self.status(u("PUT", "receipts/" + id_, self.body(x, u.food, u.home, u.home)), 200)
+        tx = {t["category_id"]: t for t in u.month()[1]["transactions"]}
+        self.assertEqual((tx[u.food]["amount_cents"], tx[u.home]["amount_cents"]), (420, 1155))  # tax shared, adds up to 15.75
+        self.assertEqual([i["name"] for i in tx[u.home]["items"]], ["PAPER TWL", "XQZ 9"])
+        self.assertEqual(u("GET", "search?q=xqz")[1]["count"], 1)
+        self.assertEqual(u.month()[1]["receipts"], [])
+        self.assertEqual(u.raw("GET", f"/api/receipts/{id_}/image/0")[0].status, 200)  # kept for a while
+
+    def test_memory(self):
+        u = self.user("cy")
+        id_, x = self.scan(u)
+        self.status(u("PUT", "receipts/" + id_, self.body(x, u.food, u.home, u.home)), 200)
+        kept = {m["label"]: m["category_id"] for m in u("GET", "memory")[1]["items"]}
+        self.assertEqual(kept, {"PAPER TWL": u.home, "XQZ 9": u.home})  # what the person decided, not what the AI was sure of
+        FakeOllama.seen = []
+        id2, x = self.scan(u)
+        self.assertEqual([(i["category_id"], i["by"]) for i in x["items"]], [(u.food, "ai"), (u.home, "memory"), (u.home, "memory")])
+        self.assertNotIn("XQZ", re.search(r"Items:(.*)", FakeOllama.seen[1]["messages"][0]["content"], re.S)[1])  # no need to ask again
+        # moving an item, even after saving, is remembered too
+        self.status(u("PUT", "receipts/" + id2, self.body(x, u.food, u.home, u.home)), 200)
+        x = u("GET", "receipts/" + id2)[1]
+        self.status(u("PUT", "receipts/" + id2, self.body(x, u.home, u.home, u.food)), 200)
+        tx = {t["category_id"]: t["amount_cents"] for t in u.month()[1]["transactions"] if t["receipt"] == id2}
+        self.assertEqual(sum(tx.values()), 1575)
+        _, x = self.scan(u)
+        self.assertEqual([i["category_id"] for i in x["items"]], [u.home, u.home, u.food])
+        # forgetting, and removed categories, are respected
+        forget = next(m["id"] for m in u("GET", "memory")[1]["items"] if m["label"] == "XQZ 9")
+        self.status(self.admin("DELETE", "memory/" + forget), 200)  # someone else's: no effect
+        self.assertEqual(len(u("GET", "memory")[1]["items"]), 3)
+        self.status(u("DELETE", "memory/" + forget), 200)
+        self.status(u("DELETE", "categories/" + u.home), 200)
+        FakeOllama.reply["sort"] = lambda b: {"items": []}
+        _, x = self.scan(u)
+        self.assertEqual([i["category_id"] for i in x["items"]], [None, None, None])
+
+    def test_bad_answers_are_contained(self):
+        u = self.user("di")
+        FakeOllama.reply["sort"] = lambda b: {"items": [{"item": 0, "category": 99, "understood": "clear", "other": 0}, {"item": "1", "category": 1, "understood": "clear", "other": 0},
+                                                         {"item": 2, "category": True, "understood": "clear", "other": 0}, 7]}
+        self.assertEqual([i["category_id"] for i in self.scan(u)[1]["items"]], [None] * 3)
+        FakeOllama.reply["sort"] = lambda b: {"error": "boom"}
+        self.assertEqual(self.scan(u)[1]["status"], "review")  # still usable by hand
+        for bad in ("not json", {"items": []}, {"items": [{"name": 5, "amount": "x"}]}, {"error": "model not found"}):
+            FakeOllama.reply["read"] = lambda b, bad=bad: bad
+            id_, x = self.scan(u)
+            self.assertEqual(x["status"], "failed")
+            self.status(u("PUT", "receipts/" + id_, {"items": []}), 400)
+        FakeOllama.reply["read"] = lambda b: self.RECEIPT
+        self.status(u("POST", f"receipts/{id_}/scan"), 200)
+        self.assertEqual(self.ready(u, id_)["status"], "review")
+
+    def test_discount_listed_twice(self):
+        u = self.user("hal")
+        twice = {**self.RECEIPT, "discounts": 2, "items": self.RECEIPT["items"] + [{"name": "CARD DISC", "amount": -2.0}]}
+        FakeOllama.reply["read"] = lambda b: twice
+        x = self.scan(u)[1]
+        self.assertEqual((len(x["items"]), x["extra_cents"]), (3, -125))
+
+    def test_progress_and_cancel(self):
+        u = self.user("ivy")
+        FakeOllama.delay, FakeOllama.drip = .2, .06
+        id_ = u("POST", "receipts", {"images": [self.JPEG]})[1]["id"]
+        seen = []
+        for _ in range(200):
+            x = u("GET", "receipts/" + id_)[1]
+            if x["status"] != "reading":
+                break
+            seen.append(x["progress"])
+            time.sleep(.02)
+        stages = [p["stage"] for p in seen]
+        self.assertEqual(list(dict.fromkeys(s for s in stages if s != "queued")), ["looking", "reading", "sorting"])
+        percents = [p["percent"] for p in seen]
+        self.assertEqual(percents, sorted(percents))
+        self.assertGreater(max(p["n"] for p in seen if p["stage"] == "reading"), 1)
+        self.assertIsNone(x["progress"])
+        # discarding stops the work, so the next receipt doesn't wait behind it
+        FakeOllama.drip = .5
+        id_ = u("POST", "receipts", {"images": [self.JPEG]})[1]["id"]
+        time.sleep(.5)
+        self.status(u("DELETE", "receipts/" + id_), 200)
+        time.sleep(1.2)
+        FakeOllama.drip = 0
+        self.assertEqual(self.scan(u)[1]["status"], "review")
+        self.status(u("POST", "restore/receipts/" + id_), 200)
+        self.assertEqual(u("GET", "receipts/" + id_)[1]["status"], "failed")  # can be tried again
+        self.status(u("POST", f"receipts/{id_}/scan"), 200)
+        self.assertEqual(self.ready(u, id_)["status"], "review")
+
+    def test_photos_expire_but_contents_stay(self):
+        with tempfile.TemporaryDirectory() as d:
+            p, port = start(d + "/x.db")
+            u = Client(port)
+            u("POST", "register", {"username": "pat", "name": "Pat", "password": "pat-password-1"})
+            u("PUT", "scanning", {"url": self.url, "model": "eyes:7b", "text_model": "words:3b"})
+            u.food, u.home = self.category(u, name="Food"), self.category(u, name="Home")
+            saved, x = self.scan(u)
+            self.status(u("PUT", "receipts/" + saved, self.body(x, u.food, u.home, u.home)), 200)
+            waiting, _ = self.scan(u)
+            FakeOllama.reply["read"] = lambda b: "nonsense"
+            failed, _ = self.scan(u)
+            p.terminate()
+            p.wait()
+            c = sqlite3.connect(d + "/x.db")
+            self.assertEqual(c.execute("SELECT count(*) FROM receipt_images").fetchone()[0], 3)
+            c.execute("UPDATE receipts SET created=created-15*86400")
+            c.commit()
+            c.close()
+            p, u.port = start(d + "/x.db")
+            try:
+                got = u("GET", "receipts/" + saved)[1]
+                self.assertEqual((got["images"], len(got["items"])), (0, 3))
+                got = u("GET", "receipts/" + waiting)[1]
+                self.assertEqual((got["status"], got["images"], len(got["items"])), ("review", 0, 3))
+                self.status(u("GET", "receipts/" + failed), 404)
+                self.status(u("POST", f"receipts/{waiting}/scan"), 400)
+                self.assertEqual(len(u.month()[1]["transactions"]), 2)
+            finally:
+                p.terminate()
+                p.wait()
+
+    def test_by_hand_without_ai(self):
+        with tempfile.TemporaryDirectory() as d:
+            p, port = start(d + "/x.db")
+            try:
+                u = Client(port)
+                u("POST", "register", {"username": "pat", "name": "Pat", "password": "pat-password-1"})
+                self.assertFalse(u("GET", "state")[1]["scanning"])
+                food, home = self.category(u, name="Food"), self.category(u, name="Home")
+                body = {"merchant": "Mart", "date": "2026-11-10", "extra_cents": 100, "items": [
+                    {"k": -1, "name": "Milk", "amount_cents": 300, "category_id": food}, {"k": -1, "name": "Soap", "amount_cents": 700, "category_id": home}]}
+                self.status(u("POST", "receipts/manual", {**body, "items": []}), 400)
+                self.assertEqual(u("GET", "receipts")[1]["receipts"], [])  # a refused one leaves nothing behind
+                id_ = self.status(u("POST", "receipts/manual", body), 200)["id"]
+                self.assertEqual(sorted(t["amount_cents"] for t in u.month()[1]["transactions"]), [330, 770])
+                self.assertEqual(u("POST", "receipts/suggest", {"store": "Mart", "name": "SOAP"})[1], {"category_id": home, "guess": None})
+                self.assertEqual(u("POST", "receipts/suggest", {"store": "Mart", "name": "Rope"})[1], {"category_id": None, "guess": None})
+                self.status(u("POST", "receipts", {"images": [self.JPEG]}), 400)
+                self.assertEqual(u("GET", "receipts/" + id_)[1]["images"], 0)
+            finally:
+                p.terminate()
+                p.wait()
+
+    def test_failed_scan_can_be_entered_by_hand(self):
+        u = self.user("jo")
+        FakeOllama.reply["read"] = lambda b: "nonsense"
+        id_, x = self.scan(u)
+        self.assertEqual((x["status"], x["images"]), ("failed", 1))
+        body = {"merchant": "Mart", "date": "2026-11-10", "extra_cents": 0, "items": [{"k": -1, "name": "Milk", "amount_cents": 300, "category_id": u.food}]}
+        self.status(u("PUT", "receipts/" + id_, body), 200)
+        self.assertEqual([t["amount_cents"] for t in u.month()[1]["transactions"]], [300])
+
+    def test_uploads(self):
+        u = self.user("ed")
+        for bad in ([], ["!!"], [base64.b64encode(b"<svg>").decode()], [self.JPEG] * 5, "x"):
+            self.status(u("POST", "receipts", {"images": bad}), 400)
+        big = json.dumps({"images": ["A" * 100_000]})
+        self.assertEqual(Client(self.port).raw("POST", "/api/receipts", big)[0].status, 403)  # signed out: refused unread
+        self.assertEqual(u.raw("POST", "/api/transactions", big)[0].status, 403)
+        self.assertEqual(self.scan(u, images=[self.JPEG] * 4)[1]["images"], 4)
+
+    def test_delete_and_undo(self):
+        u = self.user("fay")
+        id_, x = self.scan(u)
+        self.status(u("PUT", "receipts/" + id_, self.body(x, u.food, u.home, u.home)), 200)
+        tx = u.month()[1]["transactions"][0]["id"]
+        self.status(u("DELETE", "transactions/" + tx), 400)
+        self.status(u("DELETE", "receipts/" + id_), 200)
+        self.assertEqual(u.month()[1]["transactions"], [])
+        self.assertEqual([(i["table"], i["amount_cents"]) for i in u("GET", "trash")[1]["items"]], [("receipts", 1575)])
+        self.status(u("POST", "restore/transactions/" + tx), 400)
+        self.status(u("POST", "restore/receipts/" + id_), 200)
+        self.assertEqual(len(u.month()[1]["transactions"]), 2)
+        self.status(u("DELETE", "receipts/" + id_), 200)
+        self.status(u("DELETE", "trash"), 200)
+        self.assertEqual(self.db("SELECT count(*) FROM receipts WHERE id=?", id_), [(0,)])
+
+    def test_private_shared_and_encrypted(self):
+        a, u = self.admin, self.user("gil", encrypt=True)
+        FakeOllama.delay = .3
+        id_ = self.status(u("POST", "receipts", {"images": [self.JPEG]}), 200)["id"]
+        self.status(a("GET", "receipts/" + id_), 404)
+        self.status(a("DELETE", "receipts/" + id_), 404)
+        self.ready(u, id_)
+        raw = b"".join(Path(self.path + x).read_bytes() for x in ("", "-wal") if os.path.exists(self.path + x))
+        self.assertNotIn(b"SECRETPHOTO", raw)
+        self.assertNotIn(b"PAPER TWL", raw)
+        FakeOllama.delay = 0
+        s = self.new_shared(u, a)
+        FakeOllama.reply["sort"] = lambda b: {"items": []}
+        sid, x = self.scan(u, s)
+        cat = u.month(s)[1]["categories"][0]["id"]
+        self.status(a("PUT", f"receipts/{sid}?b={s}", self.body(x, cat, cat, cat)), 200)
+        self.assertEqual([t["by"] for t in a.month(s)[1]["transactions"] if t.get("receipt")], ["Gil"])
+        self.assertEqual((len(u("GET", f"memory?b={s}")[1]["items"]), a("GET", "memory")[1]["items"]), (3, []))
+
+    def test_splitting_and_matching(self):
+        sys.path.insert(0, str(ROOT))
+        sys.dont_write_bytecode = True
+        import receipts as m
+        items = [{"category_id": c, "amount_cents": v} for c, v in (("a", 333), ("b", 333), ("c", 334))]
+        for extra in (1, 2, 100, -1, -100, 0):
+            self.assertEqual(sum(m.split(items, extra).values()), 1000 + extra)
+        with self.assertRaises(m.ScanError):
+            m.split([{"category_id": "a", "amount_cents": -5}], 3)
+        self.assertEqual(m.norm("GV WHL-MILK 007874212345 2%"), "gv whl milk 2")
+        mem = [{"store": "mart", "item": "whole milk", "category_id": "f", "at": 1}, {"store": "shop", "item": "bags", "category_id": "x", "at": 1},
+               {"store": "mart", "item": "bags", "category_id": "y", "at": 2}]
+        self.assertEqual(m.recall(mem, "Mart #22", "WHOLE MILK"), ("f", True))
+        self.assertEqual(m.recall(mem, "Elsewhere", "Whole milk"), ("f", True))
+        self.assertEqual(m.recall(mem, "Elsewhere", "Bags"), ("y", False))  # stores disagree
+        self.assertEqual(m.recall(mem, "Mart", "Whole milks"), ("f", False))  # close, so only a suggestion
+        self.assertEqual(m.recall(mem, "Mart", "Batteries"), (None, False))
+        self.assertEqual(m.clean_url("192.168.1.50"), "http://192.168.1.50:11434")
 
 
 class Backups(Base):

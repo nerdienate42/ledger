@@ -10,8 +10,10 @@ data key; a shared budget has its own key, wrapped once per member. HTTPS is
 separate, and optional. Someone who turns encryption off has their data key stored
 beside their data (users.open_key), so the database file alone can be read.
 """
+import calendar
 import datetime as dt
 import hashlib
+import hmac
 import io
 import ipaddress
 import json
@@ -27,9 +29,12 @@ from contextlib import closing, contextmanager
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qsl
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+import receipts
 
 ROOT = Path(__file__).resolve().parent
 ENV = os.environ.get("LEDGER_ENV", "dev")
@@ -39,9 +44,12 @@ HOSTS = set(os.environ.get("LEDGER_HOSTS", "localhost,ledger,ledger.local,ledger
 HTTPS_PORT = os.environ.get("LEDGER_HTTPS_PORT", "443")
 PROXY_IP = os.environ.get("LEDGER_PROXY_IP", "")  # an outer reverse proxy, if any
 HOSTS |= {h for h in re.split(r"[ ,]+", os.environ.get("LEDGER_DOMAIN", "").lower()) if h}
-VERSION, BUILD = "0.1", 8  # bump BUILD for every build handed over for review
+VERSION, BUILD = "0.3", 11  # bump BUILD for every build handed over for review
 SESSION_DAYS = 30
 INVITE_DAYS = 7
+TRASH_DAYS = 30
+PHOTO_DAYS = 14  # receipt photos; the items read from them are kept
+MAX_UPLOAD = 12_000_000
 MAX_CENTS = 10**11
 BACKUPS = Path(os.environ.get("LEDGER_BACKUP_DIR") or Path(DB).resolve().parent / "backups")
 BACKUP_DAYS = int(os.environ.get("LEDGER_BACKUP_DAYS") or 30)  # 0 turns daily backups off
@@ -111,8 +119,28 @@ def m4(c):
     c.execute("ALTER TABLE users ADD COLUMN name TEXT NOT NULL DEFAULT ''")  # shown in the app; falls back to username
 
 
+def m5(c):
+    c.execute("ALTER TABLE transactions ADD COLUMN deleted INTEGER")  # when it was deleted; erased after TRASH_DAYS
+    c.execute("ALTER TABLE budgets ADD COLUMN deleted INTEGER")
+    c.execute("""CREATE TABLE recurring(id TEXT PRIMARY KEY, budget_id TEXT NOT NULL REFERENCES budgets(id) ON DELETE CASCADE,
+                 data BLOB NOT NULL, deleted INTEGER)""")
+    c.execute("CREATE INDEX recurring_budget ON recurring(budget_id)")
+
+
+def m6(c):
+    # status: reading, failed, review, saved. Photos are erased after PHOTO_DAYS.
+    c.execute("""CREATE TABLE receipts(id TEXT PRIMARY KEY, budget_id TEXT NOT NULL REFERENCES budgets(id) ON DELETE CASCADE,
+                 status TEXT NOT NULL, created INTEGER NOT NULL, data BLOB NOT NULL, deleted INTEGER)""")
+    c.execute("""CREATE TABLE receipt_images(receipt_id TEXT NOT NULL REFERENCES receipts(id) ON DELETE CASCADE, n INTEGER NOT NULL,
+                 data BLOB NOT NULL, PRIMARY KEY(receipt_id, n))""")
+    c.execute("""CREATE TABLE memory(id TEXT PRIMARY KEY, budget_id TEXT NOT NULL REFERENCES budgets(id) ON DELETE CASCADE,
+                 data BLOB NOT NULL)""")
+    for t in ("receipts", "memory"):
+        c.execute(f"CREATE INDEX {t}_budget ON {t}(budget_id)")
+
+
 # Append new migrations; never edit one that has been deployed.
-MIGRATIONS = [m1, m2, m3, m4]
+MIGRATIONS = [m1, m2, m3, m4, m5, m6]
 
 
 def init_db():
@@ -127,6 +155,25 @@ def init_db():
                 c.execute(f"PRAGMA user_version={i}")
             for t in ("sessions", "invites", "share_invites"):
                 c.execute(f"DELETE FROM {t} WHERE expires<?", (int(time.time()),))
+        empty_expired_trash(c)
+
+
+def empty_expired_trash(c):
+    for t in ("transactions", "recurring", "receipts", "budgets"):
+        c.execute(f"DELETE FROM {t} WHERE deleted<?", (int(time.time()) - TRASH_DAYS * 86400,))
+    old = (int(time.time()) - PHOTO_DAYS * 86400,)
+    c.execute("DELETE FROM receipt_images WHERE receipt_id IN (SELECT id FROM receipts WHERE created<?)", old)
+    c.execute("DELETE FROM receipts WHERE status IN ('reading','failed') AND created<?", old)  # nothing left to read
+
+
+def trash_loop():
+    while True:
+        time.sleep(3600)
+        try:
+            with closing(connect()) as c:
+                empty_expired_trash(c)
+        except sqlite3.Error as e:
+            print("Couldn't empty deleted items:", e, file=sys.stderr, flush=True)
 
 
 # ---------- backups ----------
@@ -395,7 +442,7 @@ def register(h, c, b):
                    None if encrypt else dek, display))
         if first:
             set_https(c, want_https)
-        c.execute("INSERT INTO budgets VALUES(?,0,NULL)", (uid,))
+        c.execute("INSERT INTO budgets(id,shared) VALUES(?,0)", (uid,))
         c.execute("DELETE FROM invites WHERE hash=?", (sha(invite),))
         h.set_token = start_session(h, c, uid, dek)
     LIMIT.clear(*keys)
@@ -492,12 +539,12 @@ def session_user(h, c):
 
 
 # ---------- budget data ----------
-def open_budget(c, u, bid):
+def open_budget(c, u, bid, deleted=False):
     """The budget a request works on: the user's own by default, or a shared one they belong to."""
     if not bid or bid == u["id"]:
         return {"id": u["id"], "dek": u["dek"], "shared": False, "settings": u["settings"], "user": u}
     r = c.execute("""SELECT b.id,b.data,m.wrapped,m.is_owner FROM members m JOIN budgets b ON b.id=m.budget_id
-                     WHERE m.budget_id=? AND m.user_id=?""", (bid, u["id"])).fetchone()
+                     WHERE m.budget_id=? AND m.user_id=? AND (b.deleted IS NOT NULL)=?""", (bid, u["id"], int(deleted))).fetchone()
     if not r:
         raise Bad("You don't have access to that budget.", 410)
     key = unseal(u["dek"], r["wrapped"], f"member:{bid}:{u['id']}")
@@ -520,12 +567,22 @@ def add_member(c, u, bid, key, owner):
 
 def shared_budgets(c, u):
     out = []
-    for r in c.execute("SELECT budget_id FROM members WHERE user_id=? ORDER BY rowid", (u["id"],)).fetchall():
+    for r in c.execute("""SELECT m.budget_id FROM members m JOIN budgets b ON b.id=m.budget_id
+                           WHERE m.user_id=? AND b.deleted IS NULL ORDER BY m.rowid""", (u["id"],)).fetchall():
         b = open_budget(c, u, r[0])
         out.append({"id": b["id"], "name": b["settings"]["name"], "is_owner": b["is_owner"],
                     "onboarded": b["settings"]["onboarded"],
                     "members": [dict(x) for x in c.execute(
                         "SELECT u.id,COALESCE(NULLIF(u.name,''),u.username) AS name,m.is_owner,u.open_key IS NULL AS encrypted FROM members m JOIN users u ON u.id=m.user_id WHERE m.budget_id=? ORDER BY m.rowid", (b["id"],))]})
+    return out
+
+
+def deleted_budgets(c, u):
+    """Deleted shared budgets this person owns and can still bring back."""
+    out = []
+    for x in c.execute("""SELECT b.id,b.deleted FROM members m JOIN budgets b ON b.id=m.budget_id
+                          WHERE m.user_id=? AND m.is_owner=1 AND b.deleted IS NOT NULL ORDER BY b.deleted DESC""", (u["id"],)).fetchall():
+        out.append({"id": x["id"], "deleted": x["deleted"], "name": open_budget(c, u, x["id"], True)["settings"]["name"]})
     return out
 
 
@@ -545,7 +602,7 @@ def route_shared(c, u, method, path, b):
     if (method, path) == ("POST", "/api/shared"):
         bid, key = new_id(), os.urandom(32)
         data = {"name": text(b.get("name"), 40, True), "budget_cents": 0, "onboarded": False}
-        c.execute("INSERT INTO budgets VALUES(?,1,?)", (bid, seal_json(key, data, "budget:" + bid)))
+        c.execute("INSERT INTO budgets(id,shared,data) VALUES(?,1,?)", (bid, seal_json(key, data, "budget:" + bid)))
         add_member(c, u, bid, key, True)
         return {"id": bid}
     if (method, path) == ("POST", "/api/shared/join"):
@@ -558,6 +615,12 @@ def route_shared(c, u, method, path, b):
         add_member(c, u, r["budget_id"], unseal(sha("key:" + code), r["wrapped"], "share:" + r["budget_id"]), False)
         c.execute("DELETE FROM share_invites WHERE id=?", (r["id"],))
         return {"id": r["budget_id"]}
+    m = re.fullmatch(r"/api/shared/([0-9a-f]{16})/restore", path)
+    if m and method == "POST" and m[1] != u["id"]:
+        if not open_budget(c, u, m[1], True)["is_owner"]:
+            raise Bad("Only the budget's owner can do that.", 403)
+        c.execute("UPDATE budgets SET deleted=NULL WHERE id=?", (m[1],))
+        return {"ok": True}
     m = re.fullmatch(r"/api/shared/([0-9a-f]{16})(?:/(invites|leave|members)(?:/([0-9a-f]{16}))?)?", path)
     if not m or m[1] == u["id"]:
         raise Bad("Not found.", 404)
@@ -580,7 +643,8 @@ def route_shared(c, u, method, path, b):
         save_settings(c, bd, name=text(b.get("name"), 40, True))
         return {"ok": True}
     if (method, what) == ("DELETE", None):
-        c.execute("DELETE FROM budgets WHERE id=?", (bd["id"],))
+        c.execute("UPDATE budgets SET deleted=? WHERE id=?", (int(time.time()), bd["id"]))
+        c.execute("DELETE FROM share_invites WHERE budget_id=?", (bd["id"],))
         return {"ok": True}
     raise Bad("Not found.", 404)
 
@@ -600,7 +664,7 @@ def source_archive():
     """This exact version's source, which the AGPL entitles users to."""
     out = io.BytesIO()
     with tarfile.open(fileobj=out, mode="w:gz") as t:
-        for f in ("server.py", "static", "ops", "tests", "README.md", "CHANGELOG.md", "LICENSE"):
+        for f in ("server.py", "receipts.py", "static", "ops", "tests", "README.md", "CHANGELOG.md", "LICENSE"):
             t.add(ROOT / f, "ledger/" + f, filter=lambda i: i if i.isdir() or i.isfile() else None)
     return out.getvalue()
 
@@ -609,14 +673,19 @@ def aad(table, u, id_):
     return f"{table}:{u['id']}:{id_}"
 
 
-def get_row(c, u, table, id_):
+NO_TRASH = ("categories", "memory")
+
+
+def get_row(c, u, table, id_, deleted=False):
     r = c.execute(f"SELECT * FROM {table} WHERE id=? AND budget_id=?", (id_, u["id"])).fetchone()
-    if not r:
+    if not r or (table not in NO_TRASH and (r["deleted"] is not None) != deleted):
         raise Bad("Not found.", 404)
     return open_json(u["dek"], r["data"], aad(table, u, id_))
 
 
-def list_rows(c, u, table, where="", args=()):
+def list_rows(c, u, table, where="", args=(), deleted=False):
+    if table not in NO_TRASH:
+        where += f" AND deleted IS {'NOT ' if deleted else ''}NULL"
     return [{"id": r["id"], **open_json(u["dek"], r["data"], aad(table, u, r["id"]))} for r in c.execute(
         f"SELECT * FROM {table} WHERE budget_id=? {where} ORDER BY rowid", (u["id"], *args))]
 
@@ -624,7 +693,7 @@ def list_rows(c, u, table, where="", args=()):
 def put_cat(c, u, obj, id_=None):
     new = id_ is None
     id_ = id_ or new_id()
-    blob = seal_json(u["dek"], obj, aad("categories", u, id_))
+    blob = seal_json(u["dek"], {k: v for k, v in obj.items() if k != "id"}, aad("categories", u, id_))
     if new:
         c.execute("INSERT INTO categories VALUES(?,?,?)", (id_, u["id"], blob))
     else:
@@ -667,6 +736,424 @@ def parse_tx(c, u, b, current=None):
             "category_id": cat, "note": text(b.get("note"), 120)}
 
 
+def local_today(q):
+    """The browser's date (time zones differ), kept within a day of ours."""
+    now = dt.date.today()
+    try:
+        d = dt.date.fromisoformat(q.get("today", ""))
+    except ValueError:
+        return now
+    return max(now - dt.timedelta(days=1), min(now + dt.timedelta(days=1), d))
+
+
+# ---------- recurring ----------
+FREQ = {"weekly": (7, 0), "biweekly": (14, 0), "monthly": (0, 1), "quarterly": (0, 3), "yearly": (0, 12)}  # days, months
+
+
+def occurrences(rule, after=""):
+    """Dates of a rule later than `after`, in order. Short months use their last day."""
+    start, (days, months) = dt.date.fromisoformat(rule["date"]), FREQ[rule["freq"]]
+    for i in range(5000):
+        if days:
+            d = start + dt.timedelta(days=days * i)
+        else:
+            y, m = divmod(start.year * 12 + start.month - 1 + months * i, 12)
+            d = dt.date(y, m + 1, min(start.day, calendar.monthrange(y, m + 1)[1]))
+        if rule["end"] and d.isoformat() > rule["end"]:
+            return
+        if d.isoformat() > after:
+            yield d.isoformat()
+
+
+def next_date(rule):
+    return None if rule["paused"] else next(occurrences(rule, rule["last"]), None)
+
+
+def put_rule(c, bd, rule, id_=None):
+    blob_id = id_ or new_id()
+    blob = seal_json(bd["dek"], rule, aad("recurring", bd, blob_id))
+    if id_:
+        c.execute("UPDATE recurring SET data=? WHERE id=?", (blob, id_))
+    else:
+        c.execute("INSERT INTO recurring(id,budget_id,data) VALUES(?,?,?)", (blob_id, bd["id"], blob))
+    return blob_id
+
+
+def parse_rule(c, bd, b, today, old=None):
+    t = parse_tx(c, bd, b, old and old["category_id"])
+    if b.get("freq") not in FREQ:
+        raise Bad("Choose how often it repeats.")
+    d = dt.date.fromisoformat(t["date"])
+    if not (old and old["date"] == t["date"]) and not today - dt.timedelta(days=366) <= d <= today + dt.timedelta(days=3660):
+        raise Bad("Start within the last year or the next ten.")
+    end = b.get("end") or ""
+    try:
+        end = end and dt.date.fromisoformat(end).isoformat()
+    except (TypeError, ValueError):
+        raise Bad("Choose a valid end date.")
+    if end and end < t["date"]:
+        raise Bad("The end date is before the start.")
+    return {**t, "freq": b["freq"], "end": end, "paused": b.get("paused") is True}
+
+
+def skip_missed(c, bd, rule, id_, today):
+    yesterday = (today - dt.timedelta(days=1)).isoformat()
+    put_rule(c, bd, {**rule, "last": max(rule["last"], yesterday)}, id_)
+
+
+def run_recurring(c, bd, today):
+    """Add entries that have come due. Only possible while someone with the key is signed in."""
+    today = today.isoformat()
+
+    def due():
+        return [x for x in list_rows(c, bd, "recurring") if (next_date(x) or "9999") <= today]
+    if not due():
+        return
+    with writing(c):
+        for rule in due():
+            id_ = rule.pop("id")
+            for d in occurrences(rule, rule["last"]):
+                if d > today:
+                    break
+                # A fixed id per date means two people opening the budget at once can't add it twice.
+                tid = hashlib.sha256(f"{id_}:{d}".encode()).hexdigest()[:16]
+                t = {"date": d, **{k: rule[k] for k in ("kind", "amount_cents", "category_id", "note", "by", "by_id")}, "recurring": id_}
+                c.execute("INSERT OR IGNORE INTO transactions(id,budget_id,month,data) VALUES(?,?,?,?)",
+                          (tid, bd["id"], d[:7], seal_json(bd["dek"], t, aad("transactions", bd, tid))))
+                rule["last"] = d
+            put_rule(c, bd, rule, id_)
+
+
+# ---------- search and trends ----------
+def search(c, bd, q):
+    def number(k):
+        v = q.get(k, "")
+        return int(v) if re.fullmatch(r"\d{1,12}", v) else None
+
+    def day(k):
+        v = q.get(k, "")
+        return v if re.fullmatch(r"\d{4}-\d\d-\d\d", v) else ""
+    cats = {x["id"]: x for x in list_rows(c, bd, "categories")}
+    words, kind, cat, who = q.get("q", "").casefold().split(), q.get("kind"), q.get("cat"), q.get("who")
+    lo, hi, start, end = number("min"), number("max"), day("from"), day("to")
+    where, args = "", []
+    if start:
+        where, args = where + " AND month>=?", args + [start[:7]]
+    if end:
+        where, args = where + " AND month<=?", args + [end[:7]]
+    found = []
+    for t in list_rows(c, bd, "transactions", where, args):
+        x = cats.get(t["category_id"]) or {}
+        parent = cats.get(x.get("parent")) or {}
+        hay = " ".join((t["note"], *(i["name"] for i in t.get("items", ())), x.get("name", ""), parent.get("name", ""), "income" if t["kind"] == "income" else "",
+                        f"{t['amount_cents'] / 100:.2f}")).casefold()
+        if (all(w in hay for w in words) and (not kind or t["kind"] == kind) and (not who or t.get("by_id") == who)
+                and (not cat or cat in (t["category_id"], x.get("parent"))) and (lo is None or t["amount_cents"] >= lo)
+                and (hi is None or t["amount_cents"] <= hi) and (not start or t["date"] >= start) and (not end or t["date"] <= end)):
+            found.append(t)
+    found = sorted(found[::-1], key=lambda t: t["date"], reverse=True)
+    return {"transactions": found[:300], "count": len(found),
+            **{k: sum(t["amount_cents"] for t in found if t["kind"] == k) for k in ("expense", "income")}}
+
+
+def trends(c, bd, q, today):
+    n = {"6": 6, "12": 12, "24": 24}.get(q.get("n"), 6)
+    last = today.year * 12 + today.month - 1
+    months = {f"{i // 12:04}-{i % 12 + 1:02}": {"income": 0, "by": {}} for i in range(last - n + 1, last + 1)}
+    for t in list_rows(c, bd, "transactions", "AND month BETWEEN ? AND ?", (min(months), max(months))):
+        m = months[t["date"][:7]]
+        if t["kind"] == "income":
+            m["income"] += t["amount_cents"]
+        else:
+            m["by"][t["category_id"]] = m["by"].get(t["category_id"], 0) + t["amount_cents"]
+    return {"months": [{"m": k, **v} for k, v in months.items()]}
+
+
+# ---------- receipts ----------
+SCANNING, SCAN_LOCK = {}, threading.Lock()  # receipt id -> progress
+STAGES = {"looking": 60, "reading": 45, "sorting": 60}  # seconds to expect until we've measured this server
+OLLAMA_SLOT = threading.Semaphore(1)  # one photo at a time, so a home server isn't overwhelmed
+
+
+def scan_config(c):
+    r = c.execute("SELECT value FROM config WHERE key='scanning'").fetchone()
+    return json.loads(r["value"]) if r else None
+
+
+def category_choices(c, bd):
+    live = {x["id"]: x for x in list_rows(c, bd, "categories") if not x["archived"]}
+    return [(x["id"], (live[x["parent"]]["name"] + " > " if x["parent"] in live else "") + x["name"]) for x in live.values()]
+
+
+def put_receipt(c, bd, id_, status, data):
+    c.execute("UPDATE receipts SET status=?,data=? WHERE id=?", (status, seal_json(bd["dek"], data, aad("receipts", bd, id_)), id_))
+
+
+def scan_times(c):
+    r = c.execute("SELECT value FROM config WHERE key='scan_times'").fetchone()
+    return {**STAGES, **(json.loads(r["value"]) if r else {})}
+
+
+def track(id_):
+    """A progress callback that also measures stages, and stops the work if the receipt was discarded."""
+    def progress(stage, n=0, of=0):
+        with SCAN_LOCK:
+            p = SCANNING.get(id_)
+            if not p or p.get("cancel"):
+                raise receipts.Cancelled
+            now = time.monotonic()
+            if p["stage"] != stage:
+                if p["stage"] in STAGES:
+                    p["took"][p["stage"]] = now - p["since"]
+                p.update(stage=stage, since=now)
+            p.update(n=n, of=of)
+    return progress
+
+
+def progress_out(id_, times):
+    with SCAN_LOCK:
+        p = dict(SCANNING.get(id_) or {})
+    if not p:
+        return None
+    if p["stage"] == "queued":
+        return {"stage": "queued", "percent": 0, "n": 0, "of": 0, "left": None}
+    total, order = sum(times[k] for k in STAGES), list(STAGES)
+    before = sum(times[k] for k in order[:order.index(p["stage"])])
+    here = min(time.monotonic() - p["since"], times[p["stage"]] * .95)
+    if p["of"]:
+        here = max(here, times[p["stage"]] * .95 * p["n"] / p["of"])
+    return {"stage": p["stage"], "percent": round(100 * (before + here) / total), "n": p["n"], "of": p["of"], "left": round(total - before - here)}
+
+
+def scan_job(bd, id_, config, today):
+    """Runs in the background, holding the budget's key only until it finishes."""
+    try:
+        with OLLAMA_SLOT, closing(connect()) as c:
+            images = [unseal(bd["dek"], x["data"], f"image:{bd['id']}:{id_}:{x['n']}") for x in
+                      c.execute("SELECT n,data FROM receipt_images WHERE receipt_id=? ORDER BY n", (id_,)).fetchall()]
+            progress = track(id_)
+            try:
+                if not images:
+                    raise receipts.ScanError("The photo has been erased.")
+                status, data = "review", receipts.read(config["url"], config["model"], images, today, progress)
+                cats, memory = category_choices(c, bd), list_rows(c, bd, "memory")
+                try:
+                    receipts.categorize(config["url"], config["text_model"] or config["model"], data, cats, memory, progress)
+                except receipts.ScanError:
+                    data["note"] = "Categories couldn't be suggested this time."
+                with SCAN_LOCK:
+                    p = SCANNING[id_]
+                    p["took"][p["stage"]] = time.monotonic() - p["since"]
+                    took = p["took"]
+                old = scan_times(c)
+                c.execute("INSERT OR REPLACE INTO config VALUES('scan_times',?)",
+                          (json.dumps({k: round((old[k] + took[k]) / 2 if k in took else old[k], 1) for k in STAGES}),))
+            except receipts.Cancelled:
+                return
+            except receipts.ScanError as e:
+                status, data = "failed", {"error": str(e)}
+            except Exception as e:
+                print("Scan failed:", repr(e), file=sys.stderr, flush=True)
+                status, data = "failed", {"error": "Something went wrong reading the receipt."}
+            with writing(c):
+                r = c.execute("SELECT data FROM receipts WHERE id=? AND deleted IS NULL AND status='reading'", (id_,)).fetchone()
+                if r:
+                    old = open_json(bd["dek"], r["data"], aad("receipts", bd, id_))
+                    put_receipt(c, bd, id_, status, {**{k: old[k] for k in ("by", "by_id")}, **data})
+    except Exception as e:
+        print("Scan failed:", repr(e), file=sys.stderr, flush=True)
+    finally:
+        with SCAN_LOCK:
+            SCANNING.pop(id_, None)
+
+
+def start_scan(bd, id_, config, today):
+    with SCAN_LOCK:
+        if id_ in SCANNING:
+            return
+        SCANNING[id_] = {"stage": "queued", "since": time.monotonic(), "n": 0, "of": 0, "took": {}}
+    threading.Thread(target=scan_job, args=(bd, id_, config, today), daemon=True).start()
+
+
+def receipt_out(r, x):
+    status = r["status"]
+    if status == "reading" and r["id"] not in SCANNING:  # e.g. the server restarted
+        status, x = "failed", {**x, "error": "Reading was interrupted."}
+    return {"id": r["id"], "status": status, "created": r["created"], **x}
+
+
+def pending_receipts(c, bd):
+    times = scan_times(c)
+    return [{**{k: x.get(k) for k in ("id", "status", "created", "merchant", "by")}, "progress": progress_out(x["id"], times)} for x in (
+        receipt_out(r, open_json(bd["dek"], r["data"], aad("receipts", bd, r["id"]))) for r in c.execute(
+            "SELECT * FROM receipts WHERE budget_id=? AND deleted IS NULL AND status<>'saved' ORDER BY created", (bd["id"],)).fetchall())]
+
+
+def receipt_row(c, bd, id_):
+    r = c.execute("SELECT * FROM receipts WHERE id=? AND budget_id=? AND deleted IS NULL", (id_, bd["id"])).fetchone()
+    if not r:
+        raise Bad("Not found.", 404)
+    return r, open_json(bd["dek"], r["data"], aad("receipts", bd, id_))
+
+
+def remember(c, bd, store, name, cat):
+    entry = {"store": receipts.norm_store(store), "item": receipts.norm(name), "label": name, "category_id": cat, "at": time.time()}
+    if not entry["item"]:
+        return
+    # One entry per store and item; the keyed id reveals neither.
+    id_ = hmac.new(bd["dek"], f"{entry['store']}|{entry['item']}".encode(), "sha256").hexdigest()[:16]
+    c.execute("INSERT OR REPLACE INTO memory VALUES(?,?,?)", (id_, bd["id"], seal_json(bd["dek"], entry, aad("memory", bd, id_))))
+
+
+def save_receipt(c, bd, u, id_, b):
+    r, old = receipt_row(c, bd, id_)
+    if r["status"] == "reading" and id_ in SCANNING:
+        raise Bad("That receipt isn't ready yet.")
+    raw = b.get("items")
+    if not isinstance(raw, list) or not 1 <= len(raw) <= receipts.MAX_ITEMS or not all(isinstance(x, dict) for x in raw):
+        raise Bad("A receipt needs at least one item.")
+    before = {x["k"]: x for x in old.get("items", ())}
+    used = {x["category_id"] for x in before.values()}
+    live = {x["id"] for x in list_rows(c, bd, "categories") if not x["archived"] or x["id"] in used}
+    items = []
+    for x in raw:
+        if not isinstance(x.get("category_id"), str) or x["category_id"] not in live:
+            raise Bad("Choose a category for every item.")
+        a = x.get("amount_cents")
+        if type(a) is not int or not 0 < abs(a) <= MAX_CENTS:
+            raise Bad("Enter a valid amount for every item.")
+        items.append({"k": x["k"] if type(x.get("k")) is int else -1, "name": text(x.get("name"), 80, True), "amount_cents": a, "category_id": x["category_id"]})
+    extra = b.get("extra_cents", 0)
+    if type(extra) is not int or abs(extra) > MAX_CENTS:
+        raise Bad("Enter a valid amount.")
+    store = text(b.get("merchant"), 60)
+    try:
+        date = dt.date.fromisoformat(b["date"]).isoformat()
+    except (KeyError, TypeError, ValueError):
+        raise Bad("Choose a valid date.")
+    try:
+        totals = receipts.split(items, extra)
+    except receipts.ScanError as e:
+        raise Bad(str(e))
+    if any(not 0 < v <= MAX_CENTS for v in totals.values()):
+        raise Bad("Each category's items must add up to more than zero.")
+    # Remember what a person decided: anything we weren't sure of, or that they changed.
+    for x in items:
+        if (before.get(x["k"]) or {}).get("category_id") != x["category_id"]:
+            remember(c, bd, store, x["name"], x["category_id"])
+    for k, x in enumerate(items):
+        x["k"] = k
+    by = {"by": old["by"], "by_id": old["by_id"]}
+    for t in old.get("tx", ()):
+        c.execute("DELETE FROM transactions WHERE id=? AND budget_id=?", (t, bd["id"]))
+    tx = []
+    for cat, v in totals.items():
+        tid = hashlib.sha256(f"{id_}:{cat}".encode()).hexdigest()[:16]
+        t = {"date": date, "kind": "expense", "amount_cents": v, "category_id": cat, "note": store or "Receipt", **by, "receipt": id_,
+             "items": [{"name": x["name"], "amount_cents": x["amount_cents"]} for x in items if x["category_id"] == cat]}
+        c.execute("INSERT INTO transactions(id,budget_id,month,data) VALUES(?,?,?,?)",
+                  (tid, bd["id"], date[:7], seal_json(bd["dek"], t, aad("transactions", bd, tid))))
+        tx.append(tid)
+    put_receipt(c, bd, id_, "saved", {"merchant": store, "date": date, "items": items, "extra_cents": extra, "tx": tx, **by})
+
+
+def route_receipts(h, c, u, bd, method, path, b, today):
+    config = scan_config(c)
+    if (method, path) == ("POST", "/api/receipts"):
+        if not config:
+            raise Bad("Receipt scanning isn't set up on this server.")
+        try:
+            images = receipts.decode_images(b.get("images"))
+        except receipts.ScanError as e:
+            raise Bad(str(e))
+        with writing(c):
+            if c.execute("SELECT count(*) FROM receipts WHERE budget_id=? AND deleted IS NULL AND status<>'saved'", (bd["id"],)).fetchone()[0] >= 20:
+                raise Bad("Review or delete some waiting receipts first.")
+            id_ = new_id()
+            c.execute("INSERT INTO receipts(id,budget_id,status,created,data) VALUES(?,?,'reading',?,?)",
+                      (id_, bd["id"], int(time.time()), seal_json(bd["dek"], {"by": u["name"], "by_id": u["id"]}, aad("receipts", bd, id_))))
+            for n, raw in enumerate(images):
+                c.execute("INSERT INTO receipt_images VALUES(?,?,?)", (id_, n, seal(bd["dek"], raw, f"image:{bd['id']}:{id_}:{n}")))
+        start_scan(bd, id_, config, today)
+        return {"id": id_}
+    if (method, path) == ("GET", "/api/receipts"):
+        return {"receipts": pending_receipts(c, bd)}
+    if (method, path) == ("POST", "/api/receipts/manual"):
+        with writing(c):
+            id_ = new_id()
+            c.execute("INSERT INTO receipts(id,budget_id,status,created,data) VALUES(?,?,'review',?,?)",
+                      (id_, bd["id"], int(time.time()), seal_json(bd["dek"], {"items": [], "by": u["name"], "by_id": u["id"]}, aad("receipts", bd, id_))))
+            save_receipt(c, bd, u, id_, b)
+        return {"id": id_}
+    if (method, path) == ("POST", "/api/receipts/suggest"):
+        live = {x["id"] for x in list_rows(c, bd, "categories") if not x["archived"]}
+        memory = [x for x in list_rows(c, bd, "memory") if x["category_id"] in live]
+        got, sure = receipts.recall(memory, text(b.get("store"), 60), text(b.get("name"), 80))
+        return {"category_id": got if sure else None, "guess": None if sure else got}
+    m = re.fullmatch(r"/api/receipts/([0-9a-f]{16})(?:/(scan|image)(?:/(\d))?)?", path)
+    if not m:
+        raise Bad("Not found.", 404)
+    id_, what, n = m.groups()
+    r, x = receipt_row(c, bd, id_)
+    if (method, what) == ("GET", None):
+        count = c.execute("SELECT count(*) FROM receipt_images WHERE receipt_id=?", (id_,)).fetchone()[0]
+        return {**receipt_out(r, x), "images": count, "progress": progress_out(id_, scan_times(c))}
+    if (method, what) == ("GET", "image") and n:
+        i = c.execute("SELECT data FROM receipt_images WHERE receipt_id=? AND n=?", (id_, int(n))).fetchone()
+        if not i:
+            raise Bad("Not found.", 404)
+        raw = unseal(bd["dek"], i["data"], f"image:{bd['id']}:{id_}:{n}")
+        return receipts.image_type(raw), raw
+    if (method, what) == ("POST", "scan"):
+        if not config:
+            raise Bad("Receipt scanning isn't set up on this server.")
+        if r["status"] == "saved":
+            raise Bad("That receipt is already saved.")
+        if not c.execute("SELECT 1 FROM receipt_images WHERE receipt_id=?", (id_,)).fetchone():
+            raise Bad("The photo has been erased.")
+        with writing(c):
+            put_receipt(c, bd, id_, "reading", {k: x[k] for k in ("by", "by_id")})
+        start_scan(bd, id_, config, today)
+        return {"ok": True}
+    if (method, what) == ("PUT", None):
+        with writing(c):
+            save_receipt(c, bd, u, id_, b)
+        return {"ok": True}
+    if (method, what) == ("DELETE", None):
+        with writing(c):
+            with SCAN_LOCK:
+                if id_ in SCANNING:
+                    SCANNING[id_]["cancel"] = True
+            now = int(time.time())
+            c.execute("UPDATE receipts SET deleted=? WHERE id=?", (now, id_))
+            for t in x.get("tx", ()):
+                c.execute("UPDATE transactions SET deleted=? WHERE id=? AND budget_id=?", (now, t, bd["id"]))
+        return {"ok": True}
+    raise Bad("Not found.", 404)
+
+
+def route_scanning(c, method, path, b):
+    """Administrator only: where Ollama is and which models to use."""
+    try:
+        if (method, path) == ("GET", "/api/scanning"):
+            return scan_config(c) or {"url": "", "model": "", "text_model": ""}
+        if (method, path) == ("POST", "/api/scanning/models"):
+            url = receipts.clean_url(b.get("url"))
+            return {"url": url, "models": receipts.models(url)}
+        if (method, path) == ("PUT", "/api/scanning"):
+            if not b.get("url"):
+                with writing(c):
+                    c.execute("DELETE FROM config WHERE key='scanning'")
+                return {"ok": True}
+            v = {"url": receipts.clean_url(b["url"]), "model": text(b.get("model"), 120, True), "text_model": text(b.get("text_model"), 120)}
+            with writing(c):
+                c.execute("INSERT OR REPLACE INTO config VALUES('scanning',?)", (json.dumps(v),))
+            return {"ok": True}
+    except receipts.ScanError as e:
+        raise Bad(str(e))
+    raise Bad("Not found.", 404)
+
+
 def route(h, c, method, path, q, b):
     key = (method, path)
     if key == ("GET", "/api/health"):
@@ -686,6 +1173,7 @@ def route(h, c, method, path, q, b):
                 "https_required": https_required(c), "https": h.https(), "https_port": HTTPS_PORT,
                 "backup": backup_state() if u and u["is_admin"] else None,
                 "shared": shared_budgets(c, u) if u else [],
+                "scanning": bool(u and scan_config(c)),
                 "user": u and {k: u[k] for k in ("id", "username", "name", "is_admin", "encrypted", "settings")}}
     if not u:
         raise Bad("Please sign in.", 401)
@@ -772,13 +1260,35 @@ def route(h, c, method, path, q, b):
             set_https(c, b["required"])
         return {"ok": True}
 
-    bd = open_budget(c, u, q.get("b"))
+    if path.startswith("/api/scanning"):
+        if not u["is_admin"]:
+            raise Bad("Only the administrator can do that.", 403)
+        return route_scanning(c, method, path, b)
+
+    bd, today = open_budget(c, u, q.get("b")), local_today(q)
+    if path.startswith("/api/receipts"):
+        return route_receipts(h, c, u, bd, method, path, b, today)
+    if key == ("GET", "/api/memory"):
+        return {"items": sorted(list_rows(c, bd, "memory"), key=lambda x: -x["at"])}
+    m = re.fullmatch(r"/api/memory/([0-9a-f]{16})", path)
+    if m and method == "DELETE":
+        with writing(c):
+            c.execute("DELETE FROM memory WHERE id=? AND budget_id=?", (m[1], bd["id"]))
+        return {"ok": True}
+    if key in (("GET", "/api/month"), ("GET", "/api/search"), ("GET", "/api/trends")):
+        run_recurring(c, bd, today)
+    if key == ("GET", "/api/search"):
+        return search(c, bd, q)
+    if key == ("GET", "/api/trends"):
+        return trends(c, bd, q, today)
     if key == ("GET", "/api/month"):
         m = q.get("m", "")
         if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", m):
             raise Bad("Invalid month.")
         txs = list_rows(c, bd, "transactions", "AND month=?", (m,))
         return {"settings": bd["settings"], "categories": list_rows(c, bd, "categories"),
+                "receipts": pending_receipts(c, bd),
+                "recurring": [{**x, "next": next_date(x)} for x in list_rows(c, bd, "recurring")],
                 "transactions": sorted(txs[::-1], key=lambda t: t["date"], reverse=True)}
     if key == ("PUT", "/api/settings"):
         with writing(c):
@@ -800,30 +1310,80 @@ def route(h, c, method, path, q, b):
     if key == ("POST", "/api/transactions"):
         with writing(c):
             t, id_ = {**parse_tx(c, bd, b), "by": u["name"], "by_id": u["id"]}, new_id()
-            c.execute("INSERT INTO transactions VALUES(?,?,?,?)",
+            c.execute("INSERT INTO transactions(id,budget_id,month,data) VALUES(?,?,?,?)",
                       (id_, bd["id"], t["date"][:7], seal_json(bd["dek"], t, aad("transactions", bd, id_))))
         return {"id": id_}
     if key == ("POST", "/api/categories"):
         with writing(c):
             return {"id": add_cat(c, bd, b)}
 
-    m = re.fullmatch(r"/api/(transactions|categories)/([0-9a-f]{16})", path)
+    if key == ("POST", "/api/recurring"):
+        with writing(c):
+            rule = {**parse_rule(c, bd, b, today), "last": "", "by": u["name"], "by_id": u["id"]}
+            return {"id": put_rule(c, bd, rule)}
+    if key == ("GET", "/api/trash"):
+        gone = [{**t, "table": table, "deleted": when[t["id"]]} for table in ("transactions", "recurring")
+                for when in [dict(c.execute(f"SELECT id,deleted FROM {table} WHERE budget_id=? AND deleted IS NOT NULL", (bd["id"],)).fetchall())]
+                for t in list_rows(c, bd, table, deleted=True)]
+        gone = [t for t in gone if not t.get("receipt")]  # they come back with their receipt
+        for x in c.execute("SELECT * FROM receipts WHERE budget_id=? AND deleted IS NOT NULL", (bd["id"],)).fetchall():
+            v = open_json(bd["dek"], x["data"], aad("receipts", bd, x["id"]))
+            gone.append({"id": x["id"], "table": "receipts", "deleted": x["deleted"], "merchant": v.get("merchant") or "Receipt",
+                         "amount_cents": sum(i["amount_cents"] for i in v.get("items", ())) + v.get("extra_cents", 0)})
+        return {"items": sorted(gone, key=lambda t: -t["deleted"])[:200], "days": TRASH_DAYS, "budgets": deleted_budgets(c, u),
+                "categories": [x for x in list_rows(c, bd, "categories") if x["archived"]]}
+    if key == ("DELETE", "/api/trash"):
+        with writing(c):
+            for table in ("transactions", "recurring", "receipts"):
+                c.execute(f"DELETE FROM {table} WHERE budget_id=? AND deleted IS NOT NULL", (bd["id"],))
+        return {"ok": True}
+
+    m = re.fullmatch(r"/api/restore/(transactions|categories|recurring|receipts)/([0-9a-f]{16})", path)
+    if m and method == "POST":
+        table, id_ = m.groups()
+        with writing(c):
+            old = get_row(c, bd, table, id_, deleted=True)
+            if table == "transactions" and old.get("receipt"):
+                raise Bad("Restore its receipt instead.")
+            if table == "receipts":
+                for t in old.get("tx", ()):
+                    c.execute("UPDATE transactions SET deleted=NULL WHERE id=? AND budget_id=?", (t, bd["id"]))
+            if table != "categories":
+                c.execute(f"UPDATE {table} SET deleted=NULL WHERE id=?", (id_,))
+                if table == "recurring":  # don't backfill the time it was deleted
+                    skip_missed(c, bd, old, id_, today)
+            elif old["archived"]:
+                for x in list_rows(c, bd, "categories"):
+                    together = x["parent"] == id_ and x["archived"] and x.get("archived_at") == old.get("archived_at")
+                    if x["id"] in (id_, old["parent"]) or together:
+                        put_cat(c, bd, {**x, "archived": False}, x["id"])
+        return {"ok": True}
+
+    m = re.fullmatch(r"/api/(transactions|categories|recurring)/([0-9a-f]{16})", path)
     if m and method in ("PUT", "DELETE"):
         table, id_ = m.groups()
         with writing(c):
             old = get_row(c, bd, table, id_)
-            if table == "transactions" and method == "PUT":
-                t = {**parse_tx(c, bd, b, old["category_id"]), "by": old.get("by", ""), "by_id": old.get("by_id", "")}
+            if table == "transactions" and old.get("receipt"):
+                raise Bad("This is part of a receipt. Change the receipt instead.")
+            if method == "DELETE" and table != "categories":
+                c.execute(f"UPDATE {table} SET deleted=? WHERE id=?", (int(time.time()), id_))
+            elif table == "transactions":
+                t = {**old, **parse_tx(c, bd, b, old["category_id"])}
                 c.execute("UPDATE transactions SET month=?,data=? WHERE id=?",
                           (t["date"][:7], seal_json(bd["dek"], t, aad(table, bd, id_)), id_))
-            elif table == "transactions":
-                c.execute("DELETE FROM transactions WHERE id=?", (id_,))
+            elif table == "recurring":
+                rule = {**old, **parse_rule(c, bd, b, today, old)}
+                put_rule(c, bd, rule, id_)
+                if old["paused"] and not rule["paused"]:
+                    skip_missed(c, bd, rule, id_, today)
             elif method == "PUT":
-                put_cat(c, bd, {**parse_cat(b, old["parent"]), "archived": old["archived"]}, id_)
+                put_cat(c, bd, {**old, **parse_cat(b, old["parent"]), "archived": old["archived"]}, id_)
             else:  # archive, so past transactions keep their category
+                now = time.time()
                 for x in list_rows(c, bd, "categories"):
-                    if id_ in (x["id"], x["parent"]):
-                        put_cat(c, bd, {**{k: v for k, v in x.items() if k != "id"}, "archived": True}, x["id"])
+                    if id_ in (x["id"], x["parent"]) and not x["archived"]:
+                        put_cat(c, bd, {**x, "archived": True, "archived_at": now}, x["id"])
         return {"ok": True}
 
     raise Bad("Not found.", 404)
@@ -907,7 +1467,11 @@ class Handler(BaseHTTPRequestHandler):
             if self.command != "GET":
                 # A custom header forces a CORS preflight, which is never granted: blocks CSRF.
                 n = self.headers.get("Content-Length") or "0"
-                if self.headers.get("X-Ledger") != "1" or not n.isdigit() or int(n) > 30000:
+                limit = 30000
+                if (self.command, path) == ("POST", "/api/receipts"):  # large uploads only from someone signed in
+                    with closing(connect()) as c:
+                        limit = MAX_UPLOAD if session_user(self, c) else 0
+                if self.headers.get("X-Ledger") != "1" or not n.isdigit() or int(n) > limit:
                     self.close_connection = True
                     raise Bad("Request refused.", 403)
                 try:
@@ -926,9 +1490,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, (ROOT / "static" / f).read_bytes(), ctype, "no-cache")
             if self.command == "GET" and path == "/source.tar.gz":
                 return self.send(200, source_archive(), "application/gzip")
-            q = dict(p.split("=", 1) for p in qs.split("&") if "=" in p)
+            q = dict(parse_qsl(qs))
             with closing(connect()) as c:
                 out = route(self, c, self.command, path, q, body)
+            if isinstance(out, tuple):
+                return self.send(200, out[1], out[0])
             code = 200
         except Bad as e:
             out, code = {"error": str(e)}, e.code
@@ -960,6 +1526,7 @@ if __name__ == "__main__":
             restore(sys.argv[2])
         sys.exit()
     init_db()
+    threading.Thread(target=trash_loop, daemon=True).start()
     if BACKUP_DAYS:
         threading.Thread(target=backup_loop, daemon=True).start()
     print(f"Ledger [{ENV}] on 127.0.0.1:{PORT}, db {DB}", flush=True)
