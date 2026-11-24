@@ -47,7 +47,7 @@ Ledger backs itself up every day, checks each copy, and keeps 30 days in a `back
 
 ## Security
 - Caddy (ops/*.caddy, ops/Caddyfile -> /etc/caddy/; production's file is only replaced by ledger-deploy) terminates HTTPS with a private CA in /etc/ledger/ca, name-constrained to this server. Devices can fetch the public certificate from http://HOST/ledger-ca.crt. The server's address appears in ops/Caddyfile and the CA's name constraints.
-- Each account has a random AES-256-GCM data key, wrapped by password and recovery code (scrypt) and by session tokens. Amounts, dates, notes, categories and settings are encrypted; names, usernames and the month of each transaction are not.
+- Each account has a random AES-256-GCM data key, wrapped by password and recovery code (scrypt) and by session tokens. Amounts, dates, notes, categories, payment accounts, receipts and settings are encrypted; names, usernames and the month of each transaction are not.
 - No one can reset a password without the recovery code.
 - HTTPS is off by default and can be required at first setup or in Settings. Plain-HTTP sessions use a separate cookie and are revoked when HTTPS becomes required.
 - Encryption is each person's choice (off by default). When off, the data key is stored beside the data, so treat the database as readable. Turning it back on doesn't protect older backups.

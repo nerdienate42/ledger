@@ -31,15 +31,16 @@ const P = {
   moon: '<path d="M20 14.5A8.5 8.5 0 0 1 9.5 4 8.5 8.5 0 1 0 20 14.5z"/>'
 };
 const icon = n => `<svg class="i" viewBox="0 0 24 24" aria-hidden="true">${P[n]}</svg>`;
-const TABS = {overview: 'Overview', activity: 'Activity', trends: 'Trends', settings: 'Settings'};
+const TABS = {overview: 'Overview', activity: 'Activity', trends: 'Statistics', settings: 'Settings'};
 let bid = '';
 try { bid = localStorage.getItem('budget') || ''; } catch {}
-const NOFILTER = {q: '', kind: '', cat: '', range: 'all', from: '', to: '', min: '', max: '', who: ''};
+const NOFILTER = {q: '', kind: '', cat: '', range: 'all', from: '', to: '', min: '', max: '', who: '', account: ''};
 let F = {...NOFILTER}, filtersOpen = false, trend = null, trendN = 6, trendCat = '', trash = null;
+let statView = 'trends', stats = null, SF = {period: 'month', from: '', to: '', account: '', cat: ''};
 let S = null, data = null, people = null, month = thisMonth();
 let tab = TABS[location.hash.slice(1)] ? location.hash.slice(1) : 'overview';
 
-const BUDGETED = /^(month|settings|onboard|transactions|categories|recurring|restore|trash|search|trends|receipts|memory)\b/;
+const BUDGETED = /^(month|settings|onboard|transactions|categories|recurring|restore|trash|search|trends|statistics|receipts|memory|accounts)\b/;
 async function api(method, path, body, b = bid) {
   if (BUDGETED.test(path)) path += `${path.includes('?') ? '&' : '?'}today=${today()}${b ? '&b=' + b : ''}`;
   let r;
@@ -74,7 +75,7 @@ const panel = (html, wide) => $('#app').innerHTML = `<div class="center"><main c
 
 /* ---------- budgets ---------- */
 const cur_budget = () => S.shared.find(b => b.id === bid);
-function setBudget(id) { bid = id; data = trend = trash = null; F = {...NOFILTER}; try { localStorage.setItem('budget', id); } catch {} }
+function setBudget(id) { bid = id; data = trend = trash = stats = null; F = {...NOFILTER}; Object.assign(SF, {account: '', cat: ''}); trendCat = ''; try { localStorage.setItem('budget', id); } catch {} }
 async function openBudget(id) {
   setBudget(id);
   const b = cur_budget();
@@ -199,7 +200,7 @@ function wizard(shared) {
 async function signOut() { try { await api('POST', 'logout'); } catch {} setBudget(''); data = people = null; history.replaceState(null, '', location.pathname); boot(); }
 const themeBtn = () => { const d = document.documentElement.dataset.theme === 'dark'; return `<button class="iconbtn" data-act="theme" aria-label="Switch to ${d ? 'light' : 'dark'} mode" title="Switch to ${d ? 'light' : 'dark'} mode">${icon(d ? 'sun' : 'moon')}</button>`; };
 function shell() {
-  const nav = t => `<button class="nav" data-tab="${t}">${icon(t)}<span>${TABS[t]}</span></button>`;
+  const nav = t => `<button class="nav" data-tab="${t}">${icon(t)}<span>${t === 'trends' ? 'Stats' : TABS[t]}</span></button>`;
   $('#app').innerHTML = `<div class="shell"><nav class="side" aria-label="Main">${brand()}${nav('overview')}${nav('activity')}<button class="btn add" data-act="add" aria-label="Add transaction">${icon('plus')}<span>Add transaction</span></button>${nav('trends')}${nav('settings')}
     <div class="me"><b>${esc(S.user.name)}</b><button class="iconbtn" data-act="signout" aria-label="Sign out" title="Sign out">${icon('out')}</button></div></nav>
     <main class="main" id="view"></main><button id="pill" hidden></button></div>`;
@@ -209,8 +210,8 @@ async function load() {
   try {
     const d = await api('GET', 'month?m=' + m);
     if (m !== month || b0 !== bid) return;
-    data = d; render(); watchReceipts();
-    if (tab === 'trends') loadTrends();
+    data = d; found = []; render(); watchReceipts();
+    if (tab === 'trends') loadStats();
     if (tab === 'settings') loadTrash();
   } catch (e) {
     if (e.status === 410 && bid) { setBudget(''); toast('You no longer have access to that budget'); return boot(); }
@@ -290,7 +291,7 @@ function catName(id) {
 const byName = t => cur_budget()?.members.find(m => m.id === t.by_id)?.name ?? t.by;
 function txRow(t, withDate) {
   const inc = t.kind === 'income', c = inc ? {icon: '💰', name: 'Income'} : catName(t.category_id);
-  const meta = [t.note ? c.name : '', bid ? byName(t) : '', t.recurring ? 'Repeats' : '', t.fuel?.quantity ? `${t.fuel.quantity.toFixed(1)} ${t.fuel.unit === 'liters' ? 'L' : 'gal'}` : t.receipt ? `Receipt, ${t.items.length} item${t.items.length === 1 ? '' : 's'}` : '', withDate ? dayName(t.date) : ''].filter(Boolean).join(' · ');
+  const meta = [t.note ? c.name : '', t.account_id ? acct(t.account_id)?.name ?? '' : '', bid ? byName(t) : '', t.recurring ? 'Repeats' : '', t.fuel?.quantity ? `${t.fuel.quantity.toFixed(1)} ${t.fuel.unit === 'liters' ? 'L' : 'gal'}` : t.receipt ? `Receipt, ${t.items.length} item${t.items.length === 1 ? '' : 's'}` : '', withDate ? dayName(t.date) : ''].filter(Boolean).join(' · ');
   return `<button class="row" ${t.receipt ? `data-receipt="${t.receipt}"` : `data-tx="${t.id}"`}><span class="ico">${esc(c.icon)}</span><span class="grow"><span class="line"><span class="name">${esc(t.note || c.name)}</span><span class="amt">${inc ? '+' : ''}${exact(t.amount_cents)}</span></span>${meta ? `<span class="sub">${esc(meta)}</span>` : ''}</span></button>`;
 }
 function dayName(d) {
@@ -319,6 +320,7 @@ function activity() {
       <label>Type${sel('kind', [['', 'All'], ['expense', 'Expenses'], ['income', 'Income']])}</label>
       <label>Category<select name="cat"><option value="">All</option>${catOptions(F.cat, () => true)}</select></label>
       <label>Dates${sel('range', [['all', 'All time'], ['month', 'This month'], ['3', 'Last 3 months'], ['year', 'This year'], ['custom', 'Custom']])}</label>
+      ${data.accounts.length ? `<label>Account<select name="account"><option value="">All</option>${data.accounts.map(a => `<option value="${a.id}" ${F.account === a.id ? 'selected' : ''}>${esc(acctName(a.id))}</option>`).join('')}<option value="none" ${F.account === 'none' ? 'selected' : ''}>No account</option></select></label>` : ''}
       ${members.length > 1 ? `<label>Added by${sel('who', [['', 'Anyone'], ...members.map(m => [m.id, m.name])])}</label>` : ''}
       <label class="custom" ${F.range === 'custom' ? '' : 'hidden'}>From<input type="date" name="from" value="${F.from}"></label>
       <label class="custom" ${F.range === 'custom' ? '' : 'hidden'}>To<input type="date" name="to" value="${F.to}"></label>
@@ -338,7 +340,7 @@ function rangeDates() {
 let found = [];
 async function runSearch() {
   const n = runSearch.n = (runSearch.n || 0) + 1, b0 = bid, p = new URLSearchParams(), [from, to] = rangeDates();
-  Object.entries({q: F.q, kind: F.kind, cat: F.cat, who: F.who, from, to}).forEach(([k, v]) => v && p.set(k, v));
+  Object.entries({q: F.q, kind: F.kind, cat: F.cat, who: F.who, account: F.account, from, to}).forEach(([k, v]) => v && p.set(k, v));
   for (const k of ['min', 'max']) { const c = toCents(F[k]); if (F[k] && !Number.isNaN(c)) p.set(k, c); }
   try {
     const d = await api('GET', 'search?' + p);
@@ -371,7 +373,81 @@ async function loadTrends() {
   } catch (e) { if (tab === 'trends') toast(e.message); }
 }
 const mName = (m, long) => { const [y, mo] = m.split('-'); return new Date(y, mo - 1, 1).toLocaleDateString('en-US', long ? {month: 'long', year: 'numeric'} : {month: 'short'}); };
+const loadStats = () => statView === 'trends' ? loadTrends() : loadStatistics();
+function periodDates() {
+  const t = new Date(), y = t.getFullYear(), m = t.getMonth(), d = (a, b, c) => iso(new Date(a, b, c));
+  return {month: [d(y, m, 1), today()], last: [d(y, m - 1, 1), d(y, m, 0)], m3: [d(y, m - 2, 1), today()], m12: [d(y, m - 11, 1), today()],
+    year: [d(y, 0, 1), today()], lastyear: [d(y - 1, 0, 1), d(y - 1, 11, 31)], all: ['', today()], custom: [SF.from, SF.to || today()]}[SF.period];
+}
+async function loadStatistics() {
+  const n = loadStatistics.n = (loadStatistics.n || 0) + 1, b0 = bid, [from, to] = periodDates(), p = new URLSearchParams();
+  Object.entries({from, to, account: statView === 'accounts' ? '' : SF.account, cat: SF.cat}).forEach(([k, v]) => v && p.set(k, v));
+  try {
+    const d = await api('GET', 'statistics?' + p);
+    if (n !== loadStatistics.n || b0 !== bid || statView === 'trends') return;
+    stats = d; if (tab === 'trends') render();
+  } catch (e) { if (tab === 'trends' && n === loadStatistics.n) toast(e.message); }
+}
 function trends() {
+  const nav = `<div class="seg statnav">${Object.entries({trends: 'Trends', purchases: 'Purchases', accounts: 'Accounts'}).map(([k, v]) => `<button type="button" data-stat="${k}" ${k === statView ? 'aria-current="true"' : ''}>${v}</button>`).join('')}</div>`;
+  return nav + (statView === 'trends' ? trendView() : statFilters() + (!stats ? '<p class="empty">Loading…</p>' : statView === 'purchases' ? purchaseView() : accountView()));
+}
+function statFilters() {
+  const P = {month: 'This month', last: 'Last month', m3: 'Last 3 months', m12: 'Last 12 months', year: 'This year', lastyear: 'Last year', all: 'All time', custom: 'Custom dates'};
+  const c = SF.period === 'custom' ? '' : 'hidden';
+  return `<div class="statbar"><select data-sf="period" aria-label="Period">${Object.entries(P).map(([k, v]) => `<option value="${k}" ${k === SF.period ? 'selected' : ''}>${v}</option>`).join('')}</select>
+    <label class="sfcustom" ${c}>From<input type="date" data-sf="from" value="${SF.from}"></label><label class="sfcustom" ${c}>To<input type="date" data-sf="to" value="${SF.to}"></label>
+    ${statView === 'purchases' && data.accounts.length ? `<select data-sf="account" aria-label="Account"><option value="">All accounts</option>${data.accounts.map(a => `<option value="${a.id}" ${SF.account === a.id ? 'selected' : ''}>${esc(acctName(a.id))}</option>`).join('')}<option value="none" ${SF.account === 'none' ? 'selected' : ''}>No account</option></select>` : ''}
+    <select data-sf="cat" aria-label="Category"><option value="">All categories</option>${catOptions(SF.cat, () => true)}</select></div>`;
+}
+const pct = (a, b) => b ? Math.round(100 * a / b) : 0;
+// A ranked list with a bar for size. Rows: {name, icon, value, sub, attr}.
+function ranked(title, rows, note = '') {
+  const max = Math.max(...rows.map(x => x.value), 1);
+  return `<section class="card list ranked"><div class="chead"><h2>${title}</h2><span class="sub">${note}</span></div>${rows.map(x => `<${x.attr ? `button ${x.attr}` : 'div'} class="row">${x.icon ? `<span class="ico">${esc(x.icon)}</span>` : ''}<span class="grow"><span class="line"><span class="name">${esc(x.name)}</span><span class="amt">${money(x.value)}</span></span><span class="meter"><i style="width:${Math.max(0, x.value / max * 100)}%"></i></span><span class="sub">${x.sub}</span></span></${x.attr ? 'button' : 'div'}>`).join('')}</section>`;
+}
+const buys = n => `${n} purchase${n === 1 ? '' : 's'}`;
+function purchaseView() {
+  const x = stats;
+  if (!x.count) return '<div class="card empty"><p>No purchases match.</p></div>';
+  const d = x.previous === null ? null : x.total - x.previous;
+  const change = d === null ? '' : !x.previous ? 'Nothing the period before' : d === 0 ? 'Same as the period before' : `${d > 0 ? '▲' : '▼'} ${money(Math.abs(d))} (${pct(Math.abs(d), x.previous)}%) ${d > 0 ? 'more' : 'less'} than the period before`;
+  const tile = (n, v, sub = '') => `<div class="card"><span class="sub">${n}</span><strong>${v}</strong>${sub ? `<span class="sub">${sub}</span>` : ''}</div>`;
+  const dayN = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'], wm = Math.max(...x.weekday, 1);
+  const big = x.largest.map(p => `<button class="row" ${p.receipt ? `data-receipt="${p.receipt}"` : `data-tx="${p.id}"`}><span class="ico">${esc(catName(p.category_id).icon)}</span><span class="grow"><span class="line"><span class="name">${esc(p.note || catName(p.category_id).name)}</span><span class="amt">${exact(p.amount_cents)}</span></span><span class="sub">${[dayName(p.date), acctName(p.account_id)].filter(Boolean).map(esc).join(' · ')}</span></span></button>`).join('');
+  const fuel = Object.entries(x.fuel).map(([u, f]) => `<div class="setrow"><span>${f.quantity.toFixed(1)} ${u} in ${f.count} fill-up${f.count === 1 ? '' : 's'}</span><b>${exact(f.total)}</b></div><p class="sub">Average $${(f.total / 100 / f.quantity).toFixed(3)} per ${u === 'liters' ? 'liter' : 'gallon'}</p>`).join('');
+  return `<section class="stats four">${tile('Total spent', money(x.total), change)}${tile('Purchases', x.count)}${tile('Average purchase', money(Math.round(x.total / x.count)))}${tile('Average per day', money(Math.round(x.total / x.days)), `over ${x.days} day${x.days === 1 ? '' : 's'}`)}</section>
+  <div class="statgrid"><div class="stack">
+    ${ranked('By category', x.categories.map(g => ({name: catName(g.key).name, icon: catName(g.key).icon, value: g.total, sub: `${pct(g.total, x.total)}% of spending`, attr: `data-bycat="${g.key}"`})), SF.cat ? 'Tap again to clear' : 'Tap to focus')}
+    ${x.stores.length ? ranked('Stores and payees', x.stores.slice(0, 10).map(g => ({name: g.label, value: g.total, sub: `${buys(g.count)} · ${money(Math.round(g.total / g.count))} average · last ${dayName(g.last)}`})), x.store_count > 10 ? `Top 10 of ${x.store_count}` : '') : ''}
+  </div><div class="stack">
+    <section class="card list"><div class="chead"><h2>Largest purchases</h2></div>${big}</section>
+    <section class="card pad"><h2>By day of the week</h2><div class="chart small" data-n="7">${x.weekday.map((v, i) => `<button class="bar" aria-label="${dayN[i]}: ${money(v)}"><span class="tip">${dayN[i]}: ${money(v)}</span><i style="height:${v > 0 ? Math.max(1.5, v / wm * 100) : 0}%"></i><em>${dayN[i].slice(0, 3)}</em></button>`).join('')}</div></section>
+    ${x.items.length ? ranked('Items from receipts', x.items.slice(0, 10).map(g => ({name: g.label, value: g.total, sub: `Bought ${g.count} time${g.count === 1 ? '' : 's'} · ${exact(Math.round(g.total / g.count))} average · last ${exact(g.price)}`})), x.item_count > 10 ? `Top 10 of ${x.item_count}` : '') : ''}
+    ${fuel ? `<section class="card pad"><h2>Fuel</h2>${fuel}</section>` : ''}
+  </div></div>`;
+}
+function accountView() {
+  const x = stats;
+  if (!data.accounts.length) return '<div class="card empty"><p>Add the cards, bank accounts or cash you pay with, then see what you spend on each.</p><button class="ghost" data-act="newaccount">Add account</button></div>';
+  const by = Object.fromEntries(x.accounts.map(a => [a.id, a])), none = {spent: 0, income: 0, count: 0, months: {}, top: null, last: ''};
+  const list = [...data.accounts.filter(a => !a.archived || by[a.id]).map(a => ({...none, ...by[a.id], id: a.id, name: acctName(a.id), icon: ATYPES[a.type][0], type: ATYPES[a.type][1] + (a.archived ? ', removed' : '')})),
+    ...(by.none ? [{...by.none, name: 'No account', icon: '•', type: 'Not assigned'}] : [])].sort((a, b) => b.spent - a.spent);
+  const months = [...new Set(x.accounts.flatMap(a => Object.keys(a.months)))].sort().slice(-12), top = list[0];
+  const tile = (n, v, sub = '') => `<div class="card"><span class="sub">${n}</span><strong>${v}</strong>${sub ? `<span class="sub">${sub}</span>` : ''}</div>`;
+  const assigned = x.all_spent - (by.none?.spent || 0);
+  return `<section class="stats tri">${tile('Spent on all accounts', money(x.all_spent))}${tile('Used most', top?.spent ? esc(top.name) : '–', top?.spent ? `${money(top.spent)}, ${pct(top.spent, x.all_spent)}% of spending` : '')}${tile('Assigned to an account', x.all_spent ? pct(assigned, x.all_spent) + '%' : '–', by.none?.spent ? `${money(by.none.spent)} not assigned` : '')}</section>
+  <div class="acctgrid">${list.map(a => {
+    const m = Math.max(...months.map(k => a.months[k] || 0), 1);
+    const line = (n, v) => `<div class="setrow"><span class="sub">${n}</span><span class="num">${v}</span></div>`;
+    return `<section class="card pad acctcard"><div class="setrow"><span class="grow"><b class="name">${a.icon} ${esc(a.name)}</b><br><span class="sub">${a.type}</span></span><b class="num">${money(a.spent)}</b></div>
+      <div class="meter"><i style="width:${pct(a.spent, x.all_spent)}%"></i></div>
+      ${line('Share of spending', pct(a.spent, x.all_spent) + '%')}${line('Purchases', a.count)}${line('Average purchase', a.count ? money(Math.round(a.spent / a.count)) : '–')}${line('Top category', a.top ? esc(catName(a.top).name) : '–')}${line('Last used', a.last ? dayName(a.last) : '–')}${a.income ? line('Money in', '+' + money(a.income)) : ''}
+      ${months.length > 1 ? `<div class="line"><span class="sub">${mName(months[0])} – ${mName(months.at(-1))}</span><span class="spark" role="img" aria-label="Spending by month">${months.map(k => `<i title="${mName(k, true)}: ${money(a.months[k] || 0)}" style="height:${a.months[k] ? Math.max(6, a.months[k] / m * 100) : 0}%"></i>`).join('')}</span></div>` : ''}
+      ${a.count ? `<button class="link" data-byaccount="${a.id}">See purchases</button>` : ''}</section>`;
+  }).join('')}</div>`;
+}
+function trendView() {
   if (!trend) return '<p class="empty">Loading…</p>';
   const all = t => Object.values(t.by).reduce((a, b) => a + b, 0);
   const inCat = id => { const ids = [id, ...data.categories.filter(c => c.parent === id).map(c => c.id)]; return t => ids.reduce((a, i) => a + (t.by[i] || 0), 0); };
@@ -395,6 +471,24 @@ function trends() {
     <section class="card pad"><div class="line"><h2>${esc(name)} by month</h2><span class="sub">up to ${money(max === 1 ? 0 : max)}</span></div><div class="chart" data-n="${trend.length}">${bars}</div>
       <details><summary>Show as a table</summary><div class="scroll"><table><thead><tr><th>Month</th><th>${esc(name)}</th></tr></thead><tbody>${trend.map((t, i) => `<tr><td>${mName(t.m, true)}${i === trend.length - 1 ? ' (so far)' : ''}</td><td>${exact(vals[i])}</td></tr>`).reverse().join('')}</tbody></table></div></details></section>
     <section class="card list catlist"><div class="chead"><h2>By category</h2><span class="sub">Average per month</span></div>${tops.map(c => { const v = avg(c.f); return `<button class="row" data-trend="${c.id}" ${c.id === trendCat ? 'aria-current="true"' : ''}><span class="ico">${esc(c.icon || '•')}</span><span class="grow name">${esc(c.name)}</span>${spark(c.f)}<span class="amt tavg">${v === null ? '–' : money(Math.round(v / 100) * 100)}</span></button>`; }).join('') || '<p class="empty">No spending in this period.</p>'}</section>`;
+}
+
+/* ---------- payment accounts ---------- */
+const ATYPES = {credit: ['💳', 'Credit card'], debit: ['💳', 'Debit card'], bank: ['🏦', 'Bank account'], cash: ['💵', 'Cash'], other: ['👛', 'Other']};
+const acct = id => data.accounts.find(a => a.id === id);
+const acctName = id => { const a = acct(id); return a ? a.name + (a.last4 ? ` ··${a.last4}` : '') : ''; };
+const acctOptions = sel => data.accounts.filter(a => !a.archived || a.id === sel).map(a => `<option value="${a.id}" ${a.id === sel ? 'selected' : ''}>${ATYPES[a.type][0]} ${esc(acctName(a.id))}</option>`).join('');
+const acctField = (sel, label = 'Account') => data.accounts.some(a => !a.archived || a.id === sel) ? `<label>${label}<select name="account"><option value="">None</option>${acctOptions(sel)}</select></label>` : '';
+const defaultAcct = () => data.accounts.find(a => a.default && !a.archived)?.id ?? null;
+const accountsCard = () => `<section class="card list"><div class="chead"><h2>Payment accounts</h2><button class="link" data-act="newaccount">Add account</button></div>${data.accounts.filter(a => !a.archived).map(a =>
+  `<button class="row" data-account="${a.id}"><span class="ico">${ATYPES[a.type][0]}</span><span class="grow"><span class="line"><span class="name">${esc(acctName(a.id))}</span>${a.default ? '<span class="sub">Default</span>' : ''}</span><span class="sub">${ATYPES[a.type][1]}</span></span></button>`).join('') || '<p class="empty">Add the cards, bank accounts or cash you pay with to track what you spend on each.</p>'}</section>`;
+function accountSheet(a) {
+  sheet(a ? 'Edit account' : 'Add account', `<label>Name<input name="name" maxlength="40" autocomplete="off" placeholder="Everyday Visa" value="${esc(a?.name)}" ${a ? '' : 'autofocus'}></label>
+    <label>Type<select name="type">${Object.entries(ATYPES).map(([k, [i, n]]) => `<option value="${k}" ${k === (a?.type ?? 'credit') ? 'selected' : ''}>${i} ${n}</option>`).join('')}</select></label>
+    <label>Last 4 digits (optional)<input name="last4" inputmode="numeric" maxlength="4" autocomplete="off" value="${esc(a?.last4)}"></label><p class="sub">Scanned receipts that show these digits are filed here. Never enter a full card number.</p>
+    <label class="check"><input type="checkbox" name="default" ${a?.default ? 'checked' : ''}> Use by default for new expenses</label>`, {
+    save: async fd => { await api(a ? 'PUT' : 'POST', 'accounts' + (a ? '/' + a.id : ''), {name: fd.get('name'), type: fd.get('type'), last4: fd.get('last4'), default: fd.has('default')}); },
+    del: a && (async () => { await api('DELETE', 'accounts/' + a.id); }), delLabel: 'Remove account', undo: a && `restore/accounts/${a.id}`});
 }
 
 /* ---------- recurring ---------- */
@@ -428,11 +522,12 @@ function scanSheet(kind = '') {
   const shots = [], pump = kind === 'pump', most = pump ? 1 : MAX_PHOTOS, touch = matchMedia('(pointer:coarse)').matches;
   const f = sheet(pump ? 'Scan a gas pump' : 'Scan a receipt', `<p class="sub">${pump ? 'After fueling, fill the photo with the sale, gallons and price. Tilt to avoid glare.' : 'Lay it flat in good light and get the whole receipt in. For a long one, add photos from top to bottom.'}</p>
     <div class="shots"></div>${touch ? '' : '<p class="sub">You can also drag an image here or paste one.</p>'}
+    ${data.accounts.some(a => !a.archived) ? `<label>Account<select name="account"><option value="">${pump ? 'Use the default' : 'Work it out from the receipt'}</option>${acctOptions()}</select></label>` : ''}
     <div class="pick">${touch ? `<label class="ghost">${icon('camera')} Take photo<input type="file" accept="image/*" capture="environment" hidden></label>` : ''}<label class="ghost">${icon('upload')} Upload image<input type="file" accept="image/*" ${pump ? '' : 'multiple'} hidden></label></div>`, {
     label: 'Scan',
-    save: async () => {
+    save: async fd => {
       if (!shots.length) throw Error('Add a photo first.');
-      const b0 = bid, r = await api('POST', 'receipts', {images: shots.map(c => c.toDataURL('image/jpeg', .85).split(',')[1]), ...(pump ? {kind, taken} : {})});
+      const b0 = bid, r = await api('POST', 'receipts', {images: shots.map(c => c.toDataURL('image/jpeg', .85).split(',')[1]), account_id: fd.get('account') || null, ...(pump ? {kind, taken} : {})});
       $('#sheet').close(); await load();
       if (b0 === bid) toast(pump ? 'Reading the pump' : 'Reading your receipt');
       return true;
@@ -515,7 +610,7 @@ async function openReceipt(id) {
     sheet("Couldn't read receipt", `<p class="err">${esc(x.error)}</p>${S.user.is_admin && /Ollama server any more/.test(x.error) ? '<button type="button" class="ghost" id="fixmodel">Install or change models</button>' : ''}<button type="button" class="ghost" id="byhand">Enter it by hand</button><div class="photos">${photos(x.images)}</div>`, {
     label: 'Try again', done: 'Reading again', save: async () => { await api('POST', `receipts/${id}/scan`, {}); }, del, delLabel: 'Discard', undo: `restore/receipts/${id}`});
     if ($('#fixmodel')) $('#fixmodel').onclick = scanningSheet;
-    $('#byhand').onclick = () => reviewReceipt({...blankReceipt(), status: 'failed', images: x.images, ...(x.kind === 'pump' ? {kind: 'pump', date: x.taken, items: [{k: -1, name: 'Fuel', amount_cents: 0, category_id: null}]} : {})}, id, b0, photos, del);
+    $('#byhand').onclick = () => reviewReceipt({...blankReceipt(), status: 'failed', images: x.images, account_id: x.account_id, ...(x.kind === 'pump' ? {kind: 'pump', date: x.taken, items: [{k: -1, name: 'Fuel', amount_cents: 0, category_id: null}]} : {})}, id, b0, photos, del);
     return;
   }
   reviewReceipt(x, id, b0, photos, del);
@@ -531,6 +626,7 @@ function reviewReceipt(x, id, b0, photos, del) {
     ${x.images ? `<details><summary>Show photo</summary><div class="photos">${photos(x.images)}</div></details>` : ''}
     ${fuel ? `<p class="num">${[fuel.quantity && `${fuel.quantity.toFixed(3)} ${fuel.unit || 'units'}`, fuel.price && `$${fuel.price.toFixed(3)} each`, esc(fuel.grade)].filter(Boolean).join(' · ')}</p>${saved ? '' : fuel.checked === true ? '<p class="sub">✓ The numbers on the pump agree with each other.</p>' : `<p class="warn">⚠ ${fuel.checked === false ? "The sale, quantity and price don't agree. Check the amount against the photo." : fuel.total_read ? "The amount couldn't be confirmed from the other numbers, so check it." : "The sale amount couldn't be read, so this was worked out. Check it."}</p>`}` : ''}
     <div class="half"><label>${pump ? 'Station (optional)' : 'Store'}<input name="merchant" maxlength="60" autocomplete="off" value="${esc(x.merchant)}"></label><label><span>Date${!saved && !x.date_sure ? ' <b class="warn">check</b>' : ''}</span><input type="date" name="date" value="${x.date}"></label></div>
+    ${acctField(x.account_id ?? (x.status === 'saved' ? null : x.status === 'review' ? x.account_id : defaultAcct()))}${!saved && x.last4 && !x.account_id ? `<p class="sub">The receipt shows a card ending in ${esc(x.last4)}.</p>` : ''}
     <p id="unsure" aria-live="polite"></p><div id="lines"></div>
     <button type="button" class="link" id="addline" ${pump ? 'hidden' : ''}>Add an item</button>
     <label class="extra" ${pump && !x.extra_cents ? 'hidden' : ''}><span>Tax, tips and discounts</span><input name="extra" inputmode="decimal" autocomplete="off" value="${x.extra_cents ? (x.extra_cents / 100).toFixed(2) : ''}" placeholder="0.00"></label>
@@ -543,7 +639,7 @@ function reviewReceipt(x, id, b0, photos, del) {
       if (items.some(i => !i.amount_cents)) throw Error('Every item needs an amount, like 12.50.');
       const extra = signed(fd.get('extra'));
       if (Number.isNaN(extra)) throw Error('Enter tax, tips and discounts as a number, like 3.91 or -2.00.');
-      await api(id ? 'PUT' : 'POST', 'receipts/' + (id || 'manual'), {merchant: fd.get('merchant'), date: fd.get('date'), extra_cents: extra, items: items.map(({k, name, amount_cents, category_id}) => ({k, name, amount_cents, category_id}))}, b0);
+      await api(id ? 'PUT' : 'POST', 'receipts/' + (id || 'manual'), {merchant: fd.get('merchant'), date: fd.get('date'), extra_cents: extra, account_id: fd.get('account') || null, items: items.map(({k, name, amount_cents, category_id}) => ({k, name, amount_cents, category_id}))}, b0);
     }});
   $('#sheet').classList.add('wide');
   const signed = v => { v = String(v ?? '').trim(); const neg = /^[-−]/.test(v), c = toCents(v.replace(/^[-−]/, '')); return neg ? -c : c; };
@@ -683,14 +779,15 @@ async function restoreItem(path, b = bid) {
   if (path.startsWith('shared/')) S = await api('GET', 'state');
   if (b === bid) await load();
 }
-const trashCount = () => trash ? trash.items.length + trash.categories.length + trash.budgets.length : 0;
+const trashCount = () => trash ? trash.items.length + trash.categories.length + trash.accounts.length + trash.budgets.length : 0;
 function trashSheet() {
   const when = t => new Date(t * 1000).toLocaleDateString('en-US', {month: 'short', day: 'numeric'});
   const row = (path, name, sub) => `<div class="setrow"><span class="grow"><span class="name">${esc(name)}</span><br><span class="sub">${esc(sub)}</span></span><button type="button" class="mini" data-restore="${path}">Restore</button></div>`;
   const items = trash.budgets.map(b => row(`shared/${b.id}/restore`, b.name, `Shared budget · deleted ${when(b.deleted)}`)).join('') +
     trash.items.map(t => row(`restore/${t.table}/${t.id}`, `${t.table === 'receipts' ? t.merchant : ruleName(t)} · ${exact(t.amount_cents)}`, `${t.table === 'recurring' ? 'Recurring' : t.table === 'receipts' ? 'Receipt' : dayName(t.date)} · deleted ${when(t.deleted)}`)).join('') +
-    trash.categories.map(c => row(`restore/categories/${c.id}`, catName(c.id).name, 'Category')).join('');
-  const f = sheet('Recently deleted', `<p class="sub">Transactions, recurring items, receipts and shared budgets are erased after ${trash.days} days. Categories can always be restored.</p><div class="trash">${items || '<p class="sub">Nothing here.</p>'}</div>`, {
+    trash.categories.map(c => row(`restore/categories/${c.id}`, catName(c.id).name, 'Category')).join('') +
+    trash.accounts.map(a => row(`restore/accounts/${a.id}`, acctName(a.id), 'Payment account')).join('');
+  const f = sheet('Recently deleted', `<p class="sub">Transactions, recurring items, receipts and shared budgets are erased after ${trash.days} days. Categories and payment accounts can always be restored.</p><div class="trash">${items || '<p class="sub">Nothing here.</p>'}</div>`, {
     del: trash.items.length ? (async () => { await api('DELETE', 'trash'); }) : null, delLabel: 'Erase deleted items now', doneDel: 'Erased'});
   $$('[data-restore]', f).forEach(b => b.onclick = async () => {
     b.disabled = true;
@@ -725,11 +822,12 @@ function settings() {
       ${b ? meter(a, b).replace(' near', '') : ''}<p class="sub">${status}</p></section>
     <section class="card list"><div class="chead"><h2>Categories</h2><button class="link" data-act="newcat">Add category</button></div>
       ${live.filter(c => !c.parent).map(c => catRow(c) + live.filter(k => k.parent === c.id).map(k => catRow(k, true)).join('')).join('') || '<p class="empty">No categories yet.</p>'}</section>
+    ${accountsCard()}
     ${recurringCard()}
     <section class="card pad"><div class="setrow"><div><h2>Recently deleted</h2><p class="sub">${trash ? (trashCount() ? `${trashCount()} item${trashCount() === 1 ? '' : 's'} you can restore` : 'Nothing to restore') : ''}</p></div><button class="ghost" data-act="trash" ${trashCount() ? '' : 'disabled'}>View</button></div></section>
   </div><div class="stack">
     <section class="card pad"><h2>Appearance</h2><div class="seg" role="radiogroup" aria-label="Theme">${['light', 'dark', 'system'].map(t => `<label><input type="radio" name="theme" value="${t}" ${t === th ? 'checked' : ''}><span>${t[0].toUpperCase() + t.slice(1)}</span></label>`).join('')}</div></section>
-    <section class="card pad"><div><h2>Account</h2><p class="sub">${S.user.is_admin ? 'Administrator' : ''}</p></div>
+    <section class="card pad"><div><h2>Your profile</h2><p class="sub">${S.user.is_admin ? 'Administrator' : ''}</p></div>
       <div class="setrow"><span>Name</span><span><b>${esc(S.user.name)}</b><button class="mini" data-act="name">Change</button></span></div><div class="setrow"><span>Username</span><span class="sub">${esc(S.user.username)}</span></div>
       <div class="setrow"><span>Data encryption</span><b>${S.user.encrypted ? 'On' : 'Off'}</b></div><p class="sub">${S.user.encrypted ? 'Only your password or recovery code can unlock your data.' : 'Anyone with the database file can read your data. The administrator can reset your password.'}</p>
       <button class="ghost" data-act="encryption">Turn ${S.user.encrypted ? 'off' : 'on'} encryption</button><button class="ghost" data-act="password">Change password</button>${S.user.encrypted ? '<button class="ghost" data-act="recovery">New recovery code</button>' : ''}<button class="ghost" data-act="signout">Sign out</button></section>
@@ -779,6 +877,7 @@ function txSheet(t, rule, repeat = '') {
     <div class="seg"><label><input type="radio" name="kind" value="expense" ${on('expense')}><span>Expense</span></label><label><input type="radio" name="kind" value="income" ${on('income')}><span>Income</span></label></div>
     <input class="big" name="amount" inputmode="decimal" autocomplete="off" placeholder="$0.00" aria-label="Amount" value="${x ? plain(x.amount_cents) : ''}" ${x ? '' : 'autofocus'}>
     <label id="catf">Category<select name="cat"><option value="">Choose…</option>${catOptions(x?.category_id, c => !c.archived || c.id === x?.category_id)}</select></label>
+    ${acctField(x ? x.account_id : defaultAcct())}
     <label>Note (optional)<input name="note" maxlength="120" autocomplete="off" value="${esc(x?.note)}"></label>
     <div class="half"><label><span id="datel">Date</span><input type="date" name="date" value="${x?.date ?? (month === thisMonth() ? today() : month + '-01')}"></label>
     ${t ? '' : `<label>Repeats<select name="freq">${rule ? '' : '<option value="">Never</option>'}${Object.entries(FREQS).map(([k, v]) => `<option value="${k}" ${k === freq ? 'selected' : ''}>${v}</option>`).join('')}</select></label>`}</div>
@@ -788,7 +887,7 @@ function txSheet(t, rule, repeat = '') {
       const amount_cents = toCents(fd.get('amount')), kind = fd.get('kind'), freq = fd.get('freq');
       if (!amount_cents) throw Error('Enter an amount, like 12.50.');
       if (kind === 'expense' && !fd.get('cat')) throw Error('Choose a category.');
-      const body = {kind, amount_cents, category_id: kind === 'expense' ? fd.get('cat') : null, note: fd.get('note'), date: fd.get('date')};
+      const body = {kind, amount_cents, category_id: kind === 'expense' ? fd.get('cat') : null, note: fd.get('note'), date: fd.get('date'), account_id: fd.get('account') || null};
       if (rule || freq) await api(rule ? 'PUT' : 'POST', 'recurring' + (rule ? '/' + rule.id : ''), {...body, freq, end: fd.get('end'), paused: fd.has('paused')});
       else await api(t ? 'PUT' : 'POST', 'transactions' + (t ? '/' + t.id : ''), body);
     },
@@ -802,6 +901,12 @@ function txSheet(t, rule, repeat = '') {
   if ($('#pump')) $('#pump').onclick = () => scanSheet('pump');
   if ($('#manual')) $('#manual').onclick = manualReceipt;
   $$('[name=kind],[name=freq]', f).forEach(e => e.addEventListener('change', sync)); sync();
+}
+// Rows can come from any month, so get the full entry if it isn't loaded.
+async function openTx(id) {
+  let t = data.transactions.find(t => t.id === id) ?? found.find(t => t.id === id);
+  if (!t) try { t = await api('GET', 'transactions/' + id); } catch (e) { return toast(e.message); }
+  txSheet(t);
 }
 function catSheet(c, parent = c?.parent ?? null) {
   const p = parent && data.categories.find(x => x.id === parent);
@@ -910,10 +1015,14 @@ const removePerson = id => {
 $('#app').addEventListener('click', async e => {
   const b = e.target.closest('button'); if (!b || !S?.user) return;
   const D = b.dataset;
-  if (D.tab) { tab = D.tab; history.replaceState(null, '', '#' + tab); render(); scrollTo(0, 0); if (tab === 'trends') loadTrends(); if (tab === 'settings') { loadPeople(); loadTrash(); if (S.user.is_admin) api('GET', 'backup').then(b => { S.backup = b; if (tab === 'settings') render(); }, () => {}); } }
+  if (D.tab) { tab = D.tab; history.replaceState(null, '', '#' + tab); render(); scrollTo(0, 0); if (tab === 'trends') loadStats(); if (tab === 'settings') { loadPeople(); loadTrash(); if (S.user.is_admin) api('GET', 'backup').then(b => { S.backup = b; if (tab === 'settings') render(); }, () => {}); } }
   else if (D.shift) { const [y, m] = month.split('-'); month = iso(new Date(y, m - 1 + +D.shift, 1)).slice(0, 7); load(); }
-  else if (D.tx) txSheet(data.transactions.find(t => t.id === D.tx) ?? found.find(t => t.id === D.tx));
+  else if (D.tx) openTx(D.tx);
   else if (D.receipt) openReceipt(D.receipt);
+  else if (D.account) accountSheet(acct(D.account));
+  else if (D.stat) { statView = D.stat; stats = null; render(); loadStats(); }
+  else if (D.byaccount) { SF.account = D.byaccount; statView = 'purchases'; stats = null; render(); loadStats(); scrollTo(0, 0); }
+  else if (D.bycat) { SF.cat = SF.cat === D.bycat ? '' : D.bycat; loadStats(); }
   else if (D.rule) txSheet(null, data.recurring.find(x => x.id === D.rule));
   else if (D.trend) { trendCat = trendCat === D.trend ? '' : D.trend; render(); scrollTo(0, 0); }
   else if (D.cat) catSheet(data.categories.find(c => c.id === D.cat));
@@ -922,7 +1031,7 @@ $('#app').addEventListener('click', async e => {
   else if (D.reset) resetPerson(D.reset);
   else if (D.person) removePerson(D.person);
   else if (D.invite) { try { await api('DELETE', 'invites/' + D.invite); loadPeople(); } catch (x) { toast(x.message); } }
-  else if (D.act) ({add: () => data && txSheet(), scan: () => scanSheet(), memory: memorySheet, scanning: scanningSheet, newrule: () => txSheet(null, null, 'monthly'), trash: () => trash && trashSheet(),
+  else if (D.act) ({add: () => data && txSheet(), scan: () => scanSheet(), memory: memorySheet, scanning: scanningSheet, newaccount: () => accountSheet(), newrule: () => txSheet(null, null, 'monthly'), trash: () => trash && trashSheet(),
     filters: () => { filtersOpen = !filtersOpen; $('.filters').hidden = !filtersOpen; b.setAttribute('aria-expanded', filtersOpen); },
     clearfilters: () => { F = {...NOFILTER}; render(); }, newcat: () => catSheet(), retry: load, signout: signOut, password: passwordSheet, backup: backupNow, name: nameSheet, recovery: recoverySheet, invite, newshared: newShared, join: joinShared, https: httpsSheet, encryption: encryptionSheet,
     theme: () => { setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'); render(); }})[D.act]?.();
@@ -931,6 +1040,7 @@ $('#app').addEventListener('change', e => {
   if (e.target.name === 'theme') setTheme(e.target.value);
   if (e.target.matches('.switch')) openBudget(e.target.value);
   if (e.target.name === 'trendcat') { trendCat = e.target.value; render(); }
+  if (e.target.dataset.sf) { SF[e.target.dataset.sf] = e.target.value; $$('.sfcustom').forEach(x => x.hidden = SF.period !== 'custom'); loadStats(); }
   if (e.target.name === 'trendn') { trendN = +e.target.value; loadTrends(); }
 });
 $('#app').addEventListener('input', e => {

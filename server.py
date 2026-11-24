@@ -44,7 +44,7 @@ HOSTS = set(os.environ.get("LEDGER_HOSTS", "localhost,ledger,ledger.local,ledger
 HTTPS_PORT = os.environ.get("LEDGER_HTTPS_PORT", "443")
 PROXY_IP = os.environ.get("LEDGER_PROXY_IP", "")  # an outer reverse proxy, if any
 HOSTS |= {h for h in re.split(r"[ ,]+", os.environ.get("LEDGER_DOMAIN", "").lower()) if h}
-VERSION, BUILD = "0.3", 14  # bump BUILD for every build handed over for review
+VERSION, BUILD = "0.3", 15  # bump BUILD for every build handed over for review
 SESSION_DAYS = 30
 INVITE_DAYS = 7
 TRASH_DAYS = 30
@@ -139,8 +139,14 @@ def m6(c):
         c.execute(f"CREATE INDEX {t}_budget ON {t}(budget_id)")
 
 
+def m7(c):
+    c.execute("""CREATE TABLE accounts(id TEXT PRIMARY KEY, budget_id TEXT NOT NULL REFERENCES budgets(id) ON DELETE CASCADE,
+                 data BLOB NOT NULL)""")
+    c.execute("CREATE INDEX accounts_budget ON accounts(budget_id)")
+
+
 # Append new migrations; never edit one that has been deployed.
-MIGRATIONS = [m1, m2, m3, m4, m5, m6]
+MIGRATIONS = [m1, m2, m3, m4, m5, m6, m7]
 
 
 def init_db():
@@ -673,7 +679,7 @@ def aad(table, u, id_):
     return f"{table}:{u['id']}:{id_}"
 
 
-NO_TRASH = ("categories", "memory")
+NO_TRASH = ("categories", "memory", "accounts")
 
 
 def get_row(c, u, table, id_, deleted=False):
@@ -761,7 +767,58 @@ def add_cat(c, u, b, today):
     return put_cat(c, u, {**x, "limits": {this: x["limits"][ALWAYS]}, "created_m": this})  # past months didn't have it
 
 
-def parse_tx(c, u, b, current=None):
+# ---------- payment accounts ----------
+ACCOUNT_TYPES = ("credit", "debit", "bank", "cash", "other")
+
+
+def parse_account(b):
+    kind, digits = b.get("type"), b.get("last4") or ""
+    if kind not in ACCOUNT_TYPES:
+        raise Bad("Choose what kind of account it is.")
+    if not isinstance(digits, str) or not re.fullmatch(r"(\d{4})?", digits):
+        raise Bad("Enter just the last 4 digits, or leave them out.")
+    return {"name": text(b.get("name"), 40, True), "type": kind, "last4": digits, "default": b.get("default") is True}
+
+
+def put_account(c, bd, x, id_=None):
+    blob_id = id_ or new_id()
+    blob = seal_json(bd["dek"], {k: v for k, v in x.items() if k != "id"}, aad("accounts", bd, blob_id))
+    if id_:
+        c.execute("UPDATE accounts SET data=? WHERE id=?", (blob, id_))
+    else:
+        c.execute("INSERT INTO accounts VALUES(?,?,?)", (blob_id, bd["id"], blob))
+    return blob_id
+
+
+def save_account(c, bd, x, id_=None):
+    if x["default"]:  # only one
+        for y in list_rows(c, bd, "accounts"):
+            if y["default"] and y["id"] != id_:
+                put_account(c, bd, {**y, "default": False}, y["id"])
+    return put_account(c, bd, x, id_)
+
+
+def parse_account_id(c, bd, b, current=None):
+    v = b.get("account_id")
+    if v in (None, ""):
+        return None
+    try:
+        x = get_row(c, bd, "accounts", v if isinstance(v, str) else "")
+    except Bad:
+        raise Bad("Choose an account from the list.")
+    if x["archived"] and v != current:
+        raise Bad("Choose an account from the list.")
+    return v
+
+
+def match_account(c, bd, digits):
+    """The account a scanned receipt belongs to: by card digits if it shows any, else the default."""
+    live = [x for x in list_rows(c, bd, "accounts") if not x["archived"]]
+    found = [x["id"] for x in live if (x["last4"] == digits if digits else x["default"])]
+    return found[0] if len(found) == 1 else None
+
+
+def parse_tx(c, u, b, current=None, account=None):
     kind = b.get("kind")
     if kind not in ("expense", "income"):
         raise Bad("Choose expense or income.")
@@ -779,7 +836,7 @@ def parse_tx(c, u, b, current=None):
         if row["archived"] and cat != current:
             raise Bad("Choose a category.")
     return {"date": date, "kind": kind, "amount_cents": cents(b.get("amount_cents"), 1),
-            "category_id": cat, "note": text(b.get("note"), 120)}
+            "category_id": cat, "note": text(b.get("note"), 120), "account_id": parse_account_id(c, u, b, account)}
 
 
 def local_today(q):
@@ -826,7 +883,7 @@ def put_rule(c, bd, rule, id_=None):
 
 
 def parse_rule(c, bd, b, today, old=None):
-    t = parse_tx(c, bd, b, old and old["category_id"])
+    t = parse_tx(c, bd, b, old and old["category_id"], old and old.get("account_id"))
     if b.get("freq") not in FREQ:
         raise Bad("Choose how often it repeats.")
     d = dt.date.fromisoformat(t["date"])
@@ -863,14 +920,100 @@ def run_recurring(c, bd, today):
                     break
                 # A fixed id per date means two people opening the budget at once can't add it twice.
                 tid = hashlib.sha256(f"{id_}:{d}".encode()).hexdigest()[:16]
-                t = {"date": d, **{k: rule[k] for k in ("kind", "amount_cents", "category_id", "note", "by", "by_id")}, "recurring": id_}
+                t = {"date": d, **{k: rule[k] for k in ("kind", "amount_cents", "category_id", "note", "by", "by_id")}, "account_id": rule.get("account_id"), "recurring": id_}
                 c.execute("INSERT OR IGNORE INTO transactions(id,budget_id,month,data) VALUES(?,?,?,?)",
                           (tid, bd["id"], d[:7], seal_json(bd["dek"], t, aad("transactions", bd, tid))))
                 rule["last"] = d
             put_rule(c, bd, rule, id_)
 
 
-# ---------- search and trends ----------
+# ---------- search and statistics ----------
+def in_account(t, want):
+    return not want or (t.get("account_id") or "none") == want
+
+
+def statistics(c, bd, q, today):
+    """Detailed figures for a period. A receipt split between categories is one purchase."""
+    def day(k):
+        try:
+            return dt.date.fromisoformat(q.get(k, ""))
+        except ValueError:
+            return None
+    start, end = day("from"), day("to") or today
+    cats = {x["id"]: x for x in list_rows(c, bd, "categories")}
+    top = lambda t: (cats.get(t["category_id"]) or {}).get("parent") or t["category_id"]
+    acct, cat = q.get("account"), q.get("cat")
+    if start and start > end:
+        raise Bad("The start date is after the end date.")
+    before = start - (end - start) - dt.timedelta(days=1) if start and start.year > 1 and (end - start).days < 36500 and start.toordinal() > (end - start).days + 2 else None
+    where, args = " AND month<=?", [end.isoformat()[:7]]
+    if before:
+        where, args = where + " AND month>=?", args + [before.isoformat()[:7]]
+    rows = [t for t in list_rows(c, bd, "transactions", where, args)
+            if t["date"] <= end.isoformat() and (not cat or cat in (t["category_id"], top(t)))]
+    now = [t for t in rows if not start or t["date"] >= start.isoformat()]
+    spent_all = [t for t in now if t["kind"] == "expense"]
+    spent = [t for t in spent_all if in_account(t, acct)]
+    prev = [t for t in rows if before and before.isoformat() <= t["date"] < start.isoformat() and t["kind"] == "expense" and in_account(t, acct)]
+    total = sum(t["amount_cents"] for t in spent)
+
+    purchases = {}
+    for t in spent:
+        p = purchases.setdefault(t.get("receipt") or t["id"], {"id": t["id"], "receipt": t.get("receipt"), "date": t["date"], "note": t["note"],
+                                                               "category_id": t["category_id"], "amount_cents": 0, "account_id": t.get("account_id")})
+        p["amount_cents"] += t["amount_cents"]
+    purchases = list(purchases.values())
+
+    def group(items, key, label=lambda t: None):
+        out = {}
+        for t in items:
+            k = key(t)
+            if k is not None:
+                g = out.setdefault(k, {"key": k, "total": 0, "count": 0, "last": "", "label": None})
+                g["total"] += t["amount_cents"]
+                g["count"] += 1
+                if t["date"] >= g["last"]:
+                    g["last"], g["label"] = t["date"], label(t)
+        return sorted(out.values(), key=lambda g: -g["total"])
+
+    lines = [{**i, "date": t["date"], "key": receipts.norm(i["name"])} for t in spent if not t.get("fuel") for i in t.get("items", ())]
+    items = group([x for x in lines if x["key"]], lambda x: x["key"], lambda x: (x["name"], x["amount_cents"]))
+    fuel = [t for t in spent if (t.get("fuel") or {}).get("quantity")]
+    # Count days from the first month with any entries, so a long period isn't diluted by time before you started.
+    oldest = c.execute("SELECT min(month) FROM transactions WHERE budget_id=? AND deleted IS NULL", (bd["id"],)).fetchone()[0]
+    begin = max(start or dt.date.min, dt.date.fromisoformat((oldest or end.isoformat()[:7]) + "-01"))
+    days = (end - begin).days + 1
+    weekday = [0] * 7
+    for p in purchases:
+        weekday[dt.date.fromisoformat(p["date"]).weekday()] += p["amount_cents"]
+
+    accounts = {}
+    for t in now:
+        a = accounts.setdefault(t.get("account_id") or "none", {"spent": 0, "income": 0, "buys": set(), "cats": {}, "months": {}, "last": ""})
+        if t["kind"] == "income":
+            a["income"] += t["amount_cents"]
+            continue
+        a["spent"] += t["amount_cents"]
+        a["buys"].add(t.get("receipt") or t["id"])
+        a["cats"][top(t)] = a["cats"].get(top(t), 0) + t["amount_cents"]
+        a["months"][t["date"][:7]] = a["months"].get(t["date"][:7], 0) + t["amount_cents"]
+        a["last"] = max(a["last"], t["date"])
+    return {
+        "total": total, "count": len(purchases), "days": max(days, 1),
+        "previous": sum(t["amount_cents"] for t in prev) if before else None,
+        "largest": sorted(purchases, key=lambda p: -p["amount_cents"])[:5],
+        "categories": group(spent, top),
+        "stores": group(purchases, lambda p: receipts.norm_store(p["note"]) or None, lambda p: p["note"])[:25],
+        "store_count": len({receipts.norm_store(p["note"]) for p in purchases} - {""}),
+        "items": [{**g, "label": g["label"][0], "price": g["label"][1]} for g in items[:25]], "item_count": len(items),
+        "weekday": weekday,
+        "fuel": {u: {"total": sum(t["amount_cents"] for t in f), "quantity": round(sum(t["fuel"]["quantity"] for t in f), 3), "count": len(f)}
+                 for u in ("gallons", "liters") for f in [[t for t in fuel if t["fuel"]["unit"] == u]] if f},
+        "accounts": sorted(({"id": k, "spent": a["spent"], "income": a["income"], "count": len(a["buys"]), "last": a["last"], "months": a["months"],
+                             "top": max(a["cats"], key=a["cats"].get) if a["cats"] else None} for k, a in accounts.items()), key=lambda a: -a["spent"]),
+        "all_spent": sum(t["amount_cents"] for t in spent_all)}
+
+
 def search(c, bd, q):
     def number(k):
         v = q.get(k, "")
@@ -880,7 +1023,7 @@ def search(c, bd, q):
         v = q.get(k, "")
         return v if re.fullmatch(r"\d{4}-\d\d-\d\d", v) else ""
     cats = {x["id"]: x for x in list_rows(c, bd, "categories")}
-    words, kind, cat, who = q.get("q", "").casefold().split(), q.get("kind"), q.get("cat"), q.get("who")
+    words, kind, cat, who, acct = q.get("q", "").casefold().split(), q.get("kind"), q.get("cat"), q.get("who"), q.get("account")
     lo, hi, start, end = number("min"), number("max"), day("from"), day("to")
     where, args = "", []
     if start:
@@ -893,7 +1036,7 @@ def search(c, bd, q):
         parent = cats.get(x.get("parent")) or {}
         hay = " ".join((t["note"], *(i["name"] for i in t.get("items", ())), x.get("name", ""), parent.get("name", ""), "income" if t["kind"] == "income" else "",
                         f"{t['amount_cents'] / 100:.2f}")).casefold()
-        if (all(w in hay for w in words) and (not kind or t["kind"] == kind) and (not who or t.get("by_id") == who)
+        if (all(w in hay for w in words) and (not kind or t["kind"] == kind) and (not who or t.get("by_id") == who) and in_account(t, acct)
                 and (not cat or cat in (t["category_id"], x.get("parent"))) and (lo is None or t["amount_cents"] >= lo)
                 and (hi is None or t["amount_cents"] <= hi) and (not start or t["date"] >= start) and (not end or t["date"] <= end)):
             found.append(t)
@@ -978,7 +1121,7 @@ def progress_out(id_, times):
 
 def about_of(x):
     """What a receipt keeps when it's read again."""
-    return {k: x[k] for k in ("by", "by_id", "kind", "taken") if k in x}
+    return {k: x[k] for k in ("by", "by_id", "kind", "taken", "account_id") if k in x}
 
 
 def scan_job(bd, id_, config, today, about):
@@ -1001,6 +1144,8 @@ def scan_job(bd, id_, config, today, about):
                         receipts.categorize(config["url"], config["text_model"] or config["model"], data, cats, memory, progress, config.get("check_model", ""))
                     except receipts.ScanError as e:
                         data["note"] = f"Categories couldn't be suggested this time. {e}"
+                if not about.get("account_id"):
+                    data["account_id"] = match_account(c, bd, data.get("last4", ""))
                 with SCAN_LOCK:
                     p = SCANNING[id_]
                     p["took"][p["stage"]] = time.monotonic() - p["since"]
@@ -1105,7 +1250,8 @@ def save_receipt(c, bd, u, id_, b):
             remember(c, bd, store, x["name"], x["category_id"])
     for k, x in enumerate(items):
         x["k"] = k
-    by = {"by": old["by"], "by_id": old["by_id"]}
+    account = parse_account_id(c, bd, b, old.get("account_id"))
+    by = {"by": old["by"], "by_id": old["by_id"], "account_id": account}
     pump = {k: old[k] for k in ("kind", "fuel") if k in old}
     for t in old.get("tx", ()):
         c.execute("DELETE FROM transactions WHERE id=? AND budget_id=?", (t, bd["id"]))
@@ -1130,6 +1276,8 @@ def route_receipts(h, c, u, bd, method, path, b, today):
         except receipts.ScanError as e:
             raise Bad(str(e))
         about = {"by": u["name"], "by_id": u["id"]}
+        if parse_account_id(c, bd, b):
+            about["account_id"] = b["account_id"]
         if b.get("kind") == "pump":
             try:
                 taken = dt.date.fromisoformat(b.get("taken") or "")
@@ -1389,10 +1537,12 @@ def route(h, c, method, path, q, b):
         with writing(c):
             c.execute("DELETE FROM memory WHERE id=? AND budget_id=?", (m[1], bd["id"]))
         return {"ok": True}
-    if key in (("GET", "/api/month"), ("GET", "/api/search"), ("GET", "/api/trends")):
+    if key in (("GET", "/api/month"), ("GET", "/api/search"), ("GET", "/api/trends"), ("GET", "/api/statistics")):
         run_recurring(c, bd, today)
     if key == ("GET", "/api/search"):
         return search(c, bd, q)
+    if key == ("GET", "/api/statistics"):
+        return statistics(c, bd, q, today)
     if key == ("GET", "/api/trends"):
         return trends(c, bd, q, today)
     if key == ("GET", "/api/month"):
@@ -1401,7 +1551,7 @@ def route(h, c, method, path, q, b):
             raise Bad("Invalid month.")
         txs = list_rows(c, bd, "transactions", "AND month=?", (m,))
         return {"settings": settings_out(bd["settings"], m, today), "categories": [cat_out(x, m, today) for x in list_rows(c, bd, "categories")],
-                "receipts": pending_receipts(c, bd),
+                "receipts": pending_receipts(c, bd), "accounts": list_rows(c, bd, "accounts"),
                 "recurring": [{**x, "next": next_date(x)} for x in list_rows(c, bd, "recurring")],
                 "transactions": sorted(txs[::-1], key=lambda t: t["date"], reverse=True)}
     if key == ("PUT", "/api/settings"):
@@ -1432,6 +1582,9 @@ def route(h, c, method, path, q, b):
         with writing(c):
             return {"id": add_cat(c, bd, b, today)}
 
+    if key == ("POST", "/api/accounts"):
+        with writing(c):
+            return {"id": save_account(c, bd, {**parse_account(b), "archived": False})}
     if key == ("POST", "/api/recurring"):
         with writing(c):
             rule = {**parse_rule(c, bd, b, today), "last": "", "by": u["name"], "by_id": u["id"]}
@@ -1446,14 +1599,15 @@ def route(h, c, method, path, q, b):
             gone.append({"id": x["id"], "table": "receipts", "deleted": x["deleted"], "merchant": v.get("merchant") or "Receipt",
                          "amount_cents": sum(i["amount_cents"] for i in v.get("items", ())) + v.get("extra_cents", 0)})
         return {"items": sorted(gone, key=lambda t: -t["deleted"])[:200], "days": TRASH_DAYS, "budgets": deleted_budgets(c, u),
-                "categories": [x for x in list_rows(c, bd, "categories") if x["archived"]]}
+                "categories": [x for x in list_rows(c, bd, "categories") if x["archived"]],
+                "accounts": [x for x in list_rows(c, bd, "accounts") if x["archived"]]}
     if key == ("DELETE", "/api/trash"):
         with writing(c):
             for table in ("transactions", "recurring", "receipts"):
                 c.execute(f"DELETE FROM {table} WHERE budget_id=? AND deleted IS NOT NULL", (bd["id"],))
         return {"ok": True}
 
-    m = re.fullmatch(r"/api/restore/(transactions|categories|recurring|receipts)/([0-9a-f]{16})", path)
+    m = re.fullmatch(r"/api/restore/(transactions|categories|recurring|receipts|accounts)/([0-9a-f]{16})", path)
     if m and method == "POST":
         table, id_ = m.groups()
         with writing(c):
@@ -1463,7 +1617,9 @@ def route(h, c, method, path, q, b):
             if table == "receipts":
                 for t in old.get("tx", ()):
                     c.execute("UPDATE transactions SET deleted=NULL WHERE id=? AND budget_id=?", (t, bd["id"]))
-            if table != "categories":
+            if table == "accounts":
+                put_account(c, bd, {**old, "archived": False, "default": False}, id_)
+            elif table != "categories":
                 c.execute(f"UPDATE {table} SET deleted=NULL WHERE id=?", (id_,))
                 if table == "recurring":  # don't backfill the time it was deleted
                     skip_missed(c, bd, old, id_, today)
@@ -1474,17 +1630,22 @@ def route(h, c, method, path, q, b):
                         put_cat(c, bd, {**x, "archived": False}, x["id"])
         return {"ok": True}
 
-    m = re.fullmatch(r"/api/(transactions|categories|recurring)/([0-9a-f]{16})", path)
+    m = re.fullmatch(r"/api/(transactions|categories|recurring|accounts)/([0-9a-f]{16})", path)
+    if m and method == "GET" and m[1] == "transactions":
+        return {"id": m[2], **get_row(c, bd, "transactions", m[2])}
     if m and method in ("PUT", "DELETE"):
         table, id_ = m.groups()
         with writing(c):
             old = get_row(c, bd, table, id_)
             if table == "transactions" and old.get("receipt"):
                 raise Bad("This is part of a receipt. Change the receipt instead.")
-            if method == "DELETE" and table != "categories":
+            if table == "accounts":  # archived, so past purchases keep their account
+                x = {**old, "archived": True, "default": False} if method == "DELETE" else {**parse_account(b), "archived": old["archived"]}
+                save_account(c, bd, x, id_)
+            elif method == "DELETE" and table != "categories":
                 c.execute(f"UPDATE {table} SET deleted=? WHERE id=?", (int(time.time()), id_))
             elif table == "transactions":
-                t = {**old, **parse_tx(c, bd, b, old["category_id"])}
+                t = {**old, **parse_tx(c, bd, b, old["category_id"], old.get("account_id"))}
                 c.execute("UPDATE transactions SET month=?,data=? WHERE id=?",
                           (t["date"][:7], seal_json(bd["dek"], t, aad(table, bd, id_)), id_))
             elif table == "recurring":

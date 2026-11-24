@@ -2,7 +2,11 @@
 
 Newest first. Every build is a git tag; "released" means it went to production.
 
-## v0.3 (build 14, in progress)
+## v0.3 (build 15)
+- Payment accounts: track which card, bank account or cash each purchase used. Scanned receipts can file themselves by a card's last 4 digits.
+- Statistics: purchases by category, store, item and day, with comparisons, and spending on each account.
+
+## v0.3 (build 14)
 - Install models on your Ollama server from Settings, with progress.
 - Upload an image of a receipt or pump, or drag and paste one on a computer.
 

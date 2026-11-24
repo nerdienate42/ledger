@@ -232,6 +232,8 @@ class Budgets(Base):
         cat = self.category(u)
         tx = self.spend(u, cat)
         self.assertEqual(self.admin.month()[1]["transactions"], [])
+        self.status(self.admin("GET", "transactions/" + tx), 404)
+        self.assertEqual(self.status(u("GET", "transactions/" + tx), 200)["note"], "lunch")
         self.status(self.admin("DELETE", "transactions/" + tx), 404)
         self.status(self.admin("PUT", "categories/" + cat, {"name": "x", "limit_cents": 0}), 404)
         self.status(self.admin("POST", "transactions", {"kind": "expense", "amount_cents": 1, "category_id": cat, "date": "2026-11-01"}), 400)
@@ -760,6 +762,27 @@ class Receipts(Base):
         self.assertEqual(u.month()[1]["receipts"], [])
         self.assertEqual(u.raw("GET", f"/api/receipts/{id_}/image/0")[0].status, 200)  # kept for a while
 
+    def test_accounts_on_receipts(self):
+        u = self.user("pia")
+        visa = self.status(u("POST", "accounts", {"name": "Visa", "type": "credit", "last4": "4242"}), 200)["id"]
+        cash = self.status(u("POST", "accounts", {"name": "Cash", "type": "cash", "default": True}), 200)["id"]
+        for shown, want in (("VISA ****4242", visa), ("XXXX-XXXX-XXXX-4242", visa), ("9999", None), ("", cash), (5, cash)):
+            FakeOllama.reply["read"] = lambda b: {**self.RECEIPT, "card_last4": shown}
+            id_, x = self.scan(u)
+            self.assertEqual(x["account_id"], want, shown)
+            self.status(u("DELETE", "receipts/" + id_), 200)
+        # chosen up front beats what's printed, and stays through a retry
+        id_ = self.status(u("POST", "receipts", {"images": [self.JPEG], "account_id": visa}), 200)["id"]
+        self.assertEqual(self.ready(u, id_)["account_id"], visa)
+        self.status(u("POST", f"receipts/{id_}/scan"), 200)
+        x = self.ready(u, id_)
+        self.assertEqual(x["account_id"], visa)
+        self.status(u("POST", "receipts", {"images": [self.JPEG], "account_id": "0" * 16}), 400)
+        body = {**self.body(x, u.food, u.home, u.home), "account_id": cash}
+        self.status(u("PUT", "receipts/" + id_, body), 200)
+        got = u("GET", "search?account=" + cash)[1]["transactions"]
+        self.assertEqual((len(got), u("GET", "receipts/" + id_)[1]["account_id"]), (2, cash))
+
     def test_memory(self):
         u = self.user("cy")
         id_, x = self.scan(u)
@@ -1088,6 +1111,92 @@ class Receipts(Base):
         self.assertEqual(m.recall(mem, "Mart", "Whole milks"), ("f", False))  # close, so only a suggestion
         self.assertEqual(m.recall(mem, "Mart", "Batteries"), (None, False))
         self.assertEqual(m.clean_url("192.168.1.50"), "http://192.168.1.50:11434")
+
+
+class PaymentAccounts(Base):
+    def account(self, u, name="Visa", **kw):
+        return self.status(u("POST", "accounts", {"name": name, "type": "credit", "last4": "1111", **kw}), 200)["id"]
+
+    def live(self, u):
+        return {a["id"]: a for a in u.month()[1]["accounts"] if not a["archived"]}
+
+    def test_managing(self):
+        u = self.register("amy")
+        for bad in ({"type": "x"}, {"last4": "12"}, {"last4": "12345"}, {"last4": 1111}, {"name": " "}):
+            self.status(u("POST", "accounts", {"name": "A", "type": "credit", "last4": "", **bad}), 400)
+        a, b = self.account(u, default=True), self.account(u, "Cash", type="cash", last4="", default=True)
+        self.assertEqual({x["name"]: x["default"] for x in self.live(u).values()}, {"Visa": False, "Cash": True})  # one default
+        self.status(u("PUT", "accounts/" + a, {"name": "Visa Gold", "type": "credit", "last4": "2222", "default": False}), 200)
+        self.assertEqual(self.live(u)[a]["last4"], "2222")
+        self.status(self.admin("PUT", "accounts/" + a, {"name": "x", "type": "cash"}), 404)
+        self.status(self.admin("DELETE", "accounts/" + a), 404)
+        cat = self.category(u)
+        tx = self.spend(u, cat, account_id=a)
+        self.status(u("DELETE", "accounts/" + a), 200)
+        self.assertNotIn(a, self.live(u))
+        body = {"kind": "expense", "amount_cents": 5, "category_id": cat, "date": "2026-11-01", "account_id": a}
+        self.status(u("POST", "transactions", body), 400)  # not for new ones
+        self.status(u("PUT", "transactions/" + tx, body), 200)  # but the old one can keep it
+        self.assertEqual([x["id"] for x in u("GET", "trash")[1]["accounts"]], [a])
+        self.status(u("POST", "restore/accounts/" + a), 200)
+        self.assertIn(a, self.live(u))
+        self.status(self.admin("POST", "transactions", {**body, "category_id": self.category(self.admin)}), 400)  # someone else's account
+
+    def test_transactions_recurring_and_search(self):
+        u, today = self.register("bud"), dt.date.today().isoformat()
+        cat, a = self.category(u), self.account(u)
+        self.spend(u, cat, account_id=a, note="card")
+        self.spend(u, cat, note="none")
+        self.status(u("POST", "transactions", {"kind": "income", "amount_cents": 9, "date": today, "account_id": a, "note": "pay"}), 200)
+        self.status(u("POST", "recurring", {"kind": "expense", "amount_cents": 7, "category_id": cat, "note": "auto", "date": today, "freq": "monthly", "account_id": a}), 200)
+        find = lambda q: {t["note"] for t in u("GET", "search?" + q)[1]["transactions"]}
+        self.assertEqual(find("account=" + a), {"card", "pay", "auto"})
+        self.assertEqual(find("account=none"), {"none"})
+
+
+class Statistics(Base):
+    def test_figures(self):
+        u = self.register("cal")
+        food = self.category(u, name="Food")
+        fruit, home = self.category(u, name="Fruit", parent=food), self.category(u, name="Home")
+        visa = self.status(u("POST", "accounts", {"name": "Visa", "type": "credit"}), 200)["id"]
+        self.spend(u, food, amount_cents=1000, date="2026-03-02", note="Mart #12", account_id=visa)  # a Monday
+        self.spend(u, fruit, amount_cents=500, date="2026-03-03", note="MART 34")
+        self.spend(u, home, amount_cents=250, date="2026-02-10", note="Old")
+        self.status(u("POST", "transactions", {"kind": "income", "amount_cents": 9000, "date": "2026-03-05", "note": "Pay", "account_id": visa}), 200)
+        self.status(u("POST", "receipts/manual", {"merchant": "Mart", "date": "2026-03-31", "extra_cents": 100, "account_id": visa, "items": [
+            {"k": -1, "name": "Milk", "amount_cents": 300, "category_id": food}, {"k": -1, "name": "MILK", "amount_cents": 350, "category_id": food},
+            {"k": -1, "name": "Soap", "amount_cents": 350, "category_id": home}]}), 200)
+        get = lambda q: self.status(u("GET", "statistics?" + q), 200)
+        x = get("from=2026-03-01&to=2026-03-31")
+        self.assertEqual((x["total"], x["count"], x["days"], x["previous"]), (2600, 3, 31, 250))  # the split receipt is one purchase
+        self.assertEqual([(g["key"], g["total"]) for g in x["categories"]], [(food, 2215), (home, 385)])
+        self.assertEqual([(g["label"], g["total"], g["count"]) for g in x["stores"]], [("Mart", 2600, 3)])
+        self.assertEqual([(g["key"], g["total"], g["count"], g["price"]) for g in x["items"]], [("milk", 650, 2, 350), ("soap", 350, 1, 350)])
+        self.assertEqual((x["weekday"][0], x["weekday"][1], sum(x["weekday"])), (1000, 1600, 2600))
+        self.assertEqual([p["amount_cents"] for p in x["largest"]], [1100, 1000, 500])
+        acc = {a["id"]: a for a in x["accounts"]}
+        self.assertEqual((acc[visa]["spent"], acc[visa]["income"], acc[visa]["count"], acc[visa]["top"]), (2100, 9000, 2, food))
+        self.assertEqual((acc["none"]["spent"], acc[visa]["months"]), (500, {"2026-03": 2100}))
+        self.assertEqual(get(f"from=2026-03-01&to=2026-03-31&account={visa}")["total"], 2100)
+        self.assertEqual(get("from=2026-03-01&to=2026-03-31&account=none")["total"], 500)
+        self.assertEqual(get(f"from=2026-03-01&to=2026-03-31&cat={food}")["total"], 2215)
+        self.assertEqual(get(f"from=2026-03-01&to=2026-03-31&cat={fruit}")["total"], 500)
+        self.assertEqual(get("from=2025-01-01&to=2026-03-31")["days"], 59)  # from February 2026, the first month used
+        x = get("to=2026-12-31")
+        self.assertEqual((x["total"], x["previous"]), (2850, None))
+        self.status(u("GET", "statistics?from=2026-05-01&to=2026-04-01"), 400)
+        for odd in ("from=0001-01-01&to=9999-12-31", "from=0001-01-01&to=0001-01-02", "from=x&to=y", "", "account=zzz", "from=9999-12-31&to=9999-12-31"):
+            get(odd)
+        self.assertEqual(self.admin("GET", "statistics")[1]["total"], 0)
+
+    def test_fuel(self):
+        u = self.register("deb")
+        cat = self.category(u)
+        self.assertEqual(u("GET", "statistics")[1]["fuel"], {})
+        x = self.status(u("POST", "receipts/manual", {"merchant": "", "date": "2026-03-01", "extra_cents": 0, "kind": "pump",
+                                                     "items": [{"k": -1, "name": "Fuel", "amount_cents": 4783, "category_id": cat}]}), 200)
+        self.assertEqual(u("GET", "statistics?from=2026-01-01")[1]["items"][0]["key"], "fuel")
 
 
 class Backups(Base):
