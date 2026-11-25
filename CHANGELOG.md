@@ -2,6 +2,10 @@
 
 Newest first. Every build is a git tag; "released" means it went to production.
 
+## v0.3.3 (build 19)
+- Fixed: gas pump purchases were left out of spending totals. Ones already saved now count too.
+- Merge one category into another, with its entries, receipts, learned items, recurring items, sub-categories and budget.
+
 ## v0.3.2 (build 18)
 - Push notifications when a receipt is ready, turned on per device (needs HTTPS).
 - Prices are no longer remembered; familiar items are judged by category alone.
