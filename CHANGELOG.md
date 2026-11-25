@@ -2,9 +2,13 @@
 
 Newest first. Every build is a git tag; "released" means it went to production.
 
+## v0.3.2 (build 18)
+- Push notifications when a receipt is ready, turned on per device (needs HTTPS).
+- Prices are no longer remembered; familiar items are judged by category alone.
+
 ## v0.3.2 (build 17)
 - Every line item is learned when a receipt is saved, including from receipts saved earlier.
-- Reviewing shows only new items and inconsistencies, such as an unusual price; familiar items are tucked away.
+- Reviewing shows only new items and inconsistencies, such as a total that doesn't add up; familiar items are tucked away.
 - A warning if the same receipt seems to be saved already.
 - New checkbook icon.
 

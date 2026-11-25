@@ -844,16 +844,8 @@ class Receipts(Base):
         _, x = self.scan(u)
         self.assertEqual([i["category_id"] for i in x["items"]], [None, None, None])
 
-    def test_inconsistencies_stand_out(self):
+    def test_mixed_items_keep_being_asked(self):
         u = self.user("kat")
-        id_, x = self.scan(u)
-        self.assertFalse([i for i in x["items"] if "usual" in i])
-        self.status(u("PUT", "receipts/" + id_, self.body(x, u.food, u.home, u.home)), 200)
-        for price, odd in ((4.2, False), (8.0, False), (12.0, False), (40.0, False), (5.9, True), (2.5, True), (1.0, False), (-4.0, True)):
-            FakeOllama.reply["read"] = lambda b: {**self.RECEIPT, "items": [{"name": "MILK 1GAL", "amount": price}, {"name": "PAPER TWL", "amount": 60}]}
-            id_, x = self.scan(u)
-            self.assertEqual(x["items"][0].get("usual"), 400 if odd else None, price)
-            self.status(u("DELETE", "receipts/" + id_), 200)
         # the same item in two categories on one receipt: keep asking
         FakeOllama.reply["read"] = lambda b: {**self.RECEIPT, "items": [{"name": "GIFT", "amount": 4}, {"name": "GIFT", "amount": 4}]}
         id_, x = self.scan(u)
@@ -1281,6 +1273,137 @@ class Statistics(Base):
         x = self.status(u("POST", "receipts/manual", {"merchant": "", "date": "2026-03-01", "extra_cents": 0, "kind": "pump",
                                                      "items": [{"k": -1, "name": "Fuel", "amount_cents": 4783, "category_id": cat}]}), 200)
         self.assertEqual(u("GET", "statistics?from=2026-01-01")[1]["items"][0]["key"], "fuel")
+
+
+class FakePush(http.server.BaseHTTPRequestHandler):
+    got, code = [], 201
+
+    def log_message(self, *a):
+        pass
+
+    def do_POST(self):
+        type(self).got.append((self.path, {k.lower(): v for k, v in self.headers.items()}, self.rfile.read(int(self.headers["Content-Length"]))))
+        self.send_response(type(self).code)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+
+class Notifications(Receipts):
+    """Runs every receipt test with a device subscribed too."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.service = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakePush)
+        threading.Thread(target=cls.service.serve_forever, daemon=True).start()
+        cls.addClassCleanup(cls.service.server_close)
+        cls.addClassCleanup(cls.service.shutdown)
+        os.environ["LEDGER_PUSH_TEST_HOST"] = f"127.0.0.1:{cls.service.server_port}"
+        cls.addClassCleanup(os.environ.pop, "LEDGER_PUSH_TEST_HOST")
+        super().setUpClass()
+        sys.path.insert(0, str(ROOT))
+        sys.dont_write_bytecode = True
+        import push
+        cls.push = push
+
+    def device(self, u, name):
+        from cryptography.hazmat.primitives.asymmetric import ec
+        key, auth = ec.generate_private_key(ec.SECP256R1()), os.urandom(16)
+        p = self.push
+        sub = {"endpoint": f"http://127.0.0.1:{self.service.server_port}/{name}", "keys": {"p256dh": p.b64(p.point(key.public_key())), "auth": p.b64(auth)}}
+        self.status(u("POST", "push", {"subscription": sub}), 200)
+        return key, auth, sub
+
+    def read(self, key, auth, body):
+        """Decrypt as a browser would."""
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        p, salt, n = self.push, body[:16], body[20]
+        theirs, data = body[21:21 + n], body[21 + n:]
+        ikm = p.hkdf(auth, key.exchange(ec.ECDH(), p.load_public(theirs)), b"WebPush: info\0" + p.point(key.public_key()) + theirs, 32)
+        out = AESGCM(p.hkdf(salt, ikm, b"Content-Encoding: aes128gcm\0", 16)).decrypt(p.hkdf(salt, ikm, b"Content-Encoding: nonce\0", 12), data, None)
+        return json.loads(out.rstrip(b"\x02"))
+
+    def arrived(self, path, n=1):
+        for _ in range(100):
+            got = [x for x in FakePush.got if x[0] == path]
+            if len(got) >= n:
+                return got
+            time.sleep(.05)
+        self.fail("no notification")
+
+    def test_standard_example(self):
+        """RFC 8291, appendix A."""
+        p = self.push
+        out = p.encrypt(b"When I grow up, I want to be a watermelon",
+                        "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4", "BTBZMqHH6r4Tts7J_aSIgg",
+                        p.load_private(p.unb64("yfWPiYE-n46HLnH0KqZOF1fJJU3MYrct3AELtAQ-oRw")), p.unb64("DGv6ra1nlYgDCS1FRnbzlw"))
+        self.assertEqual(p.b64(out), "DGv6ra1nlYgDCS1FRnbzlwAAEABBBP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A_"
+                                     "yl95bQpu6cVPTpK4Mqgkf1CXztLVBSt2Ks3oZwbuwXPXLWyouBWLVWGNWQexSgSxsj_Qulcy4a-fN")
+
+    def test_a_scan_notifies_its_owner(self):
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
+        u, other = self.user("nat"), self.register("nob")
+        key, auth, _ = self.device(u, "nat")
+        self.device(other, "nob")
+        id_, x = self.scan(u)
+        path, head, body = self.arrived("/nat")[0]
+        m = self.read(key, auth, body)
+        self.assertEqual((m["title"], m["body"], m["receipt"], m["b"]), ("Receipt ready: Corner Mart #1234", "3 items to check.", id_, ""))
+        self.assertNotIn(b"Corner", body)
+        self.assertEqual((head["content-encoding"], head["ttl"]), ("aes128gcm", "86400"))
+        # the signature proves it's from the key the browser subscribed with
+        t, k = (v.split("=", 1)[1] for v in head["authorization"].removeprefix("vapid ").split(","))
+        self.assertEqual(k, u("GET", "push")[1]["key"])
+        h, c, sig = t.split(".")
+        raw = self.push.unb64(sig)
+        self.push.load_public(self.push.unb64(k)).verify(encode_dss_signature(int.from_bytes(raw[:32], "big"), int.from_bytes(raw[32:], "big")),
+                                                        f"{h}.{c}".encode(), ec.ECDSA(hashes.SHA256()))
+        claims = json.loads(self.push.unb64(c))
+        self.assertEqual(claims["aud"], f"http://127.0.0.1:{self.service.server_port}")
+        self.assertLess(claims["exp"], time.time() + 86400)
+        self.assertFalse([x for x in FakePush.got if x[0] == "/nob"])
+        # all familiar, then a failure
+        self.status(u("PUT", "receipts/" + id_, self.body(x, u.food, u.home, u.home)), 200)
+        self.scan(u)
+        self.assertEqual(self.read(key, auth, self.arrived("/nat", 2)[1][2])["body"], "Nothing new. Ready to save.")
+        FakeOllama.reply["read"] = lambda b: "nonsense"
+        self.scan(u)
+        self.assertEqual(self.read(key, auth, self.arrived("/nat", 3)[2][2])["title"], "Receipt couldn't be read")
+
+    def test_devices_come_and_go(self):
+        u, v = self.register("opal"), self.register("otto")
+        self.status(u("POST", "push/test"), 400)  # none yet
+        _, _, sub = self.device(u, "opal")
+        self.assertEqual(self.status(u("POST", "push/test"), 200)["sent"], 1)
+        self.status(v("DELETE", "push", {"endpoint": sub["endpoint"]}), 200)  # someone else's: no effect
+        self.assertEqual(self.status(u("POST", "push/test"), 200)["sent"], 1)
+        FakePush.code = 410
+        try:
+            self.status(u("POST", "push/test"), 400)
+        finally:
+            FakePush.code = 201
+        self.status(u("POST", "push/test"), 400)  # dropped after the service said it's gone
+        self.device(u, "opal")
+        self.device(v, "opal")  # someone else signs in on the same device
+        self.status(u("POST", "push/test"), 400)
+        self.assertEqual(self.status(v("POST", "push/test"), 200)["sent"], 1)
+        self.status(self.admin("DELETE", "people/" + v.id), 200)
+        self.assertEqual(self.db("SELECT count(*) FROM push WHERE user_id=?", v.id), [(0,)])
+
+    def test_only_real_push_services(self):
+        u = self.register("pru")
+        _, _, good = self.device(u, "pru")
+        for bad in ("http://fcm.googleapis.com/x", "https://example.com/x", "https://fcm.googleapis.com.evil.com/", "https://evil.com/.push.apple.com", "https://u:p@web.push.apple.com/",
+                    "https://web.push.apple.com:8443/", "http://127.0.0.1:1/", "https://192.168.1.8/", "file:///etc/passwd", "https://push.apple.com.evil/", 5, "https://[::1/"):
+            self.status(u("POST", "push", {"subscription": {**good, "endpoint": bad}}), 400)
+        for ok in ("https://fcm.googleapis.com/fcm/send/x", "https://web.push.apple.com/x", "https://updates.push.services.mozilla.com/wpush/v2/x"):
+            self.assertTrue(self.push.allowed(ok))
+        for keys in ({}, {"p256dh": "AAAA", "auth": good["keys"]["auth"]}, {**good["keys"], "auth": "AAAA"}, None, "x"):
+            self.status(u("POST", "push", {"subscription": {**good, "keys": keys}}), 400)
+        self.status(u("POST", "push", {}), 400)
+        self.status(Client(self.port)("GET", "push"), 401)
 
 
 class Backups(Base):

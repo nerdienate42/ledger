@@ -36,6 +36,9 @@ Tested with made-up receipts and pumps: qwen3.5:9b to read, ministral-3:8b to ch
 
 Settings can ask Ollama to download models. It only does so when the administrator presses Install.
 
+## Notifications
+Optional, per device, in Settings > General. They use Web Push, so the page must be HTTPS with a certificate the device trusts (your own domain, or Ledger's certificate installed on the device), and this server needs to reach the internet. On iPhones and iPads, Ledger must be added to the home screen. Messages are encrypted for the device; Apple, Google, Mozilla or Microsoft carry them without being able to read them, but can see that a message was sent and from which internet address.
+
 ## Backups
 Ledger backs itself up every day, checks each copy, and keeps 30 days in a `backups` folder beside the database (/var/lib/ledger-prod/backups). It also makes a copy before upgrading the database or restoring. Settings shows the status, and warns the administrator if backups stop.
 
