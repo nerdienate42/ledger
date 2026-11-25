@@ -45,7 +45,7 @@ HOSTS = set(os.environ.get("LEDGER_HOSTS", "localhost,ledger,ledger.local,ledger
 HTTPS_PORT = os.environ.get("LEDGER_HTTPS_PORT", "443")
 PROXY_IP = os.environ.get("LEDGER_PROXY_IP", "")  # an outer reverse proxy, if any
 HOSTS |= {h for h in re.split(r"[ ,]+", os.environ.get("LEDGER_DOMAIN", "").lower()) if h}
-VERSION, BUILD = "0.3.2", 18  # bump BUILD for every build handed over for review
+VERSION, BUILD = "0.3.3", 20  # bump BUILD for every build handed over for review
 SESSION_DAYS = 30
 INVITE_DAYS = 7
 TRASH_DAYS = 30
@@ -699,13 +699,18 @@ def get_row(c, u, table, id_, deleted=False):
     r = c.execute(f"SELECT * FROM {table} WHERE id=? AND budget_id=?", (id_, u["id"])).fetchone()
     if not r or (table not in NO_TRASH and (r["deleted"] is not None) != deleted):
         raise Bad("Not found.", 404)
-    return open_json(u["dek"], r["data"], aad(table, u, id_))
+    return opened(table, open_json(u["dek"], r["data"], aad(table, u, id_)))
+
+
+def opened(table, x):
+    """Builds 13 to 18 saved gas purchases as kind "pump", which left them out of spending."""
+    return {**x, "kind": "expense"} if table == "transactions" and x["kind"] == "pump" else x
 
 
 def list_rows(c, u, table, where="", args=(), deleted=False):
     if table not in NO_TRASH:
         where += f" AND deleted IS {'NOT ' if deleted else ''}NULL"
-    return [{"id": r["id"], **open_json(u["dek"], r["data"], aad(table, u, r["id"]))} for r in c.execute(
+    return [{"id": r["id"], **opened(table, open_json(u["dek"], r["data"], aad(table, u, r["id"])))} for r in c.execute(
         f"SELECT * FROM {table} WHERE budget_id=? {where} ORDER BY rowid", (u["id"], *args))]
 
 
@@ -1250,6 +1255,11 @@ def scan_job(bd, id_, config, today, about):
                 r = c.execute("SELECT data FROM receipts WHERE id=? AND deleted IS NULL AND status='reading'", (id_,)).fetchone()
                 if r:
                     old = open_json(bd["dek"], r["data"], aad("receipts", bd, id_))
+                    live = {x["id"] for x in list_rows(c, bd, "categories") if not x["archived"]}
+                    for i in data.get("items", ()):  # categories may have been removed or merged meanwhile
+                        for k in ("category_id", "guess", "guess2"):
+                            if i.get(k) and i[k] not in live:
+                                i[k] = None
                     put_receipt(c, bd, id_, status, {**about_of(old), **data})
             if r:
                 notify_scan(c, bd, id_, status, data, about)
@@ -1324,6 +1334,95 @@ def learn_from_past(c, bd):
         c.execute("INSERT OR REPLACE INTO config VALUES(?,'1')", (flag,))
 
 
+def write_receipt_tx(c, bd, id_, x, totals, previous, deleted=None):
+    """Replace a receipt's transactions: one for each category."""
+    for t in previous:
+        c.execute("DELETE FROM transactions WHERE id=? AND budget_id=?", (t, bd["id"]))
+    tx = []
+    for cat, v in totals.items():
+        tid = hashlib.sha256(f"{id_}:{cat}".encode()).hexdigest()[:16]
+        t = {"date": x["date"], "kind": "expense", "amount_cents": v, "category_id": cat, "note": x["merchant"] or ("Gas" if x.get("kind") else "Receipt"),
+             **{k: x[k] for k in ("by", "by_id", "account_id", "fuel") if k in x}, "receipt": id_,
+             "items": [{"name": i["name"], "amount_cents": i["amount_cents"]} for i in x["items"] if i["category_id"] == cat]}
+        c.execute("INSERT INTO transactions(id,budget_id,month,data,deleted) VALUES(?,?,?,?,?)",
+                  (tid, bd["id"], x["date"][:7], seal_json(bd["dek"], t, aad("transactions", bd, tid)), deleted))
+        tx.append(tid)
+    return tx
+
+
+# ---------- merging categories ----------
+def all_rows(c, bd, table):
+    """(row, contents) for every record, deleted ones too."""
+    return [(x, opened(table, open_json(bd["dek"], x["data"], aad(table, bd, x["id"])))) for x in c.execute(f"SELECT * FROM {table} WHERE budget_id=?", (bd["id"],)).fetchall()]
+
+
+def rewrite(c, bd, table, id_, x):
+    c.execute(f"UPDATE {table} SET data=? WHERE id=?", (seal_json(bd["dek"], x, aad(table, bd, id_)), id_))
+
+
+def category_usage(c, bd, id_):
+    get_row(c, bd, "categories", id_)
+    return {"transactions": sum(x["category_id"] == id_ for r, x in all_rows(c, bd, "transactions") if r["deleted"] is None),
+            "learned": sum(x["category_id"] == id_ for _, x in all_rows(c, bd, "memory")),
+            "recurring": sum(x["category_id"] == id_ for r, x in all_rows(c, bd, "recurring") if r["deleted"] is None)}
+
+
+def combine(a, b, how):
+    """Two amount histories as one."""
+    return {m: how(amount_in(a, m), amount_in(b, m)) for m in {*a, *b}}
+
+
+def merge_category(c, bd, id_, into, add_budget):
+    cats = {x["id"]: x for x in list_rows(c, bd, "categories")}
+    a, b = cats.get(id_), cats.get(into)
+    if not a or not b or a["archived"] or b["archived"] or id_ == into:
+        raise Bad("Choose another category to merge into.", 404 if not a else 400)
+    if b["parent"] == id_:
+        raise Bad("A category can't be merged into its own sub-category. Merge the sub-category instead.")
+    kids = [x for x in cats.values() if x["parent"] == id_]
+    if kids and b["parent"]:
+        raise Bad("This has sub-categories, so it can only be merged into a main category.")
+    move = lambda v: into if v == id_ else v
+
+    # Budgets, so past months keep what was set aside for the two together.
+    mine, theirs = history(a, "limits", "limit_cents"), history(b, "limits", "limit_cents")
+    limits = theirs
+    if a["parent"] == into:  # the parent's budget already covers it; keep the parent's real total
+        parts = {ALWAYS: 0}
+        for x in cats.values():
+            if x["parent"] == into and not x["archived"]:
+                parts = combine(parts, history(x, "limits", "limit_cents"), lambda p, q: p + q)
+        limits = combine(theirs, parts, max)
+    elif add_budget:
+        limits = combine(theirs, mine, lambda p, q: p + q)
+    both = {**b, "limits": limits}
+    both.pop("limit_cents", None)
+    if not a.get("created_m") or not b.get("created_m"):
+        both.pop("created_m", None)
+    else:
+        both["created_m"] = min(a["created_m"], b["created_m"])
+    put_cat(c, bd, both, into)
+    for x in kids:
+        put_cat(c, bd, {**x, "parent": into}, x["id"])
+
+    for r, x in all_rows(c, bd, "receipts"):
+        items = x.get("items", ())
+        if not any(id_ in (i.get("category_id"), i.get("guess"), i.get("guess2")) for i in items):
+            continue
+        for i in items:
+            i.update({k: move(i[k]) for k in ("category_id", "guess", "guess2") if k in i})
+            if i.get("guess2") and i["guess2"] == i.get("guess"):
+                i.pop("guess2")
+        if r["status"] == "saved":
+            x["tx"] = write_receipt_tx(c, bd, r["id"], x, receipts.split(items, x["extra_cents"]), x.get("tx", ()), r["deleted"])
+        rewrite(c, bd, "receipts", r["id"], x)
+    for table in ("transactions", "recurring", "memory"):
+        for r, x in all_rows(c, bd, table):
+            if x["category_id"] == id_:
+                rewrite(c, bd, table, r["id"], {**x, "category_id": into})
+    c.execute("DELETE FROM categories WHERE id=? AND budget_id=?", (id_, bd["id"]))
+
+
 def save_receipt(c, bd, u, id_, b):
     r, old = receipt_row(c, bd, id_)
     if r["status"] == "reading" and id_ in SCANNING:
@@ -1362,16 +1461,7 @@ def save_receipt(c, bd, u, id_, b):
     account = parse_account_id(c, bd, b, old.get("account_id"))
     by = {"by": old["by"], "by_id": old["by_id"], "account_id": account}
     pump = {k: old[k] for k in ("kind", "fuel") if k in old}
-    for t in old.get("tx", ()):
-        c.execute("DELETE FROM transactions WHERE id=? AND budget_id=?", (t, bd["id"]))
-    tx = []
-    for cat, v in totals.items():
-        tid = hashlib.sha256(f"{id_}:{cat}".encode()).hexdigest()[:16]
-        t = {"date": date, "kind": "expense", "amount_cents": v, "category_id": cat, "note": store or ("Gas" if pump.get("kind") else "Receipt"), **by, **pump, "receipt": id_,
-             "items": [{"name": x["name"], "amount_cents": x["amount_cents"]} for x in items if x["category_id"] == cat]}
-        c.execute("INSERT INTO transactions(id,budget_id,month,data) VALUES(?,?,?,?)",
-                  (tid, bd["id"], date[:7], seal_json(bd["dek"], t, aad("transactions", bd, tid))))
-        tx.append(tid)
+    tx = write_receipt_tx(c, bd, id_, {"merchant": store, "date": date, "items": items, **by, **pump}, totals, old.get("tx", ()))
     put_receipt(c, bd, id_, "saved", {"merchant": store, "date": date, "items": items, "extra_cents": extra, "tx": tx, **by, **pump})
 
 
@@ -1743,6 +1833,13 @@ def route(h, c, method, path, q, b):
                         put_cat(c, bd, {**x, "archived": False}, x["id"])
         return {"ok": True}
 
+    m = re.fullmatch(r"/api/categories/([0-9a-f]{16})/(merge|usage)", path)
+    if m and (method, m[2]) == ("GET", "usage"):
+        return category_usage(c, bd, m[1])
+    if m and (method, m[2]) == ("POST", "merge"):
+        with writing(c):
+            merge_category(c, bd, m[1], b.get("into") if isinstance(b.get("into"), str) else "", b.get("add_budget") is True)
+        return {"ok": True}
     m = re.fullmatch(r"/api/(transactions|categories|recurring|accounts)/([0-9a-f]{16})", path)
     if m and method == "GET" and m[1] == "transactions":
         return {"id": m[2], **get_row(c, bd, "transactions", m[2])}
@@ -1843,7 +1940,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(code)
         for k, v in {"Content-Type": ctype + "; charset=utf-8", "Content-Length": str(len(body)),
                      "Cache-Control": cache, "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer",
-                     "Content-Security-Policy": "default-src 'self'; style-src 'self' 'unsafe-inline'; "
+                     "Content-Security-Policy": "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
                                                 "frame-ancestors 'none'; base-uri 'none'; form-action 'self'"}.items():
             self.send_header(k, v)
         if self.set_token is not None and code == 200:

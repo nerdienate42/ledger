@@ -339,6 +339,87 @@ class History(Base):
         self.assertEqual(s.settings_out({"budget_cents": 7, "onboarded": True}, "2026-01", day)["budget_cents"], 7)
 
 
+class Merging(Base):
+    def setup_user(self, name):
+        u = self.register(name)
+        u.a, u.b = self.category(u, name="Snacks", limit_cents=100), self.category(u, name="Groceries", limit_cents=400)
+        return u
+
+    def merge(self, u, a, b, code=200, **kw):
+        return self.status(u("POST", f"categories/{a}/merge", {"into": b, **kw}), code)
+
+    def test_everything_moves(self):
+        u, today = self.setup_user("mae"), dt.date.today()
+        day = today.isoformat()
+        c = self.category(u, name="Home")
+        keep = self.spend(u, c)
+        moved, gone = self.spend(u, u.a, date="2024-01-05", note="old"), self.spend(u, u.a, note="binned")
+        self.status(u("DELETE", "transactions/" + gone), 200)
+        self.status(u("POST", "recurring", {"kind": "expense", "amount_cents": 7, "category_id": u.a, "note": "sub", "date": (today + dt.timedelta(days=2)).isoformat(), "freq": "monthly"}), 200)
+        items = [{"k": -1, "name": n, "amount_cents": v, "category_id": k} for n, v, k in (("Chips", 333, u.a), ("Milk", 333, u.b), ("Soap", 334, c))]
+        rid = self.status(u("POST", "receipts/manual", {"merchant": "Mart", "date": day, "extra_cents": 100, "items": items}), 200)["id"]
+        binned = self.status(u("POST", "receipts/manual", {"merchant": "Mart", "date": day, "extra_cents": 0, "items": items[:2]}), 200)["id"]
+        self.status(u("DELETE", "receipts/" + binned), 200)
+        self.assertEqual(u("GET", f"categories/{u.a}/usage")[1], {"transactions": 2, "learned": 1, "recurring": 1})
+        self.merge(u, u.a, u.b, add_budget=True)
+        x = self.status(u("GET", "month?m=" + day[:7]), 200)
+        self.assertNotIn(u.a, {k["id"] for k in x["categories"]})
+        rec = {t["category_id"]: t for t in x["transactions"] if t.get("receipt") == rid}
+        self.assertEqual(set(rec), {u.b, c})  # the two groups became one
+        self.assertEqual((sum(t["amount_cents"] for t in rec.values()), [i["name"] for i in rec[u.b]["items"]]), (1100, ["Chips", "Milk"]))
+        self.assertEqual({i["category_id"] for i in u("GET", "receipts/" + rid)[1]["items"]}, {u.b, c})
+        self.assertEqual(x["recurring"][0]["category_id"], u.b)
+        self.assertEqual(u("GET", "transactions/" + moved)[1]["category_id"], u.b)
+        self.assertEqual(u("GET", "transactions/" + keep)[1]["category_id"], c)
+        self.assertEqual({m["label"]: m["category_id"] for m in u("GET", "memory")[1]["items"]}, {"Chips": u.b, "Milk": u.b, "Soap": c})
+        self.status(u("POST", "restore/transactions/" + gone), 200)  # deleted things moved too
+        self.assertEqual(u("GET", "transactions/" + gone)[1]["category_id"], u.b)
+        self.status(u("POST", "restore/receipts/" + binned), 200)
+        got = [t for t in u("GET", "search?q=mart")[1]["transactions"] if t["receipt"] == binned]
+        self.assertEqual([(t["category_id"], t["amount_cents"]) for t in got], [(u.b, 666)])
+        self.status(u("PUT", "receipts/" + rid, {"merchant": "Mart", "date": day, "extra_cents": 0, "items": [{**i, "category_id": u.b} for i in items]}), 200)
+        self.status(u("GET", f"categories/{u.a}/usage"), 404)
+        self.merge(u, u.a, u.b, 404)
+
+    def test_budgets_and_history(self):
+        u = self.register("may")
+        self.status(u("POST", "onboard", {"budget_cents": 1, "categories": [{"name": n, "icon": "", "limit_cents": v} for n, v in (("A", 100), ("B", 400))]}), 200)
+        a, b = (x["id"] for x in u.month()[1]["categories"])
+        self.status(u("PUT", "categories/" + a, {"name": "A", "limit_cents": 150}), 200)
+        self.status(u("PUT", "categories/" + b, {"name": "B", "limit_cents": 700, "when": "next"}), 200)
+        t = dt.date.today()
+        months = [f"{(t.year * 12 + t.month - 1 + n) // 12:04}-{(t.year * 12 + t.month - 1 + n) % 12 + 1:02}" for n in (-1, 0, 1)]
+        see = lambda: [next(x["limit_cents"] for x in u("GET", "month?m=" + m)[1]["categories"] if x["id"] == b) for m in months]
+        self.assertEqual(see(), [400, 400, 700])
+        self.merge(u, a, b, add_budget=True)
+        self.assertEqual(see(), [500, 550, 850])
+        u2 = self.setup_user("mel2")
+        self.merge(u2, u2.a, u2.b)
+        self.assertEqual([x["limit_now"] for x in u2.month()[1]["categories"]], [400])
+
+    def test_sub_categories(self):
+        u = self.setup_user("meg")
+        a1, a2, b1 = self.category(u, name="a1", parent=u.a, limit_cents=80), self.category(u, name="a2", parent=u.a, limit_cents=70), self.category(u, name="b1", parent=u.b)
+        tx = self.spend(u, a1)
+        self.merge(u, u.a, a1, 400)  # into its own child
+        self.merge(u, u.a, b1, 400)  # can't nest children two deep
+        self.merge(u, a1, u.a, add_budget=True)  # child into parent: covered already, so the real total stays
+        cats = {x["id"]: x for x in u.month()[1]["categories"]}
+        self.assertEqual((cats[u.a]["limit_now"], u("GET", "transactions/" + tx)[1]["category_id"]), (150, u.a))
+        self.merge(u, u.a, u.b, add_budget=True)
+        cats = {x["id"]: x for x in u.month()[1]["categories"]}
+        self.assertEqual((cats[a2]["parent"], cats[u.b]["limit_now"]), (u.b, 550))
+        self.merge(u, a2, b1)  # child into a sibling
+
+    def test_refusals(self):
+        u, v = self.setup_user("mia2"), self.setup_user("mo2")
+        for into in (u.a, v.b, "0" * 16, "", None, 5):
+            self.merge(u, u.a, into, 400)
+        self.merge(v, u.a, v.b, 404)
+        self.status(u("DELETE", "categories/" + u.b), 200)
+        self.merge(u, u.a, u.b, 400)
+
+
 class Shared(Base):
     @classmethod
     def setUpClass(cls):
@@ -1102,6 +1183,10 @@ class Receipts(Base):
         self.status(u("PUT", "receipts/" + id_, self.body(x, gas)), 200)
         t = u("GET", "search?q=fuel")[1]["transactions"][0]
         self.assertEqual((t["amount_cents"], t["note"], t["date"], t["fuel"]["quantity"]), (4783, "Gas", yesterday, 14.498))
+        self.assertEqual(t["kind"], "expense")
+        x = u("GET", "statistics")[1]  # it counts as spending, and as fuel
+        self.assertEqual((x["total"], x["fuel"]), (4783, {"gallons": {"total": 4783, "quantity": 14.498, "count": 1}}))
+        self.assertEqual(sum(u("GET", "trends")[1]["months"][-1]["by"].values()) + sum(u("GET", "trends")[1]["months"][-2]["by"].values()), 4783)
         id2, x = self.pump(u, "2999-01-01", station="FuelMart")  # impossible date: today
         self.assertEqual((x["items"][0]["category_id"], x["items"][0]["by"], x["date"]), (gas, "memory", dt.date.today().isoformat()))
         # editing keeps the fuel details; reading again keeps it a pump
@@ -1124,6 +1209,20 @@ class Receipts(Base):
                                           ({"prices": "3.299"}, None, 4783, 0)):
             x = self.pump(u, **kw)[1]
             self.assertEqual((x["fuel"]["checked"], x["items"][0]["amount_cents"], x["fuel"]["price"]), (checked, cents, price), kw)
+
+    def test_category_merged_during_a_scan(self):
+        u = self.user("pam")
+        FakeOllama.delay = .4
+        id_ = u("POST", "receipts", {"images": [self.JPEG]})[1]["id"]
+        time.sleep(.5)
+        self.status(u("POST", f"categories/{u.food}/merge", {"into": u.home}), 200)
+        x = self.ready(u, id_)
+        self.assertEqual([i["category_id"] for i in x["items"]], [None] * 3)
+        FakeOllama.reply["sort"] = lambda b: {"items": [{"item": 0, "means": "x", "understood": "unknown", "category": 1, "other": 0}]}
+        id2, x = self.scan(u)  # merging also fixes receipts waiting for review
+        other = self.category(u, name="Other")
+        self.status(u("POST", f"categories/{u.home}/merge", {"into": other}), 200)
+        self.assertEqual([i["guess"] for i in u("GET", "receipts/" + id2)[1]["items"]], [other, None, None])
 
     def test_uploads(self):
         u = self.user("ed")
@@ -1187,6 +1286,27 @@ class Receipts(Base):
         self.assertEqual(m.recall(mem, "Mart", "Whole milks"), ("f", False))  # close, so only a suggestion
         self.assertEqual(m.recall(mem, "Mart", "Batteries"), (None, False))
         self.assertEqual(m.clean_url("192.168.1.50"), "http://192.168.1.50:11434")
+
+
+class Repairs(Base):
+    def test_gas_saved_by_earlier_builds_counts(self):
+        sys.path.insert(0, str(ROOT))
+        sys.dont_write_bytecode = True
+        import server as s
+        u = self.register("gil2")
+        tx = self.spend(u, self.category(u), amount_cents=4783)
+        self.stop()
+        c = sqlite3.connect(self.path)
+        key = c.execute("SELECT open_key FROM users WHERE id=?", (u.id,)).fetchone()[0]
+        bd = {"id": u.id, "dek": key}
+        x = s.open_json(key, c.execute("SELECT data FROM transactions WHERE id=?", (tx,)).fetchone()[0], s.aad("transactions", bd, tx))
+        c.execute("UPDATE transactions SET data=? WHERE id=?", (s.seal_json(key, {**x, "kind": "pump"}, s.aad("transactions", bd, tx)), tx))
+        c.commit()
+        c.close()
+        type(self).proc, type(self).port = start(self.path)
+        u.port = self.admin.port = self.port
+        self.assertEqual(u("GET", "transactions/" + tx)[1]["kind"], "expense")
+        self.assertEqual((u("GET", "search")[1]["expense"], u("GET", "statistics")[1]["total"]), (4783, 4783))
 
 
 class PaymentAccounts(Base):

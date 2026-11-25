@@ -998,10 +998,32 @@ function catSheet(c, parent = c?.parent ?? null) {
   const p = parent && data.categories.find(x => x.id === parent);
   const hasKids = c && data.categories.some(k => k.parent === c.id && !k.archived);
   const name = `<label>Name<input name="name" maxlength="40" autocomplete="off" value="${esc(c?.name)}" ${c ? '' : 'autofocus'}></label>`;
-  sheet(`${c ? 'Edit' : 'Add'} ${p ? 'sub-category' : 'category'}`, `${p ? `<p class="sub">In ${esc(p.icon)} ${esc(p.name)}</p>${name}` : `<div class="two"><label>Icon<input name="icon" maxlength="16" autocomplete="off" placeholder="🎁" value="${esc(c?.icon)}"></label>${name}</div>`}
-    <label>Monthly budget${p ? ' (optional)' : ''}<input name="limit" inputmode="decimal" autocomplete="off" placeholder="$0" value="${plain(c?.limit_now)}"></label>${c ? whenField() : ''}${c && c.limit_next !== c.limit_now ? `<p class="sub">Changes to ${money(c.limit_next)} next month.</p>` : ''}${hasKids ? '<p class="sub">This covers its sub-categories too.</p>' : ''}`, {
+  const f = sheet(`${c ? 'Edit' : 'Add'} ${p ? 'sub-category' : 'category'}`, `${p ? `<p class="sub">In ${esc(p.icon)} ${esc(p.name)}</p>${name}` : `<div class="two"><label>Icon<input name="icon" maxlength="16" autocomplete="off" placeholder="🎁" value="${esc(c?.icon)}"></label>${name}</div>`}
+    <label>Monthly budget${p ? ' (optional)' : ''}<input name="limit" inputmode="decimal" autocomplete="off" placeholder="$0" value="${plain(c?.limit_now)}"></label>${c ? whenField() : ''}${c && c.limit_next !== c.limit_now ? `<p class="sub">Changes to ${money(c.limit_next)} next month.</p>` : ''}${hasKids ? '<p class="sub">This covers its sub-categories too.</p>' : ''}${c ? '<button type="button" class="ghost" id="mergecat">Merge into another category</button>' : ''}`, {
     save: async fd => { await api(c ? 'PUT' : 'POST', 'categories' + (c ? '/' + c.id : ''), {name: fd.get('name'), icon: fd.get('icon') ?? '', limit_cents: amount(fd.get('limit'), 'the budget'), parent, when: fd.get('when') ?? 'now'}); },
     del: c && (async () => { await api('DELETE', 'categories/' + c.id); }), undo: c && `restore/categories/${c.id}`, delLabel: hasKids ? 'Remove with its sub-categories' : 'Remove'});
+  if ($('#mergecat')) $('#mergecat').onclick = () => mergeSheet(c);
+}
+async function mergeSheet(c) {
+  let n;
+  try { n = await api('GET', `categories/${c.id}/usage`); } catch (e) { return toast(e.message); }
+  const kids = data.categories.filter(k => k.parent === c.id && !k.archived), list = data.categories.filter(x => !x.archived && x.id !== c.id && x.parent !== c.id && !(kids.length && x.parent));
+  const order = list.filter(x => !x.parent).flatMap(x => [x, ...list.filter(k => k.parent === x.id)]);
+  const what = [[n.transactions, 'transaction'], [n.recurring, 'recurring item'], [n.learned, 'learned item'], [kids.length, 'sub-category']].filter(([k]) => k).map(([k, t]) => `${k} ${k === 1 ? t : t === 'sub-category' ? 'sub-categories' : t + 's'}`);
+  if (!order.length) return toast('Add another category to merge into first');
+  const f = sheet(`Merge ${esc(c.name)}`, `<label>Into<select name="into" autofocus><option value="">Choose a category…</option>${order.map(x => `<option value="${x.id}">${x.parent ? '\u00a0\u00a0\u00a0– ' : esc(x.icon) + ' '}${esc(x.name)}</option>`).join('')}</select></label>
+    <label class="check" id="addb" ${c.limit_now || c.limit_next ? '' : 'hidden'}><input type="checkbox" name="add" checked> Add its budget (${money(c.limit_now)} a month)</label>
+    <p>${what.length ? `This moves ${what.join(', ')}, in past months too, and removes “${esc(c.name)}”.` : `Nothing uses “${esc(c.name)}”, so it will just be removed.`}</p><p class="warn">This can't be undone.</p>`, {
+    label: 'Merge', done: 'Merged',
+    save: async fd => {
+      if (!fd.get('into')) throw Error('Choose a category to merge into.');
+      await api('POST', `categories/${c.id}/merge`, {into: fd.get('into'), add_budget: fd.has('add')});
+      if (trendCat === c.id) trendCat = '';
+      if (SF.cat === c.id) SF.cat = '';
+      if (F.cat === c.id) F.cat = '';
+      trend = stats = null;
+    }});
+  f.elements.into.onchange = e => $('#addb').hidden = !(c.limit_now || c.limit_next) || e.target.value === c.parent;
 }
 const cur = '<label>Current password<input type="password" name="current" autocomplete="current-password" autofocus></label>';
 function nameSheet() {
