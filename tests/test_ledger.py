@@ -453,6 +453,11 @@ class Connections(Base):
         got = self.raw_responses(ok + bad + ok.replace(b"\r\n\r\n", b"\r\nConnection: close\r\n\r\n"))
         self.assertEqual(got.count(b"HTTP/1."), 3)
 
+    def test_every_static_file_is_served(self):
+        for f in (ROOT / "static").iterdir():
+            got = Client(self.port).raw("GET", "/" if f.name == "index.html" else "/" + f.name)
+            self.assertEqual((got[0].status, got[1]), (200, f.read_bytes()), f.name)
+
     def test_source_is_offered(self):
         r, data = Client(self.port).raw("GET", "/source.tar.gz")
         names = tarfile.open(fileobj=io.BytesIO(data)).getnames()

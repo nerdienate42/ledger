@@ -22,8 +22,10 @@ const toCents = s => {
 const amount = (s, what) => { const c = toCents(s); if (Number.isNaN(c)) throw Error(`Enter ${what} as a number, like 250.`); return c; };
 const P = {
   overview: '<path d="M4 11l8-7 8 7v9h-5v-6H9v6H4z"/>', activity: '<path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"/>',
+  budget: '<path d="M4 7.5A2.500 2.500 0 0 1 6.500 5H18v3M4 7.500V17a2 2 0 0 0 2 2h14V8H6.500A2.500 2.500 0 0 1 4 7.500zM16 13.500h.01"/>',
   settings: '<path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/>',
   upload: '<path d="M12 16V5M7.5 9.5L12 5l4.5 4.5M5 19h14"/>',
+  edit: '<path d="M5 19h3.500L19 8.500 15.500 5 5 15.500zM13 7.500l3.500 3.500"/>',
   camera: '<path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/>',
   trends: '<path d="M5 20V11M12 20V4M19 20v-6"/>', search: '<circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/>', filter: '<path d="M4 6h16M7 12h10M10 18h4"/>',
   plus: '<path d="M12 5v14M5 12h14"/>', left: '<path d="M14 6l-6 6 6 6"/>', right: '<path d="M10 6l6 6-6 6"/>', x: '<path d="M6 6l12 12M18 6L6 18"/>',
@@ -31,7 +33,9 @@ const P = {
   moon: '<path d="M20 14.5A8.5 8.5 0 0 1 9.5 4 8.5 8.5 0 1 0 20 14.5z"/>'
 };
 const icon = n => `<svg class="i" viewBox="0 0 24 24" aria-hidden="true">${P[n]}</svg>`;
-const TABS = {overview: 'Overview', activity: 'Activity', trends: 'Statistics', settings: 'Settings'};
+const SETTABS = {general: 'General', sharing: 'Sharing', receipts: 'Receipts', admin: 'Admin'};
+let setTab = 'general';
+const TABS = {overview: 'Overview', activity: 'Activity', budget: 'Budget', trends: 'Statistics', settings: 'Settings'};
 let bid = '';
 try { bid = localStorage.getItem('budget') || ''; } catch {}
 const NOFILTER = {q: '', kind: '', cat: '', range: 'all', from: '', to: '', min: '', max: '', who: '', account: ''};
@@ -104,7 +108,7 @@ async function boot() {
     catch (e) { toast(e.message); }
   }
   if (cur_budget() && !cur_budget().onboarded) return wizard(cur_budget());
-  shell(); load().then(() => { if (tab === 'settings') loadPeople(); });
+  shell(); load().then(opened);
 }
 function authView(mode, invite) {
   const F = {
@@ -154,7 +158,7 @@ function wizard(shared) {
     const on = w.cats.filter(c => c.on);
     const body = [
       () => `<div><h1>${shared ? `Set up ${esc(shared.name)}` : 'How much do you want to spend each month?'}</h1><p class="lead">${shared ? 'How much do you want to spend together each month?' : 'Your total across everything.'} You can change it any time.</p></div><input class="big" name="budget" inputmode="decimal" placeholder="$0" aria-label="Monthly spending budget" autocomplete="off" value="${plain(w.budget)}">`,
-      () => `<div><h1>What do you spend money on?</h1><p class="lead">Pick your categories. You can add sub-categories later in Settings.</p></div>
+      () => `<div><h1>What do you spend money on?</h1><p class="lead">Pick your categories. You can add sub-categories later in Budget.</p></div>
         <div class="chips">${w.cats.map((c, i) => `<label class="chip"><input type="checkbox" name="c${i}" ${c.on ? 'checked' : ''}><span>${esc(c.icon)} ${esc(c.name)}</span></label>`).join('')}</div>
         <div class="inline"><input id="own" maxlength="40" placeholder="Add your own" aria-label="Add your own category" autocomplete="off"><button type="button" class="ghost" id="ownadd">Add</button></div>`,
       () => `<div><h1>Divide up your budget</h1><p class="lead">Set an amount for each category, or leave any blank.</p></div>
@@ -201,7 +205,7 @@ async function signOut() { try { await api('POST', 'logout'); } catch {} setBudg
 const themeBtn = () => { const d = document.documentElement.dataset.theme === 'dark'; return `<button class="iconbtn" data-act="theme" aria-label="Switch to ${d ? 'light' : 'dark'} mode" title="Switch to ${d ? 'light' : 'dark'} mode">${icon(d ? 'sun' : 'moon')}</button>`; };
 function shell() {
   const nav = t => `<button class="nav" data-tab="${t}">${icon(t)}<span>${t === 'trends' ? 'Stats' : TABS[t]}</span></button>`;
-  $('#app').innerHTML = `<div class="shell"><nav class="side" aria-label="Main">${brand()}${nav('overview')}${nav('activity')}<button class="btn add" data-act="add" aria-label="Add transaction">${icon('plus')}<span>Add transaction</span></button>${nav('trends')}${nav('settings')}
+  $('#app').innerHTML = `<div class="shell"><nav class="side" aria-label="Main">${brand()}${nav('overview')}${nav('activity')}<button class="btn add" data-act="add" aria-label="Add transaction">${icon('plus')}<span>Add transaction</span></button>${nav('budget')}${nav('trends')}${nav('settings')}
     <div class="me"><b>${esc(S.user.name)}</b><button class="iconbtn" data-act="signout" aria-label="Sign out" title="Sign out">${icon('out')}</button></div></nav>
     <main class="main" id="view"></main><button id="pill" hidden></button></div>`;
 }
@@ -232,8 +236,9 @@ function monthPicker() {
 function render() {
   if (!data || !$('#view')) return;
   $$('.nav').forEach(b => b.dataset.tab === tab ? b.setAttribute('aria-current', 'page') : b.removeAttribute('aria-current'));
+  document.body.dataset.tab = tab;
   const picker = monthPicker();
-  $('#view').innerHTML = `<div class="mobilebrand">${switcher() || brand()}${themeBtn()}</div><div class="top"><div class="title"><h1>${TABS[tab]}</h1>${switcher()}</div>${tab === 'overview' || (tab === 'activity' && !filtering()) ? picker : ''}</div>${{overview, activity, trends, settings}[tab]()}`;
+  $('#view').innerHTML = `<div class="mobilebrand">${switcher() || brand()}${themeBtn()}</div><div class="top"><div class="title"><h1>${TABS[tab]}</h1>${switcher()}</div>${tab === 'overview' || (tab === 'activity' && !filtering()) ? picker : ''}</div>${{overview, activity, budget, trends, settings}[tab]()}`;
   if (tab === 'activity' && filtering()) runSearch();
   drawProgress();
 }
@@ -271,16 +276,16 @@ function overview() {
   const budget = data.settings.budget_cents || assigned(), left = budget - spent;
   const hero = budget
     ? `<span class="sub">${left < 0 ? '⚠ Over budget by' : 'Left to spend'}</span><strong>${money(Math.abs(left))}</strong><div>${meter(spent, budget)}<p class="sub" style="margin-top:8px">${money(spent)} of ${money(budget)} spent</p></div>`
-    : `<span class="sub">Spent this month</span><strong>${money(spent)}</strong><button class="link" data-tab="settings">Set a spending budget</button>`;
+    : `<span class="sub">Spent this month</span><strong>${money(spent)}</strong><button class="link" data-tab="budget">Set a spending budget</button>`;
   const rows = cats.map(c => {
     const l = c.limit - c.spent, state = c.archived ? 'Removed category' : !c.limit ? 'No budget set' : l < 0 ? `⚠ ${money(-l)} over` : `${money(l)} left`;
     return `<div class="row"><span class="ico">${esc(c.icon || '•')}</span><span class="grow"><span class="line"><span class="name">${esc(c.name)}</span>${ofLimit(c.spent, c.limit)}</span>${c.limit ? meter(c.spent, c.limit) : ''}<span class="sub">${state}</span></span></div>` +
       c.kids.map(k => `<div class="row child"><span class="grow"><span class="line"><span class="name">${esc(k.name)}${k.limit_cents && k.spent > k.limit_cents ? ' ⚠' : ''}</span>${ofLimit(k.spent, k.limit_cents)}</span>${k.limit_cents ? meter(k.spent, k.limit_cents) : ''}</span></div>`).join('');
   }).join('');
   const recent = data.transactions.slice(0, 7);
-  const warn = backupBad(S.backup) ? '<div class="card pad notice"><span>⚠ Backups aren\'t working.</span><button class="link" data-tab="settings">See details</button></div>' : '';
+  const warn = backupBad(S.backup) ? '<div class="card pad notice"><span>⚠ Backups aren\'t working.</span><button class="link" data-tab="settings" data-set="admin">See details</button></div>' : '';
   return `${warn}${receiptCard()}<section class="stats"><div class="card hero">${hero}</div><div class="card"><span class="sub">Income</span><strong>${money(income)}</strong></div><div class="card"><span class="sub">Spent</span><strong>${money(spent)}</strong></div></section>
-  <div class="cols"><section class="card list"><div class="chead"><h2>Categories</h2><button class="link" data-tab="settings">Edit</button></div>${rows || '<div class="empty"><p>No categories yet.</p><button class="ghost" data-tab="settings">Add categories</button></div>'}</section>
+  <div class="cols"><section class="card list"><div class="chead"><h2>Categories</h2><button class="link" data-tab="budget">Edit</button></div>${rows || '<div class="empty"><p>No categories yet.</p><button class="ghost" data-tab="budget">Add categories</button></div>'}</section>
   <div class="stack"><section class="card list"><div class="chead"><h2>Recent</h2>${recent.length ? '<button class="link" data-tab="activity">View all</button>' : ''}</div>${recent.map(t => txRow(t, true)).join('') || '<div class="empty"><p>No transactions this month.</p><button class="ghost" data-act="add">Add one</button></div>'}</section>${upcoming()}</div></div>`;
 }
 function catName(id) {
@@ -500,7 +505,7 @@ function ruleRow(x, sub) {
 }
 function upcoming() {
   const lim = iso(new Date(Date.now() + 31 * 864e5)), list = data.recurring.filter(x => x.next && x.next <= lim).sort((a, b) => a.next < b.next ? -1 : 1).slice(0, 5);
-  return list.length ? `<section class="card list"><div class="chead"><h2>Upcoming</h2><button class="link" data-tab="settings">Manage</button></div>${list.map(x => ruleRow(x, dayName(x.next))).join('')}</section>` : '';
+  return list.length ? `<section class="card list"><div class="chead"><h2>Upcoming</h2><button class="link" data-tab="budget">Manage</button></div>${list.map(x => ruleRow(x, dayName(x.next))).join('')}</section>` : '';
 }
 const recurringCard = () => `<section class="card list"><div class="chead"><h2>Recurring</h2><button class="link" data-act="newrule">Add recurring</button></div>${[...data.recurring].sort((a, b) => (a.next || '9') < (b.next || '9') ? -1 : 1).map(x =>
   ruleRow(x, `${FREQS[x.freq]} · ${x.paused ? 'Paused' : x.next ? 'next ' + dayName(x.next) : 'Ended'}`)).join('') || '<p class="empty">Rent, paychecks and subscriptions can add themselves.</p>'}</section>`;
@@ -518,6 +523,12 @@ async function shrink(file) {
   return c;
 }
 function scanSheet(kind = '') {
+  if (!S.scanning) {
+    sheet('Set up scanning first', `<p>To read photos, Ledger needs an Ollama server with AI models on your network. ${S.user.is_admin ? "It takes about a minute to connect one." : 'Ask your administrator to set it up in Settings.'}</p><p class="sub">Until then, you can enter a receipt by hand.</p>${S.user.is_admin ? '<button type="button" class="btn" id="goscan">Set up scanning</button>' : ''}<button type="button" class="ghost" id="gohand">Enter by hand</button>`, {});
+    if ($('#goscan')) $('#goscan').onclick = scanningSheet;
+    $('#gohand').onclick = manualReceipt;
+    return;
+  }
   let taken = '';
   const shots = [], pump = kind === 'pump', most = pump ? 1 : MAX_PHOTOS, touch = matchMedia('(pointer:coarse)').matches;
   const f = sheet(pump ? 'Scan a gas pump' : 'Scan a receipt', `<p class="sub">${pump ? 'After fueling, fill the photo with the sale, gallons and price. Tilt to avoid glare.' : 'Lay it flat in good light and get the whole receipt in. For a long one, add photos from top to bottom.'}</p>
@@ -811,40 +822,60 @@ async function backupNow() {
 }
 const monthWord = n => { const d = new Date(); return new Date(d.getFullYear(), d.getMonth() + n, 1).toLocaleDateString('en-US', {month: 'long'}); };
 const whenField = () => `<label>Applies<select name="when"><option value="now">From ${monthWord(0)} on</option><option value="next">From ${monthWord(1)} on</option><option value="all">All months, including past ones</option></select></label>`;
-function settings() {
+function budget() {
   const b = data.settings.budget_now, a = assignedNow(), live = data.categories.filter(c => !c.archived);
   const catRow = (c, kid) => `<div class="setcat ${kid ? 'kid' : ''}"><button class="row" data-cat="${c.id}">${kid ? "" : `<span class="ico">${esc(c.icon || "•")}</span>`}<span class="grow"><span class="line"><span class="name">${esc(c.name)}</span><span class="amt sub">${c.limit_now ? money(c.limit_now) : 'No budget'}${c.limit_next !== c.limit_now ? ` → ${c.limit_next ? money(c.limit_next) : 'none'}` : ''}</span></span></span></button>${kid ? '' : `<button class="mini" data-sub="${c.id}" aria-label="Add sub-category to ${esc(c.name)}">+ Sub</button>`}</div>`;
   const status = !b ? `${money(a)} assigned to categories` : a > b ? `⚠ Categories add up to ${money(a)}, which is ${money(a - b)} over your budget` : `${money(a)} assigned to categories, ${money(b - a)} unassigned`;
-  const th = getTheme();
   return `<div class="settings"><div class="stack">
     <section class="card pad"><div><h2>Spending budget${bid ? ': ' + esc(cur_budget().name) : ''}</h2><p class="sub">The most you want to spend each month.${bid ? ' Shared with everyone in this budget.' : ''}</p></div>
       <form data-form="budget"><div class="inline"><input name="budget" inputmode="decimal" placeholder="$0" autocomplete="off" aria-label="Monthly spending budget" value="${plain(b)}"><button type="submit" class="btn">Save</button></div>${whenField()}${data.settings.budget_next !== b ? `<p class="sub">Changes to ${money(data.settings.budget_next)} next month.</p>` : ''}<p class="err" role="alert"></p></form>
       ${b ? meter(a, b).replace(' near', '') : ''}<p class="sub">${status}</p></section>
     <section class="card list"><div class="chead"><h2>Categories</h2><button class="link" data-act="newcat">Add category</button></div>
       ${live.filter(c => !c.parent).map(c => catRow(c) + live.filter(k => k.parent === c.id).map(k => catRow(k, true)).join('')).join('') || '<p class="empty">No categories yet.</p>'}</section>
-    ${accountsCard()}
-    ${recurringCard()}
-    <section class="card pad"><div class="setrow"><div><h2>Recently deleted</h2><p class="sub">${trash ? (trashCount() ? `${trashCount()} item${trashCount() === 1 ? '' : 's'} you can restore` : 'Nothing to restore') : ''}</p></div><button class="ghost" data-act="trash" ${trashCount() ? '' : 'disabled'}>View</button></div></section>
   </div><div class="stack">
-    <section class="card pad"><h2>Appearance</h2><div class="seg" role="radiogroup" aria-label="Theme">${['light', 'dark', 'system'].map(t => `<label><input type="radio" name="theme" value="${t}" ${t === th ? 'checked' : ''}><span>${t[0].toUpperCase() + t.slice(1)}</span></label>`).join('')}</div></section>
+    ${recurringCard()}
+    ${accountsCard()}
+  </div></div>`;
+}
+function settings() {
+  const tabs = Object.keys(SETTABS).filter(t => t !== 'admin' || S.user.is_admin);
+  if (!tabs.includes(setTab)) setTab = 'general';
+  const nav = `<div class="seg statnav settabs">${tabs.map(t => `<button type="button" data-set="${t}" ${t === setTab ? 'aria-current="true"' : ''}>${SETTABS[t]}${t === 'admin' && backupBad(S.backup) ? ' ⚠' : ''}</button>`).join('')}</div>`;
+  return nav + {general: setGeneral, sharing: setSharing, receipts: setReceipts, admin: setAdmin}[setTab]();
+}
+function setGeneral() {
+  const th = getTheme();
+  return `<div class="settings even"><div class="stack">
     <section class="card pad"><div><h2>Your profile</h2><p class="sub">${S.user.is_admin ? 'Administrator' : ''}</p></div>
       <div class="setrow"><span>Name</span><span><b>${esc(S.user.name)}</b><button class="mini" data-act="name">Change</button></span></div><div class="setrow"><span>Username</span><span class="sub">${esc(S.user.username)}</span></div>
       <div class="setrow"><span>Data encryption</span><b>${S.user.encrypted ? 'On' : 'Off'}</b></div><p class="sub">${S.user.encrypted ? 'Only your password or recovery code can unlock your data.' : 'Anyone with the database file can read your data. The administrator can reset your password.'}</p>
       <button class="ghost" data-act="encryption">Turn ${S.user.encrypted ? 'off' : 'on'} encryption</button><button class="ghost" data-act="password">Change password</button>${S.user.encrypted ? '<button class="ghost" data-act="recovery">New recovery code</button>' : ''}<button class="ghost" data-act="signout">Sign out</button></section>
-    <section class="card pad"><div><h2>Shared budgets</h2><p class="sub">Optional. Budget together with someone else on this Ledger. Your own budget stays private.</p></div>
-      ${S.shared.map(b => `<div class="sharebox"><div class="setrow"><b>${esc(b.name)}</b><button class="mini" data-manage="${b.id}">Manage</button></div><p class="sub">${b.members.map(m => esc(m.name) + (m.is_owner ? ' (owner)' : '')).join(', ')}</p>${b.members.every(m => m.encrypted) ? '' : '<p class="sub">⚠ Not encrypted, because a member has encryption off.</p>'}</div>`).join('')}
-      <button class="ghost" data-act="newshared">Create a shared budget</button><button class="ghost" data-act="join">Join with a link</button></section>
-    <section class="card pad"><div><h2>Receipts</h2><p class="sub">${S.scanning ? 'Scan or enter a receipt from Add transaction.' : 'Enter a receipt item by item from Add transaction. ' + (S.user.is_admin ? 'To scan photos, connect an Ollama server (optional).' : '')}</p></div><button class="ghost" data-act="memory">Remembered items</button>${S.user.is_admin ? `<button class="ghost" data-act="scanning">${S.scanning ? 'Change scanning setup' : 'Set up scanning'}</button>` : ''}</section>
-    ${S.user.is_admin ? backupCard() : ''}
-    ${S.user.is_admin ? `<section class="card pad"><div><h2>Security</h2><p class="sub">Applies to everyone on this server.</p></div>
-      <div class="setrow"><span>Require HTTPS</span><b>${S.https_required ? 'On' : 'Off'}</b></div><p class="sub">${S.https_required ? 'Plain HTTP redirects to HTTPS. Devices show a warning until they trust the Ledger certificate.' : 'Plain HTTP is allowed. Fine behind an HTTPS proxy; otherwise others on your network could read passwords and budgets.'}</p>
-      <button class="ghost" data-act="https">${S.https_required ? 'Make HTTPS optional' : 'Require HTTPS'}</button></section>
-    <section class="card pad"><div><h2>People</h2><p class="sub">Everyone has their own private budget.</p></div>
-      ${people ? people.people.map(p => `<div class="setrow"><span>${esc(p.name)} <span class="sub">${esc(p.username)}${p.is_admin ? ' · Admin' : ''}</span></span>${p.id === S.user.id ? '' : `<span>${p.encrypted ? '' : `<button class="mini" data-reset="${p.id}">Reset password</button>`}<button class="mini danger" data-person="${p.id}">Remove</button></span>`}</div>`).join('') + people.invites.map(i => `<div class="setrow"><span class="sub">Invitation, expires ${new Date(i.expires * 1000).toLocaleDateString()}</span><button class="mini danger" data-invite="${i.id}">Cancel</button></div>`).join('') : '<p class="sub">Loading…</p>'}
-      <button class="ghost" data-act="invite">Invite someone</button></section>` : ''}
+  </div><div class="stack">
+    <section class="card pad"><h2>Appearance</h2><div class="seg" role="radiogroup" aria-label="Theme">${['light', 'dark', 'system'].map(t => `<label><input type="radio" name="theme" value="${t}" ${t === th ? 'checked' : ''}><span>${t[0].toUpperCase() + t.slice(1)}</span></label>`).join('')}</div></section>
+    <section class="card pad"><div class="setrow"><div><h2>Recently deleted</h2><p class="sub">${trash ? (trashCount() ? `${trashCount()} item${trashCount() === 1 ? '' : 's'} you can restore` : 'Nothing to restore') : ''}</p></div><button class="ghost" data-act="trash" ${trashCount() ? '' : 'disabled'}>View</button></div></section>
     <p class="sub">Ledger ${esc(S.version)}${S.https ? '' : ' · connection not encrypted'} · <a href="/source.tar.gz" download="ledger-source.tar.gz">Source code</a> (AGPL 3)</p>
   </div></div>`;
 }
+const setSharing = () => `<div class="settings even"><div class="stack">
+    <section class="card pad"><div><h2>Shared budgets</h2><p class="sub">Optional. Budget together with someone else on this Ledger. Your own budget stays private.</p></div>
+      ${S.shared.map(b => `<div class="sharebox"><div class="setrow"><b>${esc(b.name)}</b><button class="mini" data-manage="${b.id}">Manage</button></div><p class="sub">${b.members.map(m => esc(m.name) + (m.is_owner ? ' (owner)' : '')).join(', ')}</p>${b.members.every(m => m.encrypted) ? '' : '<p class="sub">⚠ Not encrypted, because a member has encryption off.</p>'}</div>`).join('')}
+      <button class="ghost" data-act="newshared">Create a shared budget</button><button class="ghost" data-act="join">Join with a link</button></section>
+  </div></div>`;
+const setReceipts = () => `<div class="settings even"><div class="stack">
+    <section class="card pad"><div><h2>Scanning</h2><p class="sub">${S.scanning ? 'On. Use Add transaction, then Scan receipt or Gas pump.' : `Photograph receipts and gas pumps, and have Ledger fill them in. Needs an Ollama server with AI models.${S.user.is_admin ? '' : ' Ask your administrator to set it up.'}`}</p></div>${S.user.is_admin ? `<button class="${S.scanning ? 'ghost' : 'btn'}" data-act="scanning">${S.scanning ? 'Change scanning setup' : 'Set up scanning'}</button>` : ''}</section>
+  </div><div class="stack">
+    <section class="card pad"><div><h2>Remembered items</h2><p class="sub">The categories you've chosen for receipt items, used to sort the next ones.</p></div><button class="ghost" data-act="memory">View remembered items</button></section>
+  </div></div>`;
+const setAdmin = () => `<div class="settings even"><div class="stack">
+    <section class="card pad"><div><h2>People</h2><p class="sub">Everyone has their own private budget.</p></div>
+      ${people ? people.people.map(p => `<div class="setrow"><span>${esc(p.name)} <span class="sub">${esc(p.username)}${p.is_admin ? ' · Admin' : ''}</span></span>${p.id === S.user.id ? '' : `<span>${p.encrypted ? '' : `<button class="mini" data-reset="${p.id}">Reset password</button>`}<button class="mini danger" data-person="${p.id}">Remove</button></span>`}</div>`).join('') + people.invites.map(i => `<div class="setrow"><span class="sub">Invitation, expires ${new Date(i.expires * 1000).toLocaleDateString()}</span><button class="mini danger" data-invite="${i.id}">Cancel</button></div>`).join('') : '<p class="sub">Loading…</p>'}
+      <button class="ghost" data-act="invite">Invite someone</button></section>
+  </div><div class="stack">
+    ${backupCard()}
+    <section class="card pad"><div><h2>Security</h2><p class="sub">Applies to everyone on this server.</p></div>
+      <div class="setrow"><span>Require HTTPS</span><b>${S.https_required ? 'On' : 'Off'}</b></div><p class="sub">${S.https_required ? 'Plain HTTP redirects to HTTPS. Devices show a warning until they trust the Ledger certificate.' : 'Plain HTTP is allowed. Fine behind an HTTPS proxy; otherwise others on your network could read passwords and budgets.'}</p>
+      <button class="ghost" data-act="https">${S.https_required ? 'Make HTTPS optional' : 'Require HTTPS'}</button></section>
+  </div></div>`;
 
 /* ---------- dialogs ---------- */
 function sheet(title, inner, {save, label = 'Save', done = 'Saved', del, delLabel, doneDel = 'Removed', undo}) {
@@ -873,7 +904,7 @@ function txSheet(t, rule, repeat = '') {
   const x = t || rule;
   const on = k => (x?.kind ?? 'expense') === k ? 'checked' : '';
   const freq = rule?.freq ?? repeat;
-  const f = sheet(rule ? 'Edit recurring' : t ? 'Edit transaction' : 'Add transaction', `${!x && !repeat ? `<div class="pick">${S.scanning ? `<button type="button" class="ghost scanbtn" id="scan">${icon('camera')} Scan receipt</button><button type="button" class="ghost scanbtn" id="pump">${icon('camera')} Gas pump</button>` : ''}<button type="button" class="ghost scanbtn" id="manual">Enter receipt</button></div>` : ''}
+  const f = sheet(rule ? 'Edit recurring' : t ? 'Edit transaction' : 'Add transaction', `${!x && !repeat ? `<div class="pick"><button type="button" class="ghost scanbtn" id="scan">${icon('camera')} Scan receipt</button><button type="button" class="ghost scanbtn" id="pump">${icon('camera')} Gas pump</button><button type="button" class="ghost scanbtn" id="manual">${icon('edit')} Enter receipt</button></div>` : ''}
     <div class="seg"><label><input type="radio" name="kind" value="expense" ${on('expense')}><span>Expense</span></label><label><input type="radio" name="kind" value="income" ${on('income')}><span>Income</span></label></div>
     <input class="big" name="amount" inputmode="decimal" autocomplete="off" placeholder="$0.00" aria-label="Amount" value="${x ? plain(x.amount_cents) : ''}" ${x ? '' : 'autofocus'}>
     <label id="catf">Category<select name="cat"><option value="">Choose…</option>${catOptions(x?.category_id, c => !c.archived || c.id === x?.category_id)}</select></label>
@@ -882,7 +913,7 @@ function txSheet(t, rule, repeat = '') {
     <div class="half"><label><span id="datel">Date</span><input type="date" name="date" value="${x?.date ?? (month === thisMonth() ? today() : month + '-01')}"></label>
     ${t ? '' : `<label>Repeats<select name="freq">${rule ? '' : '<option value="">Never</option>'}${Object.entries(FREQS).map(([k, v]) => `<option value="${k}" ${k === freq ? 'selected' : ''}>${v}</option>`).join('')}</select></label>`}</div>
     ${t ? '' : `<div id="rep"><label>Ends (optional)<input type="date" name="end" value="${rule?.end ?? ''}"></label>${rule ? `<label class="check"><input type="checkbox" name="paused" ${rule.paused ? 'checked' : ''}> Paused</label>` : ''}<p class="sub">${rule ? 'Changes apply to future entries. Ones already added stay as they are.' : 'Added automatically when someone opens this budget, including any dates missed since the start.'}</p></div>`}
-    ${t?.recurring ? '<p class="sub">Added automatically. Changes here only affect this entry; manage the repeat in Settings.</p>' : ''}`, {
+    ${t?.recurring ? '<p class="sub">Added automatically. Changes here only affect this entry; manage the repeat in Budget.</p>' : ''}`, {
     save: async fd => {
       const amount_cents = toCents(fd.get('amount')), kind = fd.get('kind'), freq = fd.get('freq');
       if (!amount_cents) throw Error('Enter an amount, like 12.50.');
@@ -1012,10 +1043,19 @@ const removePerson = id => {
 };
 
 /* ---------- events ---------- */
+function opened() {
+  if (tab === 'trends') loadStats();
+  if (tab !== 'settings') return;
+  loadTrash();
+  if (S.user.is_admin && setTab === 'admin') {
+    loadPeople();
+    api('GET', 'backup').then(b => { S.backup = b; if (tab === 'settings') render(); }, () => {});
+  }
+}
 $('#app').addEventListener('click', async e => {
   const b = e.target.closest('button'); if (!b || !S?.user) return;
   const D = b.dataset;
-  if (D.tab) { tab = D.tab; history.replaceState(null, '', '#' + tab); render(); scrollTo(0, 0); if (tab === 'trends') loadStats(); if (tab === 'settings') { loadPeople(); loadTrash(); if (S.user.is_admin) api('GET', 'backup').then(b => { S.backup = b; if (tab === 'settings') render(); }, () => {}); } }
+  if (D.tab || D.set) { if (D.set) setTab = D.set; if (D.tab) tab = D.tab; history.replaceState(null, '', '#' + tab); render(); scrollTo(0, 0); opened(); }
   else if (D.shift) { const [y, m] = month.split('-'); month = iso(new Date(y, m - 1 + +D.shift, 1)).slice(0, 7); load(); }
   else if (D.tx) openTx(D.tx);
   else if (D.receipt) openReceipt(D.receipt);
@@ -1057,5 +1097,5 @@ $('#app').addEventListener('submit', async e => {
 });
 $('#sheet').onclick = e => { if (e.target === e.currentTarget) e.currentTarget.close(); };
 $('#sheet').addEventListener('close', () => { if (!$('#sheet').open) $('#sheet').innerHTML = ''; });  // don't leave passwords or codes in the page
-document.addEventListener('visibilitychange', () => { if (!document.hidden && S?.user && data && !$('#sheet').open && tab !== 'settings' && !document.activeElement?.closest('.searchbar,.filters')) load(); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden && S?.user && data && !$('#sheet').open && tab !== 'settings' && tab !== 'budget' && !document.activeElement?.closest('.searchbar,.filters')) load(); });
 boot();
