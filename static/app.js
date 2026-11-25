@@ -631,23 +631,25 @@ const manualReceipt = () => reviewReceipt(blankReceipt(), null, bid, () => '', n
 // id is null for a receipt entered by hand.
 function reviewReceipt(x, id, b0, photos, del) {
   const pump = x.kind === 'pump', fuel = x.fuel, saved = x.status === 'saved', used = x.items.map(i => i.category_id);
-  let items = x.items.map(i => ({...i}));
+  // Show what deserves a look: new items and inconsistencies. Familiar ones are tucked away.
+  const focus = x.status === 'review' && !pump;
+  let items = x.items.map(i => ({...i, known: focus && i.by === 'memory' && !i.usual})), showKnown = false;
   const f = sheet(pump ? (saved ? 'Gas' : 'Review gas') : saved ? 'Receipt' : x.status === 'review' ? 'Review receipt' : 'Enter a receipt', `
-    ${x.note ? `<p class="err">${esc(x.note)}</p>` : ''}
+    ${x.duplicate && !saved ? '<p class="warn">⚠ You already saved one with this store, date and total. Discard this if it\'s the same.</p>' : ''}${x.note ? `<p class="err">${esc(x.note)}</p>` : ''}
     ${x.images ? `<details><summary>Show photo</summary><div class="photos">${photos(x.images)}</div></details>` : ''}
     ${fuel ? `<p class="num">${[fuel.quantity && `${fuel.quantity.toFixed(3)} ${fuel.unit || 'units'}`, fuel.price && `$${fuel.price.toFixed(3)} each`, esc(fuel.grade)].filter(Boolean).join(' · ')}</p>${saved ? '' : fuel.checked === true ? '<p class="sub">✓ The numbers on the pump agree with each other.</p>' : `<p class="warn">⚠ ${fuel.checked === false ? "The sale, quantity and price don't agree. Check the amount against the photo." : fuel.total_read ? "The amount couldn't be confirmed from the other numbers, so check it." : "The sale amount couldn't be read, so this was worked out. Check it."}</p>`}` : ''}
     <div class="half"><label>${pump ? 'Station (optional)' : 'Store'}<input name="merchant" maxlength="60" autocomplete="off" value="${esc(x.merchant)}"></label><label><span>Date${!saved && !x.date_sure ? ' <b class="warn">check</b>' : ''}</span><input type="date" name="date" value="${x.date}"></label></div>
     ${acctField(x.account_id ?? (x.status === 'saved' ? null : x.status === 'review' ? x.account_id : defaultAcct()))}${!saved && x.last4 && !x.account_id ? `<p class="sub">The receipt shows a card ending in ${esc(x.last4)}.</p>` : ''}
-    <p id="unsure" aria-live="polite"></p><div id="lines"></div>
+    <p id="unsure" aria-live="polite"></p><p id="allgood" class="sub"></p><div id="lines"></div>
     <button type="button" class="link" id="addline" ${pump ? 'hidden' : ''}>Add an item</button>
     <label class="extra" ${pump && !x.extra_cents ? 'hidden' : ''}><span>Tax, tips and discounts</span><input name="extra" inputmode="decimal" autocomplete="off" value="${x.extra_cents ? (x.extra_cents / 100).toFixed(2) : ''}" placeholder="0.00"></label>
-    <p id="sumline" class="num"></p><p class="sub">${pump ? '' : 'Each category becomes one transaction, with tax and discounts shared between them. '}Categories you choose or change are remembered.${x.images ? ' The photo is erased 14 days after scanning; the items stay.' : ''}</p>`, {
+    <p id="sumline" class="num"></p><p class="sub">${pump ? '' : 'Each category becomes one transaction, with tax and discounts shared between them. '}Ledger learns each item when you save.${x.images ? ' The photo is erased 14 days after scanning; the items stay.' : ''}</p>`, {
     label: saved ? 'Save changes' : 'Save', del, delLabel: saved ? (pump ? 'Delete' : 'Delete receipt') : 'Discard', doneDel: 'Deleted', undo: id && `restore/receipts/${id}`,
     save: async fd => {
       if (!items.length) throw Error('Add at least one item.');
       if (items.some(i => !i.category_id)) { $('.line.ask', f)?.scrollIntoView({block: 'center'}); throw Error('Choose a category for every item.'); }
-      if (items.some(i => !i.name.trim())) throw Error('Every item needs a name.');
-      if (items.some(i => !i.amount_cents)) throw Error('Every item needs an amount, like 12.50.');
+      if (items.some(i => !i.name.trim())) { if ($('#known')) $('#known').open = true; throw Error('Every item needs a name.'); }
+      if (items.some(i => !i.amount_cents)) { if ($('#known')) $('#known').open = true; } if (items.some(i => !i.amount_cents)) throw Error('Every item needs an amount, like 12.50.');
       const extra = signed(fd.get('extra'));
       if (Number.isNaN(extra)) throw Error('Enter tax, tips and discounts as a number, like 3.91 or -2.00.');
       await api(id ? 'PUT' : 'POST', 'receipts/' + (id || 'manual'), {merchant: fd.get('merchant'), date: fd.get('date'), extra_cents: extra, account_id: fd.get('account') || null, items: items.map(({k, name, amount_cents, category_id}) => ({k, name, amount_cents, category_id}))}, b0);
@@ -657,17 +659,22 @@ function reviewReceipt(x, id, b0, photos, del) {
   const ok = c => !c.archived || used.includes(c.id);
   const totals = () => {
     const left = items.filter(i => !i.category_id).length, add = items.reduce((t, i) => t + (i.amount_cents || 0), 0) + (signed(f.elements.extra.value) || 0);
+    const fresh = focus ? items.filter(i => !i.known).length : 0;
     $('#unsure').textContent = left ? `${left} item${left === 1 ? ' needs' : 's need'} a category` : '';
+    $('#allgood').textContent = !focus || left ? '' : fresh ? `${fresh} item${fresh === 1 ? '' : 's'} to check` : x.duplicate ? '' : '✓ Nothing new here. Check the date and total, then save.';
     const off = x.total_cents ? add - x.total_cents : 0;
     $('#sumline').innerHTML = `<b>Total ${exact(add)}</b>${off ? ` <span class="warn">⚠ The receipt says ${exact(x.total_cents)}. Check for a missed or misread item.</span>` : ''}`;
   };
   const draw = () => {
-    $('#lines').innerHTML = items.map((i, n) => {
+    const row = (i, n) => {
       const live = id => !i.category_id && id && data.categories.find(c => c.id === id && !c.archived), g = live(i.guess), g2 = live(i.guess2);
       return `<div class="line ${i.category_id ? '' : 'ask'}" data-n="${n}"><div class="l1"><input name="n" maxlength="80" aria-label="Item" autocomplete="off" value="${esc(i.name)}"><input name="a" inputmode="decimal" aria-label="Amount" autocomplete="off" value="${i.amount_cents ? (i.amount_cents / 100).toFixed(2) : ''}"><button type="button" class="iconbtn" data-rm aria-label="Remove ${esc(i.name)}">${icon('x')}</button></div>
-        ${i.means && norm(i.means) !== norm(i.name) ? `<span class="sub">${esc(i.means)}</span>` : ''}
-        <div class="l2"><select name="c" aria-label="Category for ${esc(i.name)}"><option value="">Choose a category…</option>${catOptions(i.category_id, ok)}</select>${g ? `<button type="button" class="mini" data-guess>${esc(catName(g.id).name)}?</button>${g2 ? `<button type="button" class="mini" data-guess2>${esc(catName(g2.id).name)}?</button>` : ''}` : i.by === 'memory' ? '<span class="sub">Remembered</span>' : ''}</div></div>`;
-    }).join('');
+        ${i.means && norm(i.means) !== norm(i.name) ? `<span class="sub">${esc(i.means)}</span>` : ''}${i.usual ? `<span class="warn">⚠ Last time this was ${exact(i.usual)}</span>` : ''}
+        <div class="l2"><select name="c" aria-label="Category for ${esc(i.name)}"><option value="">Choose a category…</option>${catOptions(i.category_id, ok)}</select>${g ? `<button type="button" class="mini" data-guess>${esc(catName(g.id).name)}?</button>${g2 ? `<button type="button" class="mini" data-guess2>${esc(catName(g2.id).name)}?</button>` : ''}` : i.by === 'memory' ? '<span class="sub">Remembered</span>' : focus && i.by === 'ai' ? '<span class="sub">New</span>' : ''}</div></div>`;
+    };
+    const all = items.map((i, n) => [i, n]), look = all.filter(([i]) => !i.known), known = all.filter(([i]) => i.known);
+    $('#lines').innerHTML = look.map(a => row(...a)).join('') + (known.length ? `<details id="known" ${showKnown ? 'open' : ''}><summary>${known.length} familiar item${known.length === 1 ? '' : 's'}, ${exact(known.reduce((t, [i]) => t + i.amount_cents, 0))}</summary><div class="knownlist">${known.map(a => row(...a)).join('')}</div></details>` : '');
+    if ($('#known')) $('#known').ontoggle = e => showKnown = e.target.open;
     totals();
   };
   const norm = v => v.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
@@ -706,7 +713,7 @@ async function memorySheet() {
   let m;
   try { m = (await api('GET', 'memory')).items; } catch (e) { return toast(e.message); }
   const live = id => data.categories.some(c => c.id === id && !c.archived);
-  const f = sheet('Remembered items', `<p class="sub">Used to sort your receipts. To change one, change its category on a receipt, or forget it here.</p><div class="trash">${m.map(x => `<div class="setrow"><span class="grow"><span class="name">${esc(x.label)}</span><br><span class="sub">${esc(live(x.category_id) ? catName(x.category_id).name : 'Removed category')}${x.store ? ' · ' + esc(x.store) : ''}</span></span><button type="button" class="mini danger" data-forget="${x.id}">Forget</button></div>`).join('') || '<p class="sub">Nothing yet. Choices you make while reviewing receipts appear here.</p>'}</div>`, {});
+  const f = sheet('Remembered items', `<p class="sub">Used to sort your receipts. To change one, change its category on a receipt, or forget it here to be asked again.</p><div class="trash">${m.map(x => `<div class="setrow"><span class="grow"><span class="name">${esc(x.label)}</span><br><span class="sub">${x.mixed ? 'Different each time' : esc(live(x.category_id) ? catName(x.category_id).name : 'Removed category')}${x.store ? ' · ' + esc(x.store) : ''}</span></span><button type="button" class="mini danger" data-forget="${x.id}">Forget</button></div>`).join('') || '<p class="sub">Nothing yet. Choices you make while reviewing receipts appear here.</p>'}</div>`, {});
   $$('[data-forget]', f).forEach(b => b.onclick = async () => { try { await api('DELETE', 'memory/' + b.dataset.forget); b.closest('.setrow').remove(); } catch (e) { $('.err', f).textContent = e.message; } });
 }
 async function scanningSheet() {
@@ -864,7 +871,7 @@ const setSharing = () => `<div class="settings even"><div class="stack">
 const setReceipts = () => `<div class="settings even"><div class="stack">
     <section class="card pad"><div><h2>Scanning</h2><p class="sub">${S.scanning ? 'On. Use Add transaction, then Scan receipt or Gas pump.' : `Photograph receipts and gas pumps, and have Ledger fill them in. Needs an Ollama server with AI models.${S.user.is_admin ? '' : ' Ask your administrator to set it up.'}`}</p></div>${S.user.is_admin ? `<button class="${S.scanning ? 'ghost' : 'btn'}" data-act="scanning">${S.scanning ? 'Change scanning setup' : 'Set up scanning'}</button>` : ''}</section>
   </div><div class="stack">
-    <section class="card pad"><div><h2>Remembered items</h2><p class="sub">The categories you've chosen for receipt items, used to sort the next ones.</p></div><button class="ghost" data-act="memory">View remembered items</button></section>
+    <section class="card pad"><div><h2>Remembered items</h2><p class="sub">What Ledger has learned from receipts you've saved, used to sort the next ones.</p></div><button class="ghost" data-act="memory">View remembered items</button></section>
   </div></div>`;
 const setAdmin = () => `<div class="settings even"><div class="stack">
     <section class="card pad"><div><h2>People</h2><p class="sub">Everyone has their own private budget.</p></div>

@@ -821,11 +821,11 @@ class Receipts(Base):
         id_, x = self.scan(u)
         self.status(u("PUT", "receipts/" + id_, self.body(x, u.food, u.home, u.home)), 200)
         kept = {m["label"]: m["category_id"] for m in u("GET", "memory")[1]["items"]}
-        self.assertEqual(kept, {"PAPER TWL": u.home, "XQZ 9": u.home})  # what the person decided, not what the AI was sure of
+        self.assertEqual(kept, {"MILK 1GAL 00412345": u.food, "PAPER TWL": u.home, "XQZ 9": u.home})  # every line, confirmed by saving
         FakeOllama.seen = []
         id2, x = self.scan(u)
-        self.assertEqual([(i["category_id"], i["by"]) for i in x["items"]], [(u.food, "ai"), (u.home, "memory"), (u.home, "memory")])
-        self.assertNotIn("XQZ", re.search(r"Items:(.*)", FakeOllama.seen[1]["messages"][0]["content"], re.S)[1])  # no need to ask again
+        self.assertEqual([(i["category_id"], i["by"]) for i in x["items"]], [(u.food, "memory"), (u.home, "memory"), (u.home, "memory")])
+        self.assertEqual(len(FakeOllama.seen), 1)  # nothing new, so no need to ask about categories at all
         # moving an item, even after saving, is remembered too
         self.status(u("PUT", "receipts/" + id2, self.body(x, u.food, u.home, u.home)), 200)
         x = u("GET", "receipts/" + id2)[1]
@@ -843,6 +843,57 @@ class Receipts(Base):
         FakeOllama.reply["sort"] = lambda b: {"items": []}
         _, x = self.scan(u)
         self.assertEqual([i["category_id"] for i in x["items"]], [None, None, None])
+
+    def test_inconsistencies_stand_out(self):
+        u = self.user("kat")
+        id_, x = self.scan(u)
+        self.assertFalse([i for i in x["items"] if "usual" in i])
+        self.status(u("PUT", "receipts/" + id_, self.body(x, u.food, u.home, u.home)), 200)
+        for price, odd in ((4.2, False), (8.0, False), (12.0, False), (40.0, False), (5.9, True), (2.5, True), (1.0, False), (-4.0, True)):
+            FakeOllama.reply["read"] = lambda b: {**self.RECEIPT, "items": [{"name": "MILK 1GAL", "amount": price}, {"name": "PAPER TWL", "amount": 60}]}
+            id_, x = self.scan(u)
+            self.assertEqual(x["items"][0].get("usual"), 400 if odd else None, price)
+            self.status(u("DELETE", "receipts/" + id_), 200)
+        # the same item in two categories on one receipt: keep asking
+        FakeOllama.reply["read"] = lambda b: {**self.RECEIPT, "items": [{"name": "GIFT", "amount": 4}, {"name": "GIFT", "amount": 4}]}
+        id_, x = self.scan(u)
+        self.status(u("PUT", "receipts/" + id_, self.body(x, u.food, u.home)), 200)
+        x = self.scan(u)[1]
+        self.assertEqual([i["category_id"] for i in x["items"]], [None, None])
+        # settled next time
+        self.status(u("PUT", "receipts/" + x["id"], self.body(x, u.home, u.home)), 200)
+        self.assertEqual([i["category_id"] for i in self.scan(u)[1]["items"]], [u.home, u.home])
+
+    def test_duplicates_are_flagged(self):
+        u = self.user("moe")
+        id_, x = self.scan(u)
+        self.assertFalse(x["duplicate"])
+        self.status(u("PUT", "receipts/" + id_, self.body(x, u.food, u.home, u.home)), 200)
+        self.assertTrue(self.scan(u)[1]["duplicate"])
+        FakeOllama.reply["read"] = lambda b: {**self.RECEIPT, "tax": 0.76}
+        self.assertFalse(self.scan(u)[1]["duplicate"])
+        FakeOllama.reply["read"] = lambda b: self.RECEIPT
+        self.status(u("DELETE", "receipts/" + id_), 200)
+        self.assertFalse(self.scan(u)[1]["duplicate"])
+
+    def test_earlier_receipts_teach_once(self):
+        u = self.user("lex", encrypt=True)
+        id_, x = self.scan(u)
+        self.status(u("PUT", "receipts/" + id_, self.body(x, u.food, u.home, u.home)), 200)
+        bid = u.id
+        self.stop()  # as if saved by a version that didn't remember every line
+        c = sqlite3.connect(self.path)
+        c.execute("DELETE FROM memory WHERE budget_id=?", (bid,))
+        c.execute("DELETE FROM config WHERE key=?", ("learned:" + bid,))
+        c.commit()
+        c.close()
+        type(self).proc, type(self).port = start(self.path)
+        u.port = self.admin.port = self.port
+        x = self.scan(u)[1]
+        self.assertEqual([i["by"] for i in x["items"]], ["memory"] * 3)
+        for m in u("GET", "memory")[1]["items"]:
+            self.status(u("DELETE", "memory/" + m["id"]), 200)
+        self.assertEqual([i["by"] for i in self.scan(u)[1]["items"]][1:], [None, None])  # forgotten stays forgotten
 
     def test_bad_answers_are_contained(self):
         u = self.user("di")

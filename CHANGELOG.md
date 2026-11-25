@@ -2,6 +2,12 @@
 
 Newest first. Every build is a git tag; "released" means it went to production.
 
+## v0.3.2 (build 17)
+- Every line item is learned when a receipt is saved, including from receipts saved earlier.
+- Reviewing shows only new items and inconsistencies, such as an unusual price; familiar items are tucked away.
+- A warning if the same receipt seems to be saved already.
+- New checkbook icon.
+
 ## v0.3.1 (build 16)
 - Budget has its own page; Settings is split into General, Sharing, Receipts and Admin.
 - Scan receipt and Gas pump are always offered, and explain what's needed if scanning isn't set up.

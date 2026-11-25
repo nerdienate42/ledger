@@ -25,5 +25,6 @@
 - Browser behavior isn't covered by the automated tests, only the server
 
 ## Ideas
+- Save receipts automatically when nothing is new or inconsistent (off by default; the checks are agreed)
 - Basic receipt reading without AI (Tesseract), so scanning works for people without Ollama
 - One-command install (Docker Compose) with an optional Ollama service

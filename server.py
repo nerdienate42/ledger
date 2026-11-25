@@ -44,7 +44,7 @@ HOSTS = set(os.environ.get("LEDGER_HOSTS", "localhost,ledger,ledger.local,ledger
 HTTPS_PORT = os.environ.get("LEDGER_HTTPS_PORT", "443")
 PROXY_IP = os.environ.get("LEDGER_PROXY_IP", "")  # an outer reverse proxy, if any
 HOSTS |= {h for h in re.split(r"[ ,]+", os.environ.get("LEDGER_DOMAIN", "").lower()) if h}
-VERSION, BUILD = "0.3.1", 16  # bump BUILD for every build handed over for review
+VERSION, BUILD = "0.3.2", 17  # bump BUILD for every build handed over for review
 SESSION_DAYS = 30
 INVITE_DAYS = 7
 TRASH_DAYS = 30
@@ -1081,6 +1081,16 @@ def category_choices(c, bd):
     return [(x["id"], (live[x["parent"]]["name"] + " > " if x["parent"] in live else "") + x["name"]) for x in live.values()]
 
 
+def is_duplicate(c, bd, data):
+    """Whether a receipt with the same store, date and total is already saved."""
+    total = lambda x: sum(i["amount_cents"] for i in x.get("items", ())) + x.get("extra_cents", 0)
+    for r in c.execute("SELECT * FROM receipts WHERE budget_id=? AND status='saved' AND deleted IS NULL", (bd["id"],)).fetchall():
+        x = open_json(bd["dek"], r["data"], aad("receipts", bd, r["id"]))
+        if x.get("date") == data["date"] and total(x) == total(data) and receipts.norm_store(x.get("merchant", "")) == receipts.norm_store(data["merchant"]):
+            return True
+    return False
+
+
 def put_receipt(c, bd, id_, status, data):
     c.execute("UPDATE receipts SET status=?,data=? WHERE id=?", (status, seal_json(bd["dek"], data, aad("receipts", bd, id_)), id_))
 
@@ -1141,6 +1151,7 @@ def scan_job(bd, id_, config, today, about):
             try:
                 if not images:
                     raise receipts.ScanError("The photo has been erased.")
+                learn_from_past(c, bd)
                 status, cats, memory = "review", category_choices(c, bd), list_rows(c, bd, "memory")
                 if about.get("kind") == "pump":
                     data = receipts.read_pump(config["url"], config["model"], images, dt.date.fromisoformat(about["taken"]), progress)
@@ -1151,6 +1162,7 @@ def scan_job(bd, id_, config, today, about):
                         receipts.categorize(config["url"], config["text_model"] or config["model"], data, cats, memory, progress, config.get("check_model", ""))
                     except receipts.ScanError as e:
                         data["note"] = f"Categories couldn't be suggested this time. {e}"
+                data["duplicate"] = is_duplicate(c, bd, data)
                 if not about.get("account_id"):
                     data["account_id"] = match_account(c, bd, data.get("last4", ""))
                 with SCAN_LOCK:
@@ -1210,13 +1222,38 @@ def receipt_row(c, bd, id_):
     return r, open_json(bd["dek"], r["data"], aad("receipts", bd, id_))
 
 
-def remember(c, bd, store, name, cat):
-    entry = {"store": receipts.norm_store(store), "item": receipts.norm(name), "label": name, "category_id": cat, "at": time.time()}
-    if not entry["item"]:
-        return
+def memory_id(bd, store, name):
     # One entry per store and item; the keyed id reveals neither.
-    id_ = hmac.new(bd["dek"], f"{entry['store']}|{entry['item']}".encode(), "sha256").hexdigest()[:16]
-    c.execute("INSERT OR REPLACE INTO memory VALUES(?,?,?)", (id_, bd["id"], seal_json(bd["dek"], entry, aad("memory", bd, id_))))
+    return hmac.new(bd["dek"], f"{receipts.norm_store(store)}|{receipts.norm(name)}".encode(), "sha256").hexdigest()[:16]
+
+
+def learn(c, bd, store, items, only_new=False):
+    """Remember every line of a receipt someone has confirmed. An item put in two categories at once
+    is remembered as mixed, so we keep asking about it."""
+    seen = {}
+    for x in items:
+        if receipts.norm(x["name"]):
+            seen.setdefault(receipts.norm(x["name"]), []).append(x)
+    for same in seen.values():
+        last, id_ = same[-1], memory_id(bd, store, same[-1]["name"])
+        if only_new and c.execute("SELECT 1 FROM memory WHERE id=? AND budget_id=?", (id_, bd["id"])).fetchone():
+            continue
+        entry = {"store": receipts.norm_store(store), "item": receipts.norm(last["name"]), "label": last["name"], "category_id": last["category_id"],
+                 "at": time.time(), "price": last["amount_cents"], "mixed": len({x["category_id"] for x in same}) > 1}
+        c.execute("INSERT OR REPLACE INTO memory VALUES(?,?,?)", (id_, bd["id"], seal_json(bd["dek"], entry, aad("memory", bd, id_))))
+
+
+def learn_from_past(c, bd):
+    """Once per budget: receipts saved before every line was remembered still teach us."""
+    flag = "learned:" + bd["id"]
+    if c.execute("SELECT 1 FROM config WHERE key=?", (flag,)).fetchone():
+        return
+    with writing(c):
+        for r in c.execute("SELECT * FROM receipts WHERE budget_id=? AND status='saved' AND deleted IS NULL ORDER BY created DESC", (bd["id"],)).fetchall():
+            x = open_json(bd["dek"], r["data"], aad("receipts", bd, r["id"]))
+            if x.get("kind") != "pump":
+                learn(c, bd, x.get("merchant", ""), x.get("items", ()), only_new=True)
+        c.execute("INSERT OR REPLACE INTO config VALUES(?,'1')", (flag,))
 
 
 def save_receipt(c, bd, u, id_, b):
@@ -1251,10 +1288,7 @@ def save_receipt(c, bd, u, id_, b):
         raise Bad(str(e))
     if any(not 0 < v <= MAX_CENTS for v in totals.values()):
         raise Bad("Each category's items must add up to more than zero.")
-    # Remember what a person decided: anything we weren't sure of, or that they changed.
-    for x in items:
-        if (before.get(x["k"]) or {}).get("category_id") != x["category_id"]:
-            remember(c, bd, store, x["name"], x["category_id"])
+    learn(c, bd, store, items)
     for k, x in enumerate(items):
         x["k"] = k
     account = parse_account_id(c, bd, b, old.get("account_id"))

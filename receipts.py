@@ -321,12 +321,29 @@ def recall(memory, store, name):
     same = [m for m in memory if m["item"] == name]
     here = [m for m in same if m["store"] == store]
     if here:
-        return max(here, key=lambda m: m["at"])["category_id"], True
+        last = max(here, key=lambda m: m["at"])
+        return last["category_id"], not last.get("mixed")
     if same:  # known from another store: sure only if every store agrees
-        return max(same, key=lambda m: m["at"])["category_id"], len({m["category_id"] for m in same}) == 1
+        return max(same, key=lambda m: m["at"])["category_id"], len({m["category_id"] for m in same}) == 1 and not any(m.get("mixed") for m in same)
     close = [(difflib.SequenceMatcher(None, m["item"], name).ratio(), m) for m in memory if m["store"] == store]
     best = max(close, key=lambda x: x[0], default=(0, None))
     return (best[1]["category_id"], False) if best[0] >= .8 else (None, False)
+
+
+def usual_price(memory, store, name):
+    """What this item cost last time at this store, or None."""
+    store, name = norm_store(store), norm(name)
+    here = [m for m in memory if m["store"] == store and m["item"] == name and m.get("price")]
+    return max(here, key=lambda m: m["at"])["price"] if here else None
+
+
+def odd_price(now, usual):
+    """Different enough to be a misread. Whole multiples are just a different quantity."""
+    if not usual or now <= 0 or usual <= 0:
+        return bool(usual) and (now < 0) != (usual < 0)
+    big, small = max(now, usual), min(now, usual)
+    times = round(big / small)
+    return big > small * 1.4 and not (2 <= times <= 12 and abs(big - small * times) <= max(2, small * times * .02))
 
 
 def categorize(url, model, receipt, cats, memory, progress=lambda stage, n=0, of=0: None, second=""):
@@ -338,6 +355,9 @@ def categorize(url, model, receipt, cats, memory, progress=lambda stage, n=0, of
     for x in receipt["items"]:
         got, sure = recall(memory, receipt["merchant"], x["name"])
         x.update(category_id=got if sure else None, guess=None if sure else got, by="memory" if sure else None)
+        usual = usual_price(memory, receipt["merchant"], x["name"])
+        if odd_price(x["amount_cents"], usual):
+            x["usual"] = usual
         if not got:
             ask_for.append(x)
     if not ask_for or not cats:
