@@ -2,6 +2,9 @@
 
 Newest first. Every build is a git tag; "released" means it went to production.
 
+## v0.3.3 (build 20)
+- Phone layout: date boxes no longer overlap on iPhones, form fields match, and every screen was checked for overlaps, clipped text and small buttons.
+
 ## v0.3.3 (build 19)
 - Fixed: gas pump purchases were left out of spending totals. Ones already saved now count too.
 - Merge one category into another, with its entries, receipts, learned items, recurring items, sub-categories and budget.

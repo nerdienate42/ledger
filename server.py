@@ -45,7 +45,7 @@ HOSTS = set(os.environ.get("LEDGER_HOSTS", "localhost,ledger,ledger.local,ledger
 HTTPS_PORT = os.environ.get("LEDGER_HTTPS_PORT", "443")
 PROXY_IP = os.environ.get("LEDGER_PROXY_IP", "")  # an outer reverse proxy, if any
 HOSTS |= {h for h in re.split(r"[ ,]+", os.environ.get("LEDGER_DOMAIN", "").lower()) if h}
-VERSION, BUILD = "0.3.3", 19  # bump BUILD for every build handed over for review
+VERSION, BUILD = "0.3.3", 20  # bump BUILD for every build handed over for review
 SESSION_DAYS = 30
 INVITE_DAYS = 7
 TRASH_DAYS = 30
@@ -1940,7 +1940,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(code)
         for k, v in {"Content-Type": ctype + "; charset=utf-8", "Content-Length": str(len(body)),
                      "Cache-Control": cache, "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer",
-                     "Content-Security-Policy": "default-src 'self'; style-src 'self' 'unsafe-inline'; "
+                     "Content-Security-Policy": "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
                                                 "frame-ancestors 'none'; base-uri 'none'; form-action 'self'"}.items():
             self.send_header(k, v)
         if self.set_token is not None and code == 200:
