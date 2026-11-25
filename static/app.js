@@ -92,6 +92,50 @@ const switcher = () => !S.shared.length ? '' : `<select class="switch" aria-labe
 
 const httpsUrl = hash => `https://${location.hostname}${S.https_port === '443' ? '' : ':' + S.https_port}/${hash}`;
 
+/* ---------- notifications ---------- */
+const canPush = () => isSecureContext && 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+const isIOS = () => /iphone|ipad|ipod/i.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+let pushSub;  // undefined until checked
+async function checkPush() {
+  if (!canPush()) return;
+  try { pushSub = await (await navigator.serviceWorker.getRegistration())?.pushManager.getSubscription() ?? null; } catch { pushSub = null; }
+  // Keep the server's copy current, and make it this person's if they've just signed in here.
+  if (pushSub && Notification.permission === 'granted') try { await api('POST', 'push', {subscription: pushSub.toJSON()}); } catch {}
+  if (tab === 'settings' && setTab === 'general' && !$('#sheet').open) render();
+}
+async function pushOn() {
+  try {
+    if (await Notification.requestPermission() !== 'granted') throw Error("Notifications are blocked. Allow them for this site in your browser's or phone's settings.");
+    const {key} = await api('GET', 'push');
+    await navigator.serviceWorker.register('/sw.js');
+    const reg = await navigator.serviceWorker.ready, raw = Uint8Array.from(atob(key.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
+    await (await reg.pushManager.getSubscription())?.unsubscribe();
+    pushSub = await reg.pushManager.subscribe({userVisibleOnly: true, applicationServerKey: raw});
+    await api('POST', 'push', {subscription: pushSub.toJSON()});
+    toast('Notifications are on');
+  } catch (e) { toast(e.message); }
+  render();
+}
+async function pushOff() {
+  const s = pushSub; pushSub = null;
+  if (s) { try { await api('DELETE', 'push', {endpoint: s.endpoint}); } catch {} try { await s.unsubscribe(); } catch {} }
+}
+async function pushTest() { try { await api('POST', 'push/test'); toast('Sent. It should arrive in a few seconds.'); } catch (e) { toast(e.message); } }
+function pushCard() {
+  const head = '<div><h2>Notifications</h2><p class="sub">Get told on this device when a scanned receipt is ready.</p></div>';
+  const why = !isSecureContext ? `Notifications need HTTPS with a certificate this device trusts. You're using plain HTTP.`
+    : !canPush() ? (isIOS() ? 'On an iPhone or iPad, add Ledger to your home screen first (Share, then Add to Home Screen), then open it from there.' : "This browser doesn't support notifications.")
+    : Notification.permission === 'denied' ? "Blocked for this site. Allow notifications in your browser's or phone's settings, then reload." : '';
+  if (why) return `<section class="card pad">${head}<p class="sub">${why}</p></section>`;
+  return `<section class="card pad">${head}<div class="setrow"><span>This device</span><b>${pushSub ? 'On' : 'Off'}</b></div>${pushSub ? '<button class="ghost" data-act="pushtest">Send a test</button><button class="ghost" data-act="pushoff">Turn off</button>' : '<button class="btn" data-act="pushon">Turn on</button>'}</section>`;
+}
+async function goReceipt(id, b = '') {
+  if (b !== bid) { if (b && !S.shared.some(x => x.id === b)) return; await openBudget(b); }
+  if (!$('#view')) { shell(); await load(); }
+  await load(); openReceipt(id);
+}
+navigator.serviceWorker?.addEventListener('message', e => { if (S?.user && /^[0-9a-f]{16}$/.test(e.data?.receipt)) goReceipt(e.data.receipt, e.data.b || ''); });
+
 /* ---------- start ---------- */
 async function boot() {
   try { S = await api('GET', 'state'); }
@@ -108,7 +152,10 @@ async function boot() {
     catch (e) { toast(e.message); }
   }
   if (cur_budget() && !cur_budget().onboarded) return wizard(cur_budget());
-  shell(); load().then(opened);
+  const rec = /^#receipt=([0-9a-f]{16})(?:\.([0-9a-f]{16}))?$/.exec(location.hash);
+  if (rec) history.replaceState(null, '', location.pathname);
+  shell(); load().then(opened).then(() => rec && goReceipt(rec[1], rec[2] || ''));
+  checkPush();
 }
 function authView(mode, invite) {
   const F = {
@@ -137,7 +184,7 @@ function authView(mode, invite) {
     if (mode === 'register') { b.encrypt = 'encrypt' in b; b.require_https = 'require_https' in b; }
     if ('again' in b && b.again !== b.password) throw Error("The passwords don't match.");
     const r = await api('POST', mode, {...b, invite});
-    if (!location.hash.startsWith('#join=')) history.replaceState(null, '', location.pathname);
+    if (!/^#(join|receipt)=/.test(location.hash)) history.replaceState(null, '', location.pathname);
     tab = 'overview'; month = thisMonth();
     r.recovery ? recoveryView(r.recovery) : boot();
   });
@@ -201,7 +248,7 @@ function wizard(shared) {
 }
 
 /* ---------- app shell ---------- */
-async function signOut() { try { await api('POST', 'logout'); } catch {} setBudget(''); data = people = null; history.replaceState(null, '', location.pathname); boot(); }
+async function signOut() { await pushOff(); try { await api('POST', 'logout'); } catch {} setBudget(''); data = people = null; history.replaceState(null, '', location.pathname); boot(); }
 const themeBtn = () => { const d = document.documentElement.dataset.theme === 'dark'; return `<button class="iconbtn" data-act="theme" aria-label="Switch to ${d ? 'light' : 'dark'} mode" title="Switch to ${d ? 'light' : 'dark'} mode">${icon(d ? 'sun' : 'moon')}</button>`; };
 function shell() {
   const nav = t => `<button class="nav" data-tab="${t}">${icon(t)}<span>${t === 'trends' ? 'Stats' : TABS[t]}</span></button>`;
@@ -631,23 +678,25 @@ const manualReceipt = () => reviewReceipt(blankReceipt(), null, bid, () => '', n
 // id is null for a receipt entered by hand.
 function reviewReceipt(x, id, b0, photos, del) {
   const pump = x.kind === 'pump', fuel = x.fuel, saved = x.status === 'saved', used = x.items.map(i => i.category_id);
-  let items = x.items.map(i => ({...i}));
+  // Show what deserves a look: new items and inconsistencies. Familiar ones are tucked away.
+  const focus = x.status === 'review' && !pump;
+  let items = x.items.map(i => ({...i, known: focus && i.by === 'memory'})), showKnown = false;
   const f = sheet(pump ? (saved ? 'Gas' : 'Review gas') : saved ? 'Receipt' : x.status === 'review' ? 'Review receipt' : 'Enter a receipt', `
-    ${x.note ? `<p class="err">${esc(x.note)}</p>` : ''}
+    ${x.duplicate && !saved ? '<p class="warn">⚠ You already saved one with this store, date and total. Discard this if it\'s the same.</p>' : ''}${x.note ? `<p class="err">${esc(x.note)}</p>` : ''}
     ${x.images ? `<details><summary>Show photo</summary><div class="photos">${photos(x.images)}</div></details>` : ''}
     ${fuel ? `<p class="num">${[fuel.quantity && `${fuel.quantity.toFixed(3)} ${fuel.unit || 'units'}`, fuel.price && `$${fuel.price.toFixed(3)} each`, esc(fuel.grade)].filter(Boolean).join(' · ')}</p>${saved ? '' : fuel.checked === true ? '<p class="sub">✓ The numbers on the pump agree with each other.</p>' : `<p class="warn">⚠ ${fuel.checked === false ? "The sale, quantity and price don't agree. Check the amount against the photo." : fuel.total_read ? "The amount couldn't be confirmed from the other numbers, so check it." : "The sale amount couldn't be read, so this was worked out. Check it."}</p>`}` : ''}
     <div class="half"><label>${pump ? 'Station (optional)' : 'Store'}<input name="merchant" maxlength="60" autocomplete="off" value="${esc(x.merchant)}"></label><label><span>Date${!saved && !x.date_sure ? ' <b class="warn">check</b>' : ''}</span><input type="date" name="date" value="${x.date}"></label></div>
     ${acctField(x.account_id ?? (x.status === 'saved' ? null : x.status === 'review' ? x.account_id : defaultAcct()))}${!saved && x.last4 && !x.account_id ? `<p class="sub">The receipt shows a card ending in ${esc(x.last4)}.</p>` : ''}
-    <p id="unsure" aria-live="polite"></p><div id="lines"></div>
+    <p id="unsure" aria-live="polite"></p><p id="allgood" class="sub"></p><div id="lines"></div>
     <button type="button" class="link" id="addline" ${pump ? 'hidden' : ''}>Add an item</button>
     <label class="extra" ${pump && !x.extra_cents ? 'hidden' : ''}><span>Tax, tips and discounts</span><input name="extra" inputmode="decimal" autocomplete="off" value="${x.extra_cents ? (x.extra_cents / 100).toFixed(2) : ''}" placeholder="0.00"></label>
-    <p id="sumline" class="num"></p><p class="sub">${pump ? '' : 'Each category becomes one transaction, with tax and discounts shared between them. '}Categories you choose or change are remembered.${x.images ? ' The photo is erased 14 days after scanning; the items stay.' : ''}</p>`, {
+    <p id="sumline" class="num"></p><p class="sub">${pump ? '' : 'Each category becomes one transaction, with tax and discounts shared between them. '}Ledger learns each item when you save.${x.images ? ' The photo is erased 14 days after scanning; the items stay.' : ''}</p>`, {
     label: saved ? 'Save changes' : 'Save', del, delLabel: saved ? (pump ? 'Delete' : 'Delete receipt') : 'Discard', doneDel: 'Deleted', undo: id && `restore/receipts/${id}`,
     save: async fd => {
       if (!items.length) throw Error('Add at least one item.');
       if (items.some(i => !i.category_id)) { $('.line.ask', f)?.scrollIntoView({block: 'center'}); throw Error('Choose a category for every item.'); }
-      if (items.some(i => !i.name.trim())) throw Error('Every item needs a name.');
-      if (items.some(i => !i.amount_cents)) throw Error('Every item needs an amount, like 12.50.');
+      if (items.some(i => !i.name.trim())) { if ($('#known')) $('#known').open = true; throw Error('Every item needs a name.'); }
+      if (items.some(i => !i.amount_cents)) { if ($('#known')) $('#known').open = true; } if (items.some(i => !i.amount_cents)) throw Error('Every item needs an amount, like 12.50.');
       const extra = signed(fd.get('extra'));
       if (Number.isNaN(extra)) throw Error('Enter tax, tips and discounts as a number, like 3.91 or -2.00.');
       await api(id ? 'PUT' : 'POST', 'receipts/' + (id || 'manual'), {merchant: fd.get('merchant'), date: fd.get('date'), extra_cents: extra, account_id: fd.get('account') || null, items: items.map(({k, name, amount_cents, category_id}) => ({k, name, amount_cents, category_id}))}, b0);
@@ -657,17 +706,22 @@ function reviewReceipt(x, id, b0, photos, del) {
   const ok = c => !c.archived || used.includes(c.id);
   const totals = () => {
     const left = items.filter(i => !i.category_id).length, add = items.reduce((t, i) => t + (i.amount_cents || 0), 0) + (signed(f.elements.extra.value) || 0);
+    const fresh = focus ? items.filter(i => !i.known).length : 0;
     $('#unsure').textContent = left ? `${left} item${left === 1 ? ' needs' : 's need'} a category` : '';
+    $('#allgood').textContent = !focus || left ? '' : fresh ? `${fresh} item${fresh === 1 ? '' : 's'} to check` : x.duplicate ? '' : '✓ Nothing new here. Check the date and total, then save.';
     const off = x.total_cents ? add - x.total_cents : 0;
     $('#sumline').innerHTML = `<b>Total ${exact(add)}</b>${off ? ` <span class="warn">⚠ The receipt says ${exact(x.total_cents)}. Check for a missed or misread item.</span>` : ''}`;
   };
   const draw = () => {
-    $('#lines').innerHTML = items.map((i, n) => {
+    const row = (i, n) => {
       const live = id => !i.category_id && id && data.categories.find(c => c.id === id && !c.archived), g = live(i.guess), g2 = live(i.guess2);
       return `<div class="line ${i.category_id ? '' : 'ask'}" data-n="${n}"><div class="l1"><input name="n" maxlength="80" aria-label="Item" autocomplete="off" value="${esc(i.name)}"><input name="a" inputmode="decimal" aria-label="Amount" autocomplete="off" value="${i.amount_cents ? (i.amount_cents / 100).toFixed(2) : ''}"><button type="button" class="iconbtn" data-rm aria-label="Remove ${esc(i.name)}">${icon('x')}</button></div>
         ${i.means && norm(i.means) !== norm(i.name) ? `<span class="sub">${esc(i.means)}</span>` : ''}
-        <div class="l2"><select name="c" aria-label="Category for ${esc(i.name)}"><option value="">Choose a category…</option>${catOptions(i.category_id, ok)}</select>${g ? `<button type="button" class="mini" data-guess>${esc(catName(g.id).name)}?</button>${g2 ? `<button type="button" class="mini" data-guess2>${esc(catName(g2.id).name)}?</button>` : ''}` : i.by === 'memory' ? '<span class="sub">Remembered</span>' : ''}</div></div>`;
-    }).join('');
+        <div class="l2"><select name="c" aria-label="Category for ${esc(i.name)}"><option value="">Choose a category…</option>${catOptions(i.category_id, ok)}</select>${g ? `<button type="button" class="mini" data-guess>${esc(catName(g.id).name)}?</button>${g2 ? `<button type="button" class="mini" data-guess2>${esc(catName(g2.id).name)}?</button>` : ''}` : i.by === 'memory' ? '<span class="sub">Remembered</span>' : focus && i.by === 'ai' ? '<span class="sub">New</span>' : ''}</div></div>`;
+    };
+    const all = items.map((i, n) => [i, n]), look = all.filter(([i]) => !i.known), known = all.filter(([i]) => i.known);
+    $('#lines').innerHTML = look.map(a => row(...a)).join('') + (known.length ? `<details id="known" ${showKnown ? 'open' : ''}><summary>${known.length} familiar item${known.length === 1 ? '' : 's'}, ${exact(known.reduce((t, [i]) => t + i.amount_cents, 0))}</summary><div class="knownlist">${known.map(a => row(...a)).join('')}</div></details>` : '');
+    if ($('#known')) $('#known').ontoggle = e => showKnown = e.target.open;
     totals();
   };
   const norm = v => v.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
@@ -706,7 +760,7 @@ async function memorySheet() {
   let m;
   try { m = (await api('GET', 'memory')).items; } catch (e) { return toast(e.message); }
   const live = id => data.categories.some(c => c.id === id && !c.archived);
-  const f = sheet('Remembered items', `<p class="sub">Used to sort your receipts. To change one, change its category on a receipt, or forget it here.</p><div class="trash">${m.map(x => `<div class="setrow"><span class="grow"><span class="name">${esc(x.label)}</span><br><span class="sub">${esc(live(x.category_id) ? catName(x.category_id).name : 'Removed category')}${x.store ? ' · ' + esc(x.store) : ''}</span></span><button type="button" class="mini danger" data-forget="${x.id}">Forget</button></div>`).join('') || '<p class="sub">Nothing yet. Choices you make while reviewing receipts appear here.</p>'}</div>`, {});
+  const f = sheet('Remembered items', `<p class="sub">Used to sort your receipts. To change one, change its category on a receipt, or forget it here to be asked again.</p><div class="trash">${m.map(x => `<div class="setrow"><span class="grow"><span class="name">${esc(x.label)}</span><br><span class="sub">${x.mixed ? 'Different each time' : esc(live(x.category_id) ? catName(x.category_id).name : 'Removed category')}${x.store ? ' · ' + esc(x.store) : ''}</span></span><button type="button" class="mini danger" data-forget="${x.id}">Forget</button></div>`).join('') || '<p class="sub">Nothing yet. Choices you make while reviewing receipts appear here.</p>'}</div>`, {});
   $$('[data-forget]', f).forEach(b => b.onclick = async () => { try { await api('DELETE', 'memory/' + b.dataset.forget); b.closest('.setrow').remove(); } catch (e) { $('.err', f).textContent = e.message; } });
 }
 async function scanningSheet() {
@@ -851,6 +905,7 @@ function setGeneral() {
       <div class="setrow"><span>Data encryption</span><b>${S.user.encrypted ? 'On' : 'Off'}</b></div><p class="sub">${S.user.encrypted ? 'Only your password or recovery code can unlock your data.' : 'Anyone with the database file can read your data. The administrator can reset your password.'}</p>
       <button class="ghost" data-act="encryption">Turn ${S.user.encrypted ? 'off' : 'on'} encryption</button><button class="ghost" data-act="password">Change password</button>${S.user.encrypted ? '<button class="ghost" data-act="recovery">New recovery code</button>' : ''}<button class="ghost" data-act="signout">Sign out</button></section>
   </div><div class="stack">
+    ${pushCard()}
     <section class="card pad"><h2>Appearance</h2><div class="seg" role="radiogroup" aria-label="Theme">${['light', 'dark', 'system'].map(t => `<label><input type="radio" name="theme" value="${t}" ${t === th ? 'checked' : ''}><span>${t[0].toUpperCase() + t.slice(1)}</span></label>`).join('')}</div></section>
     <section class="card pad"><div class="setrow"><div><h2>Recently deleted</h2><p class="sub">${trash ? (trashCount() ? `${trashCount()} item${trashCount() === 1 ? '' : 's'} you can restore` : 'Nothing to restore') : ''}</p></div><button class="ghost" data-act="trash" ${trashCount() ? '' : 'disabled'}>View</button></div></section>
     <p class="sub">Ledger ${esc(S.version)}${S.https ? '' : ' · connection not encrypted'} · <a href="/source.tar.gz" download="ledger-source.tar.gz">Source code</a> (AGPL 3)</p>
@@ -864,7 +919,7 @@ const setSharing = () => `<div class="settings even"><div class="stack">
 const setReceipts = () => `<div class="settings even"><div class="stack">
     <section class="card pad"><div><h2>Scanning</h2><p class="sub">${S.scanning ? 'On. Use Add transaction, then Scan receipt or Gas pump.' : `Photograph receipts and gas pumps, and have Ledger fill them in. Needs an Ollama server with AI models.${S.user.is_admin ? '' : ' Ask your administrator to set it up.'}`}</p></div>${S.user.is_admin ? `<button class="${S.scanning ? 'ghost' : 'btn'}" data-act="scanning">${S.scanning ? 'Change scanning setup' : 'Set up scanning'}</button>` : ''}</section>
   </div><div class="stack">
-    <section class="card pad"><div><h2>Remembered items</h2><p class="sub">The categories you've chosen for receipt items, used to sort the next ones.</p></div><button class="ghost" data-act="memory">View remembered items</button></section>
+    <section class="card pad"><div><h2>Remembered items</h2><p class="sub">What Ledger has learned from receipts you've saved, used to sort the next ones.</p></div><button class="ghost" data-act="memory">View remembered items</button></section>
   </div></div>`;
 const setAdmin = () => `<div class="settings even"><div class="stack">
     <section class="card pad"><div><h2>People</h2><p class="sub">Everyone has their own private budget.</p></div>
@@ -1071,7 +1126,7 @@ $('#app').addEventListener('click', async e => {
   else if (D.reset) resetPerson(D.reset);
   else if (D.person) removePerson(D.person);
   else if (D.invite) { try { await api('DELETE', 'invites/' + D.invite); loadPeople(); } catch (x) { toast(x.message); } }
-  else if (D.act) ({add: () => data && txSheet(), scan: () => scanSheet(), memory: memorySheet, scanning: scanningSheet, newaccount: () => accountSheet(), newrule: () => txSheet(null, null, 'monthly'), trash: () => trash && trashSheet(),
+  else if (D.act) ({add: () => data && txSheet(), scan: () => scanSheet(), memory: memorySheet, scanning: scanningSheet, newaccount: () => accountSheet(), pushon: pushOn, pushtest: pushTest, pushoff: async () => { await pushOff(); toast('Notifications are off'); render(); }, newrule: () => txSheet(null, null, 'monthly'), trash: () => trash && trashSheet(),
     filters: () => { filtersOpen = !filtersOpen; $('.filters').hidden = !filtersOpen; b.setAttribute('aria-expanded', filtersOpen); },
     clearfilters: () => { F = {...NOFILTER}; render(); }, newcat: () => catSheet(), retry: load, signout: signOut, password: passwordSheet, backup: backupNow, name: nameSheet, recovery: recoverySheet, invite, newshared: newShared, join: joinShared, https: httpsSheet, encryption: encryptionSheet,
     theme: () => { setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'); render(); }})[D.act]?.();
