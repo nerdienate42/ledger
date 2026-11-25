@@ -44,7 +44,7 @@ HOSTS = set(os.environ.get("LEDGER_HOSTS", "localhost,ledger,ledger.local,ledger
 HTTPS_PORT = os.environ.get("LEDGER_HTTPS_PORT", "443")
 PROXY_IP = os.environ.get("LEDGER_PROXY_IP", "")  # an outer reverse proxy, if any
 HOSTS |= {h for h in re.split(r"[ ,]+", os.environ.get("LEDGER_DOMAIN", "").lower()) if h}
-VERSION, BUILD = "0.3", 15  # bump BUILD for every build handed over for review
+VERSION, BUILD = "0.3.1", 16  # bump BUILD for every build handed over for review
 SESSION_DAYS = 30
 INVITE_DAYS = 7
 TRASH_DAYS = 30
@@ -1684,7 +1684,8 @@ def version():
 # ---------- http ----------
 STATIC = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
           "/theme.js": ("theme.js", "text/javascript"), "/app.css": ("app.css", "text/css"),
-          "/icon.svg": ("icon.svg", "image/svg+xml"), "/manifest.json": ("manifest.json", "application/manifest+json")}
+          "/icon.svg": ("icon.svg", "image/svg+xml"),
+          "/icon-180.png": ("icon-180.png", "image/png"), "/icon-512.png": ("icon-512.png", "image/png"), "/manifest.json": ("manifest.json", "application/manifest+json")}
 
 
 class Handler(BaseHTTPRequestHandler):
