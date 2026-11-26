@@ -45,8 +45,10 @@ DB = os.environ.get("LEDGER_DB", str(ROOT / "dev.db"))
 HOSTS = set(os.environ.get("LEDGER_HOSTS", "localhost,ledger,ledger.local,ledger.lan").split(","))
 HTTPS_PORT = os.environ.get("LEDGER_HTTPS_PORT", "443")
 PROXY_IP = os.environ.get("LEDGER_PROXY_IP", "")  # an outer reverse proxy, if any
+BIND = os.environ.get("LEDGER_BIND", "127.0.0.1")  # 0.0.0.0 when another machine's proxy connects directly
+UPDATES = Path(os.environ.get("LEDGER_UPDATES") or Path(DB).resolve().parent / "update.json")  # written by the `ledger` command
 HOSTS |= {h for h in re.split(r"[ ,]+", os.environ.get("LEDGER_DOMAIN", "").lower()) if h}
-VERSION, BUILD = "0.4.0", 23  # VERSION: the release being worked towards; BUILD: up by one for every build handed over
+VERSION, BUILD = "0.4.0", 24  # VERSION: the release being worked towards; BUILD: up by one for every build handed over
 SESSION_DAYS = 30  # at most, however often it's used
 IDLE_DAYS = 14  # a device unused this long signs in again
 TRUST_DAYS = 30  # "don't ask for a code on this device"
@@ -931,6 +933,32 @@ def route_shared(c, u, method, path, b):
         c.execute("DELETE FROM share_invites WHERE budget_id=?", (bd["id"],))
         return {"ok": True}
     raise Bad("Not found.", 404)
+
+
+# ---------- updates ----------
+# Installs made with install.sh have a `ledger` command, run by root, that checks GitHub and updates. It writes
+# what it finds to UPDATES; the app only reads that, and asks for a check or an update by leaving a request file.
+def update_state():
+    try:
+        x = json.loads(UPDATES.read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(x, dict):
+        return None
+    out = {k: x.get(k) for k in ("current", "latest", "channel", "checked", "status", "message", "auto")}
+    out["available"] = bool(x.get("latest") and x.get("latest") != x.get("current") and x.get("newer"))
+    out["requested"] = (UPDATES.parent / "update-request").exists()
+    return out
+
+
+def request_update(action):
+    if action not in ("check", "update"):
+        raise Bad("Invalid request.")
+    if not update_state():
+        raise Bad("Updates on this server are managed another way.", 404)
+    tmp = UPDATES.parent / "update-request.tmp"
+    tmp.write_text(action + "\n")
+    os.replace(tmp, UPDATES.parent / "update-request")  # the `ledger` command acts on this, as root
 
 
 def https_required(c):
@@ -1902,6 +1930,7 @@ def route(h, c, method, path, q, b):
                 "first_run": not c.execute("SELECT 1 FROM users").fetchone(),
                 "https_required": https_required(c), "https": h.https(), "https_port": HTTPS_PORT,
                 "backup": backup_state() if u and u["is_admin"] else None,
+                "updates": update_state() if u and u["is_admin"] else None,
                 "shared": shared_budgets(c, u) if u else [],
                 "scanning": bool(u and scan_config(c)),
                 "require_2fa": require_2fa(c),
@@ -1990,6 +2019,15 @@ def route(h, c, method, path, q, b):
     if path.startswith("/api/shared"):
         with writing(c):
             return route_shared(c, u, method, path, b)
+    if path == "/api/updates":
+        if not u["is_admin"]:
+            raise Bad("Only the administrator can do that.", 403)
+        if method == "POST":
+            request_update(b.get("action"))
+        state = update_state()
+        if not state:
+            raise Bad("Updates on this server are managed another way.", 404)
+        return state
     if path == "/api/backup":
         if not u["is_admin"]:
             raise Bad("Only the administrator can do that.", 403)
@@ -2189,12 +2227,20 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         """No request log: addresses would record searches and who uses what, in the clear."""
 
-    def ip(self):  # Only Caddy on this machine can reach us; it sets X-Forwarded-For.
+    def via_proxy(self):
+        """Whether the connection is from a proxy we trust to report the visitor: this machine's own Caddy, or
+        LEDGER_PROXY_IP when that proxy connects directly. Anyone else could make those headers up."""
+        peer = self.client_address[0].removeprefix("::ffff:")
+        return peer in ("127.0.0.1", "::1") or (bool(PROXY_IP) and peer == PROXY_IP)
+
+    def ip(self):
+        if not self.via_proxy():
+            return self.client_address[0].removeprefix("::ffff:")
         hops = [x.strip() for x in self.headers.get("X-Forwarded-For", self.client_address[0]).split(",")]
         return hops[-2] if len(hops) > 1 and hops[-1] == PROXY_IP else hops[-1]
 
-    def https(self):  # Caddy overwrites this header
-        return self.headers.get("X-Forwarded-Proto") == "https"
+    def https(self):  # the proxy sets this; from anyone else it doesn't count
+        return self.via_proxy() and self.headers.get("X-Forwarded-Proto") == "https"
 
     def cookie(self):  # separate names, so a plain-HTTP login can never stand in for a secure one
         return ("__Host-" if self.https() else "") + f"ledger-{ENV}"
@@ -2330,5 +2376,5 @@ if __name__ == "__main__":
     threading.Thread(target=trash_loop, daemon=True).start()
     if BACKUP_DAYS:
         threading.Thread(target=backup_loop, daemon=True).start()
-    print(f"Ledger [{ENV}] on 127.0.0.1:{PORT}, db {DB}", flush=True)
-    ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
+    print(f"Ledger [{ENV}] on {BIND}:{PORT}, db {DB}", flush=True)
+    ThreadingHTTPServer((BIND, PORT), Handler).serve_forever()

@@ -2,6 +2,12 @@
 
 Newest first. Every build is a git tag; "released" means it went to production.
 
+## v0.4.0 (build 24, in development)
+- An installer: one command sets up Ledger and everything it needs on Debian or Ubuntu, from GitHub. See docs/install.md.
+- Updates from GitHub: the server checks daily, and the administrator updates from Settings > Admin or with `sudo ledger update`. Each update is backed up first, and goes back by itself if the new version doesn't start. Automatic updates are optional.
+- The `ledger` command: status, check, update, restore, reset-password.
+- LEDGER_BIND chooses the address Ledger listens on; a proxy at LEDGER_PROXY_IP is trusted only for its forwarded headers.
+
 ## v0.4.0 (build 23, in development)
 - A release workflow: development, then beta (production), then main. See docs/release-policy.md.
 - Production shows its beta release name, such as "v0.4.0-beta.1 (build 23)".

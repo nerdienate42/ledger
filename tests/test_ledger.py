@@ -1936,3 +1936,34 @@ class Upgrades(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ProxyTrust(unittest.TestCase):
+    """Forwarded headers count only from this machine or LEDGER_PROXY_IP; LEDGER_BIND opens Ledger to the network."""
+
+    def via(self, proxy_ip):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("192.0.2.1", 9))  # no packets are sent; this finds the machine's own network address
+            me = s.getsockname()[0]
+        if me.startswith("127."):
+            self.skipTest("needs a network address")
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        p, port = start(tmp.name + "/t.db", LEDGER_BIND="0.0.0.0", LEDGER_PROXY_IP=proxy_ip)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.terminate)
+        c = http.client.HTTPConnection(me, port, timeout=10)
+        c.request("GET", "/api/state", headers={"X-Ledger": "1", "Host": "localhost", "X-Forwarded-Proto": "https"})
+        r = c.getresponse()
+        body = json.loads(r.read())
+        c.close()
+        return me, body["https"]
+
+    def test_stranger_is_not_trusted(self):
+        self.assertFalse(self.via("")[1])
+
+    def test_named_proxy_is_trusted(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("192.0.2.1", 9))
+            me = s.getsockname()[0]
+        self.assertTrue(self.via(me)[1])
