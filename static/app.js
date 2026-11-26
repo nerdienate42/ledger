@@ -782,7 +782,7 @@ function reviewReceipt(x, id, b0, photos, del) {
   const focus = x.status === 'review' && !pump;
   let items = x.items.map(i => ({...i, known: focus && i.by === 'memory'})), showKnown = false;
   const f = sheet(pump ? (saved ? 'Gas' : 'Review gas') : saved ? 'Receipt' : x.status === 'review' ? 'Review receipt' : 'Enter a receipt', `
-    ${x.duplicate && !saved ? '<p class="warn">⚠ You already saved one with this store, date and total. Discard this if it\'s the same.</p>' : ''}${x.note ? `<p class="err">${esc(x.note)}</p>` : ''}${!saved ? (x.checks || []).map(c => `<p class="warn">⚠ ${esc(c)}</p>`).join('') : ''}${x.credit_cents && !saved ? `<p class="sub">${exact(x.credit_cents)} of this was paid with a gift card, store credit or points. It's counted as spending here, at the full price. To count only what was charged, take it off in Tax, tips and discounts.</p>` : ''}
+    ${x.duplicate && !saved ? '<p class="warn">⚠ You already saved one with this store, date and total. Discard this if it\'s the same.</p>' : ''}${x.note ? `<p class="err">${esc(x.note)}</p>` : ''}${!saved ? (x.checks || []).map(c => `<p class="warn">⚠ ${esc(c)}</p>`).join('') : ''}
     ${x.images ? `<details><summary>Show photo</summary><div class="photos">${photos(x.images)}</div></details>` : ''}
     ${fuel ? `<p class="num">${[fuel.quantity && `${fuel.quantity.toFixed(3)} ${fuel.unit || 'units'}`, fuel.price && `$${fuel.price.toFixed(3)} each`, esc(fuel.grade)].filter(Boolean).join(' · ')}</p>${saved ? '' : fuel.checked === true ? '<p class="sub">✓ The numbers on the pump agree with each other.</p>' : `<p class="warn">⚠ ${fuel.checked === false ? "The sale, quantity and price don't agree. Check the amount against the photo." : fuel.total_read ? "The amount couldn't be confirmed from the other numbers, so check it." : "The sale amount couldn't be read, so this was worked out. Check it."}</p>`}` : ''}
     <div class="half"><label>${pump ? 'Station (optional)' : 'Store'}<input name="merchant" maxlength="60" autocomplete="off" value="${esc(x.merchant)}"></label><label><span>Date${!saved && !x.date_sure ? ' <b class="warn">check</b>' : ''}</span><input type="date" name="date" value="${x.date}"></label></div>
@@ -790,6 +790,7 @@ function reviewReceipt(x, id, b0, photos, del) {
     <p id="unsure" aria-live="polite"></p><p id="allgood" class="sub"></p><div id="lines"></div>
     <button type="button" class="link" id="addline" ${pump ? 'hidden' : ''}>Add an item</button>
     <label class="extra" ${pump && !x.extra_cents ? 'hidden' : ''}><span>Tax, tips and discounts</span><input name="extra" inputmode="decimal" autocomplete="off" value="${x.extra_cents ? (x.extra_cents / 100).toFixed(2) : ''}" placeholder="0.00"></label>
+    ${x.credit_cents ? `<label class="check"><input type="checkbox" name="countcredit" ${(saved ? x.count_credit !== false : S.user.settings.count_gift_cards !== false) ? 'checked' : ''}><span>Count the ${exact(x.credit_cents)} paid with a gift card as spending<span class="sub hint">Gift cards, store credit and points all count here. Leave this off to count only what was charged.</span></span></label>` : ''}
     <p id="sumline" class="num"></p><p class="sub">${pump ? '' : 'Each category becomes one transaction, with tax and discounts shared between them. '}Ledger learns each item when you save.${x.images ? ' The photo is erased 14 days after scanning; the items stay.' : ''}</p>`, {
     label: saved ? 'Save changes' : 'Save', del, delLabel: saved ? (pump ? 'Delete' : 'Delete receipt') : 'Discard', doneDel: 'Deleted', undo: id && `restore/receipts/${id}`,
     save: async fd => {
@@ -799,7 +800,8 @@ function reviewReceipt(x, id, b0, photos, del) {
       if (items.some(i => !i.amount_cents)) { if ($('#known')) $('#known').open = true; } if (items.some(i => !i.amount_cents)) throw Error('Every item needs an amount, like 12.50.');
       const extra = signed(fd.get('extra'));
       if (Number.isNaN(extra)) throw Error('Enter tax, tips and discounts as a number, like 3.91 or -2.00.');
-      await api(id ? 'PUT' : 'POST', 'receipts/' + (id || 'manual'), {merchant: fd.get('merchant'), date: fd.get('date'), extra_cents: extra, account_id: fd.get('account') || null, items: items.map(({k, name, amount_cents, category_id}) => ({k, name, amount_cents, category_id}))}, b0);
+      await api(id ? 'PUT' : 'POST', 'receipts/' + (id || 'manual'), {merchant: fd.get('merchant'), date: fd.get('date'), extra_cents: extra, ...(x.credit_cents ? {credit_cents: x.credit_cents, count_credit: fd.get('countcredit') === 'on'} : {}), account_id: fd.get('account') || null, items: items.map(({k, name, amount_cents, category_id}) => ({k, name, amount_cents, category_id}))}, b0);
+      if (x.credit_cents) S.user.settings.count_gift_cards = fd.get('countcredit') === 'on';
     }});
   $('#sheet').classList.add('wide');
   const signed = v => { v = String(v ?? '').trim(); const neg = /^[-−]/.test(v), c = toCents(v.replace(/^[-−]/, '')); return neg ? -c : c; };
@@ -810,7 +812,8 @@ function reviewReceipt(x, id, b0, photos, del) {
     $('#unsure').textContent = left ? `${left} item${left === 1 ? ' needs' : 's need'} a category` : '';
     $('#allgood').textContent = !focus || left ? '' : fresh ? `${fresh} item${fresh === 1 ? '' : 's'} to check` : x.duplicate ? '' : '✓ Nothing new here. Check the date and total, then save.';
     const off = x.total_cents ? add - x.total_cents : 0;
-    $('#sumline').innerHTML = `<b>Total ${exact(add)}</b>${off ? ` <span class="warn">⚠ The receipt says ${exact(x.total_cents)}. Check for a missed or misread item.</span>` : ''}`;
+    const gift = x.credit_cents && !f.elements.countcredit.checked ? x.credit_cents : 0;
+    $('#sumline').innerHTML = `<b>Total ${exact(add)}</b>${gift ? ` · ${exact(add - gift)} counts as spending` : ''}${off ? ` <span class="warn">⚠ The receipt says ${exact(x.total_cents)}. Check for a missed or misread item.</span>` : ''}`;
   };
   const draw = () => {
     const row = (i, n) => {
@@ -838,6 +841,7 @@ function reviewReceipt(x, id, b0, photos, del) {
     if (e.target.name === 'n') i.name = e.target.value;
     if (e.target.name === 'a') i.amount_cents = signed(e.target.value) || 0;
     if (['a', 'extra'].includes(e.target.name)) totals();
+    if (e.target.name === 'countcredit') totals();
   };
   // Past choices fill in categories as you type names, with or without AI.
   f.addEventListener('change', async e => {

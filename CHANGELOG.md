@@ -2,11 +2,13 @@
 
 Newest first. Every build is a git tag; "released" means it went to production.
 
-## v0.4.0 (build 26, in development)
+## v0.4.0 (build 27, in development)
+- When part of a receipt was paid with a gift card, store credit or points, a checkbox chooses whether that part counts as spending. It starts with your last choice, and can be changed later on the saved receipt.
+
+## v0.4.0 (build 26)
 - Screenshots of online orders, such as Amazon order pages, delivery apps and order emails, are read properly: the site as the store, the order date, quantities, and no recommended or refunded items. A screenshot of several orders asks for one at a time.
 - Long screenshots are sent in overlapping pieces. Before, a tall phone screenshot could fail or crash the model.
 - Tax, fees and discounts are worked out from the printed subtotal and total when the items match the subtotal.
-- Gift card and store credit payments are shown on the review screen.
 
 ## v0.4.0 (build 25)
 - An installer: one command sets up Ledger and what it needs on Debian or Ubuntu, from GitHub. Ledger listens on port 8080; a proxy for HTTPS is left to you. See docs/install.md.
