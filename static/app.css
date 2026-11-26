@@ -163,6 +163,7 @@ dialog[open]{animation:in .16s ease-out}
 a{color:var(--accent)}a.btn{color:#fff;text-decoration:none}
 .setrow>span>.mini{margin-left:4px}
 .notice.card.pad{display:flex;justify-content:space-between;align-items:center;padding:8px 20px;margin-bottom:16px;border-color:var(--over)}
+.notice.card.pad.info{border-color:var(--line);background:var(--soft)}
 /* undo */
 #toast.has{pointer-events:auto;display:flex;align-items:center;gap:16px;padding:4px 8px 4px 18px}
 #toast button{color:inherit;font-weight:650;text-decoration:underline;min-height:44px;padding:0 10px}

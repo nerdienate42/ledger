@@ -16,6 +16,7 @@ else
 fi
 mkdir -p "$B/releases"
 tmp=$(mktemp -d "$B/releases/.tmp.XXXXXX")
+# shellcheck disable=SC2317  # run by the trap
 cleanup() { if [ -n "$tmp" ]; then rm -r -- "$tmp"; fi; }
 trap cleanup EXIT
 git -C "$B/dev" archive "$tag" | tar -x -C "$tmp"
@@ -28,9 +29,9 @@ else
 fi
 if [ -n "$check" ]; then echo "$tag is ready to release"; exit 0; fi
 if [ ! -d "$rel" ]; then mv "$tmp" "$rel"; tmp=""; fi
-mkdir -p -m 700 /var/backups/ledger
+install -d -m 700 /var/backups/ledger
 caddyf=/etc/caddy/ledger-prod.caddy; cp $caddyf /var/backups/ledger/ledger-prod.caddy.prev
-old=$(readlink $B/prod || true); bak=""
+old=$(readlink "$B/prod" || true); bak=""
 systemctl stop ledger@prod
 if [ -f $db ]; then
   bak=/var/backups/ledger/$(date +%Y%m%d-%H%M%S)-pre-$tag.db
@@ -39,8 +40,8 @@ if [ -f $db ]; then
   chown ledger-prod:ledger-prod $db*
 fi
 if [ -f "$rel/ops/ledger-prod.caddy" ]; then cp "$rel/ops/ledger-prod.caddy" $caddyf; systemctl restart caddy || true; fi
-ln -sfn "$rel" $B/prod; systemctl start ledger@prod || true
-for i in {1..20}; do
+ln -sfn "$rel" "$B/prod"; systemctl start ledger@prod || true
+for _ in {1..20}; do
   if python3 -I -c 'import json,sys,urllib.request as u;sys.exit(json.load(u.urlopen("http://127.0.0.1:8080/api/health"))["version"]!=sys.argv[1])' "$tag" 2>/dev/null && systemctl -q is-active caddy; then
     date -u +%FT%TZ > "$rel/.released"  # what ledger-promote checks
     echo "Production is now $tag"; exit 0
@@ -50,7 +51,7 @@ done
 echo "Health check FAILED"
 systemctl stop ledger@prod; cp /var/backups/ledger/ledger-prod.caddy.prev $caddyf; systemctl restart caddy || true
 if [ -n "$old" ]; then
-  ln -sfn "$old" $B/prod
+  ln -sfn "$old" "$B/prod"
   if [ -n "$bak" ]; then rm -f $db-wal $db-shm; cp "$bak" $db; chown ledger-prod:ledger-prod $db; fi
   systemctl start ledger@prod; echo "Rolled back to $(basename "$old")"
 fi

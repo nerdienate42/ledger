@@ -414,7 +414,7 @@ function overview() {
       c.kids.map(k => `<div class="row child"><span class="grow"><span class="line"><span class="name">${esc(k.name)}${k.limit_cents && k.spent > k.limit_cents ? ' ⚠' : ''}</span>${ofLimit(k.spent, k.limit_cents)}</span>${k.limit_cents ? meter(k.spent, k.limit_cents) : ''}</span></div>`).join('');
   }).join('');
   const recent = data.transactions.slice(0, 7);
-  const warn = backupBad(S.backup) ? '<div class="card pad notice"><span>⚠ Backups aren\'t working.</span><button class="link" data-tab="settings" data-set="admin">See details</button></div>' : '';
+  const warn = (backupBad(S.backup) ? '<div class="card pad notice"><span>⚠ Backups aren\'t working.</span><button class="link" data-tab="settings" data-set="admin">See details</button></div>' : '') + (S.updates?.available && !updBusy(S.updates) ? `<div class="card pad notice info"><span>Ledger ${esc(S.updates.latest)} is available.</span><button class="link" data-tab="settings" data-set="admin">Update</button></div>` : '');
   return `${warn}${receiptCard()}<section class="stats"><div class="card hero">${hero}</div><div class="card"><span class="sub">Income</span><strong>${money(income)}</strong></div><div class="card"><span class="sub">Spent</span><strong>${money(spent)}</strong></div></section>
   <div class="cols"><section class="card list"><div class="chead"><h2>Categories</h2><button class="link" data-tab="budget">Edit</button></div>${rows || '<div class="empty"><p>No categories yet.</p><button class="ghost" data-tab="budget">Add categories</button></div>'}</section>
   <div class="stack"><section class="card list"><div class="chead"><h2>Recent</h2>${recent.length ? '<button class="link" data-tab="activity">View all</button>' : ''}</div>${recent.map(t => txRow(t, true)).join('') || '<div class="empty"><p>No transactions this month.</p><button class="ghost" data-act="add">Add one</button></div>'}</section>${upcoming()}</div></div>`;
@@ -978,7 +978,7 @@ function budget() {
 function settings() {
   const tabs = Object.keys(SETTABS).filter(t => t !== 'admin' || S.user.is_admin);
   if (!tabs.includes(setTab)) setTab = 'general';
-  const nav = `<div class="seg statnav settabs">${tabs.map(t => `<button type="button" data-set="${t}" ${t === setTab ? 'aria-current="true"' : ''}>${SETTABS[t]}${t === 'admin' && backupBad(S.backup) ? ' ⚠' : ''}</button>`).join('')}</div>`;
+  const nav = `<div class="seg statnav settabs">${tabs.map(t => `<button type="button" data-set="${t}" ${t === setTab ? 'aria-current="true"' : ''}>${SETTABS[t]}${t === 'admin' && backupBad(S.backup) ? ' ⚠' : t === 'admin' && S.updates?.available ? ' •' : ''}</button>`).join('')}</div>`;
   return nav + {general: setGeneral, sharing: setSharing, receipts: setReceipts, admin: setAdmin}[setTab]();
 }
 function setGeneral() {
@@ -1006,12 +1006,54 @@ const setReceipts = () => `<div class="settings even"><div class="stack">
   </div><div class="stack">
     <section class="card pad"><div><h2>Remembered items</h2><p class="sub">What Ledger has learned from receipts you've saved, used to sort the next ones.</p></div><button class="ghost" data-act="memory">View remembered items</button></section>
   </div></div>`;
+/* Updates, on servers set up with install.sh. S.updates is null where updates are managed another way. */
+let updWait = 0;
+const when = t => t ? new Date(t * 1000).toLocaleString('en-US', {month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit'}) : 'Never';
+const updBusy = u => u && (u.requested || u.status === 'updating');
+function updatesCard() {
+  const u = S.updates;
+  if (!u) return '';
+  const busy = updBusy(u) || updWait;
+  const note = busy ? `<p class="sub">${u.status === 'updating' || updWait === 2 ? 'Updating… Ledger restarts in a moment, and this page reloads when it’s back.' : 'Checking…'}</p>`
+    : u.status === 'failed' ? `<p class="err">${esc(u.message || 'The last update failed.')}</p>`
+    : u.message && !u.available && !/^Updated to/.test(u.message) ? `<p class="sub">${esc(u.message)}</p>` : '';
+  return `<section class="card pad"><div><h2>Updates</h2><p class="sub">${u.available ? `Ledger ${esc(u.latest)} is available.` : 'Ledger is up to date.'}${u.auto ? ' New releases install themselves daily.' : ''}</p></div>
+    <div class="setrow"><span>This version</span><b>${esc(u.current || 'Unknown')}</b></div>
+    <div class="setrow"><span>Newest release</span><span>${esc(u.latest || '—')}</span></div>
+    <div class="setrow"><span>Channel</span><span>${u.channel === 'beta' ? 'Beta (early releases)' : 'Main'}</span></div>
+    <div class="setrow"><span>Last checked</span><span>${when(u.checked)}</span></div>${note}
+    ${u.available ? `<button class="btn" data-act="update" ${busy ? 'disabled' : ''}>Update to ${esc(u.latest)}</button>` : ''}<button class="ghost" data-act="checkupdates" ${busy ? 'disabled' : ''}>Check now</button></section>`;
+}
+async function askUpdates(action) {
+  try { await api('POST', 'updates', {action}); } catch (x) { updWait = 0; toast(x.message); render(); return; }
+  const from = S.updates.current, until = Date.now() + 10 * 60e3;
+  updWait = action === 'update' ? 2 : 1; render();
+  await new Promise(r => setTimeout(r, 2000));
+  while (Date.now() < until) {
+    let u = null;
+    try { u = await api('GET', 'updates'); } catch (x) { /* restarting */ }
+    if (u && !updBusy(u)) {
+      updWait = 0; S.updates = u;
+      if (u.current !== from) { toast(`Updated to ${u.current}`); setTimeout(() => location.reload(), 800); return; }
+      if (u.status === 'failed') toast('The update didn’t work. Nothing changed.');
+      else if (action === 'check') toast(u.available ? `${u.latest} is available` : 'Ledger is up to date');
+      if (tab === 'settings') render();
+      return;
+    }
+    await new Promise(r => setTimeout(r, 2500));
+  }
+  updWait = 0; toast('Still working. Check again in a few minutes.'); render();
+}
+const updateSheet = () => sheet(`Update to ${esc(S.updates.latest)}?`, `<p>Ledger backs up all data first, then restarts with the new version. It’s unavailable for a few seconds, and everyone stays signed in.</p><p class="sub">If the new version doesn’t start, Ledger goes back to ${esc(S.updates.current || 'this version')} by itself, with the data as it was.</p>`,
+  {label: 'Update now', save: () => { askUpdates('update'); }});
+
 const setAdmin = () => `<div class="settings even"><div class="stack">
     <section class="card pad"><div><h2>People</h2><p class="sub">Everyone has their own private budget.</p></div>
       ${people ? people.people.map(p => `<div class="setrow"><span>${esc(p.name)} <span class="sub">${esc(p.username)}${p.is_admin ? ' · Admin' : ''}${p.totp_on ? ' · 2FA' : ''}</span></span>${p.id === S.user.id ? '' : `<span>${p.totp_on ? `<button class="mini" data-off2fa="${p.id}">Turn off 2FA</button>` : ''}${p.encrypted ? '' : `<button class="mini" data-reset="${p.id}">Reset password</button>`}<button class="mini danger" data-person="${p.id}">Remove</button></span>`}</div>`).join('') + people.invites.map(i => `<div class="setrow"><span class="sub">Invitation, expires ${new Date(i.expires * 1000).toLocaleDateString()}</span><button class="mini danger" data-invite="${i.id}">Cancel</button></div>`).join('') : '<p class="sub">Loading…</p>'}
       <button class="ghost" data-act="invite">Invite someone</button></section>
   </div><div class="stack">
     ${backupCard()}
+    ${updatesCard()}
     <section class="card pad"><div><h2>Security</h2><p class="sub">Applies to everyone on this server.</p></div>
       <div class="setrow"><span>Require HTTPS</span><b>${S.https_required ? 'On' : 'Off'}</b></div><p class="sub">${S.https_required ? 'Plain HTTP redirects to HTTPS. Devices show a warning until they trust the Ledger certificate.' : 'Plain HTTP is allowed. Fine behind an HTTPS proxy; otherwise others on your network could read passwords and budgets.'}</p>
       <div class="setrow"><span>Require two-factor sign-in</span><b>${S.require_2fa ? 'On' : 'Off'}</b></div><p class="sub">${S.require_2fa ? 'Everyone must use a code from an authenticator app to sign in.' : 'Each person decides for themselves.'}</p><button class="ghost" data-act="require2fa">${S.require_2fa ? 'Stop requiring it' : 'Require it for everyone'}</button>
@@ -1237,7 +1279,7 @@ $('#app').addEventListener('click', async e => {
   else if (D.invite) { try { await api('DELETE', 'invites/' + D.invite); loadPeople(); } catch (x) { toast(x.message); } }
   else if (D.act) ({add: () => data && txSheet(), scan: () => scanSheet(), memory: memorySheet, scanning: scanningSheet, newaccount: () => accountSheet(), on2fa: () => setup2fa(false), off2fa: off2faSheet, backupcodes: backupCodesSheet, require2fa: require2faSheet, pushon: pushOn, pushtest: pushTest, pushoff: async () => { await pushOff(); toast('Notifications are off'); render(); }, newrule: () => txSheet(null, null, 'monthly'), trash: () => trash && trashSheet(),
     filters: () => { filtersOpen = !filtersOpen; $('.filters').hidden = !filtersOpen; b.setAttribute('aria-expanded', filtersOpen); },
-    clearfilters: () => { F = {...NOFILTER}; render(); }, newcat: () => catSheet(), retry: load, signout: signOut, password: passwordSheet, backup: backupNow, name: nameSheet, recovery: recoverySheet, invite, newshared: newShared, join: joinShared, https: httpsSheet, encryption: encryptionSheet,
+    clearfilters: () => { F = {...NOFILTER}; render(); }, newcat: () => catSheet(), retry: load, signout: signOut, password: passwordSheet, backup: backupNow, name: nameSheet, recovery: recoverySheet, invite, newshared: newShared, join: joinShared, https: httpsSheet, encryption: encryptionSheet, update: updateSheet, checkupdates: () => askUpdates('check'),
     theme: () => { setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'); render(); }})[D.act]?.();
 });
 $('#app').addEventListener('change', e => {
