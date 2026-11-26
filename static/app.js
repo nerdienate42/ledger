@@ -51,6 +51,7 @@ async function api(method, path, body, b = bid) {
   try { r = await fetch('/api/' + path, {method, headers: {'X-Ledger': '1'}, body: body && JSON.stringify(body)}); }
   catch { throw Error("Can't reach the server. Check your connection."); }
   const j = await r.json().catch(() => ({}));
+  if (r.status === 428 && S?.user) { S.user.must_2fa = true; setup2fa(true); throw Error(j.error); }
   if (r.status === 401) { data = people = null; if (S) S.user = null; if ($('#sheet').open) $('#sheet').close(); authView('login'); }
   if (!r.ok) throw Object.assign(Error(j.error || 'Something went wrong.'), {status: r.status});
   return j;
@@ -122,6 +123,36 @@ async function pushOff() {
 }
 async function pushTest() { try { await api('POST', 'push/test'); toast('Sent. It should arrive in a few seconds.'); } catch (e) { toast(e.message); } }
 const alertsBox = () => `<label class="check"><input type="checkbox" name="signin_alerts" ${S.user.settings.signin_alerts !== false ? 'checked' : ''}><span>Security alerts<span class="sub hint">When a new device signs in to your account, or your password changes. Sent to every device with notifications on.</span></span></label>`;
+function twoFactorCard() {
+  const on = S.user.totp_on;
+  return `<section class="card pad"><div><h2>Two-factor sign-in</h2><p class="sub">Ask for a code from an authenticator app, as well as your password.${S.require_2fa ? ' Required by your administrator.' : ''}</p></div>
+    <div class="setrow"><span>Status</span><b>${on ? 'On' : 'Off'}</b></div>
+    ${on ? `<button class="ghost" data-act="backupcodes">New backup codes</button>${S.require_2fa ? '' : '<button class="ghost" data-act="off2fa">Turn off</button>'}` : '<button class="btn" data-act="on2fa">Turn on</button>'}</section>`;
+}
+function off2faSheet() {
+  sheet('Turn off two-factor sign-in?', `<p>Only your password will be needed to sign in.</p>${cur}<label>Code from your app, or a backup code<input name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="20"></label>`, {
+    label: 'Turn off', done: 'Two-factor sign-in is off',
+    save: async fd => { await api('POST', '2fa/off', {current: fd.get('current'), code: fd.get('code')}); S = await api('GET', 'state'); }});
+}
+function backupCodesSheet() {
+  sheet('New backup codes', `<p class="sub">Your old backup codes will stop working.</p>${cur}`, {label: 'Create codes', save: async fd => {
+    const r = await api('POST', '2fa/backup', {current: fd.get('current')});
+    sheet('Your new backup codes', `<div class="code backups">${r.backup.map(esc).join('<br>')}</div><p class="sub">Each signs you in once. Save them somewhere safe; they won't be shown again.</p>`, {});
+    return true;
+  }});
+}
+function require2faSheet() {
+  const on = S.require_2fa;
+  if (!on && !S.user.totp_on) return sheet('Turn it on for yourself first', '<p>Before requiring two-factor sign-in for everyone, turn it on for your own account in Settings, General.</p>', {});
+  sheet(on ? 'Stop requiring two-factor sign-in?' : 'Require two-factor sign-in?', `<p>${on ? 'People can then turn it off for their own accounts.' : 'Everyone without it will have to set it up before they can use Ledger, the next time they open it.'}</p>${cur}`, {
+    label: on ? 'Stop requiring' : 'Require it', done: 'Saved',
+    save: async fd => { await api('PUT', '2fa/require', {required: !on, current: fd.get('current')}); S = await api('GET', 'state'); loadPeople(); }});
+}
+function remove2faSheet(id) {
+  const p = people.people.find(x => x.id === id);
+  sheet(`Turn off two-factor for ${esc(p.name)}?`, `<p>For when they've lost their phone and backup codes. They'll be told, and can sign in with just their password${S.require_2fa ? ', then set it up again' : ''}.</p>${cur.replace('Current', 'Your')}`, {
+    label: 'Turn off', done: 'Turned off', save: async fd => { await api('DELETE', `people/${id}/2fa`, {current: fd.get('current')}); loadPeople(); }});
+}
 function pushCard() {
   const head = '<div><h2>Notifications</h2><p class="sub">Get told on this device when a scanned receipt is ready, and about sign-ins.</p></div>';
   const why = !isSecureContext ? `Notifications need HTTPS with a certificate this device trusts. You're using plain HTTP.`
@@ -144,6 +175,7 @@ async function boot() {
   document.title = S.env === 'dev' ? 'Ledger (dev)' : 'Ledger';
   const invite = /^#invite=([\w-]+)$/.exec(location.hash)?.[1];
   if (!S.user) return authView(S.first_run || invite ? 'register' : 'login', invite);
+  if (S.user.must_2fa) return setup2fa(true);
   if (bid && !cur_budget()) setBudget('');
   const join = /^#join=([\w-]+)$/.exec(location.hash)?.[1];
   if (!S.user.settings.onboarded) { setBudget(''); return wizard(); }
@@ -187,9 +219,60 @@ function authView(mode, invite) {
     const r = await api('POST', mode, {...b, invite});
     if (!/^#(join|receipt)=/.test(location.hash)) history.replaceState(null, '', location.pathname);
     tab = 'overview'; month = thisMonth();
-    r.recovery ? recoveryView(r.recovery) : boot();
+    r.two_factor ? codeView(r.ticket) : r.recovery ? recoveryView(r.recovery) : boot();
   });
   if (matchMedia('(hover:hover)').matches) $('input').focus();
+}
+function codeView(ticket) {
+  panel(`<div><h1>Enter your code</h1><p class="lead">Open your authenticator app and enter the 6-digit code for Ledger. No phone? Use one of your backup codes.</p></div>
+    <form><label>Code<input name="code" inputmode="numeric" autocomplete="one-time-code" autocapitalize="none" spellcheck="false" maxlength="20" required></label>
+    <label class="check"><input type="checkbox" name="remember"> Don't ask again on this device for 30 days</label>
+    <p class="err" role="alert"></p><button type="submit" class="btn">Sign in</button><button type="button" class="link" id="back">Back</button></form>`);
+  $('#back').onclick = () => authView('login');
+  const f = $('form');
+  f.elements.code.oninput = e => { if (/^\d{6}$/.test(e.target.value.replace(/\s/g, ''))) f.requestSubmit(); };
+  wire(f, async fd => {
+    try { await api('POST', 'login/code', {ticket, code: fd.get('code'), remember: fd.has('remember')}); }
+    catch (e) { f.elements.code.value = ''; f.elements.code.focus(); if (/took too long/.test(e.message)) setTimeout(() => authView('login'), 1500); throw e; }
+    tab = 'overview'; month = thisMonth(); boot();
+  });
+  f.elements.code.focus();
+}
+function backupView(codes, done = boot, forced) {
+  panel(`<div><h1>Save your backup codes</h1><p class="lead">If you lose your phone, each of these signs you in once. Keep them somewhere safe, away from your phone.</p></div>
+    <div class="code backups">${codes.map(esc).join('<br>')}</div><button type="button" class="ghost" id="copycodes">Copy codes</button>
+    <form><label class="check"><input type="checkbox" required> I've saved these codes</label><p class="err"></p><button type="submit" class="btn">${forced ? 'Continue' : 'Done'}</button></form>`);
+  $('#copycodes').onclick = async () => { try { await navigator.clipboard.writeText(codes.join('\n')); toast('Copied'); } catch { toast('Select and copy the codes above'); } };
+  wire($('form'), async () => done());
+}
+// Turning on two-factor sign-in. forced: the administrator requires it, so there's no way around it.
+async function setup2fa(forced) {
+  const title = 'Set up two-factor sign-in';
+  const leave = forced ? '<button type="button" class="link" id="quit">Sign out</button>' : '<button type="button" class="link" id="quit">Cancel</button>';
+  const step1 = `<div><h1 class="h2">${title}</h1><p class="lead">${forced ? 'Your administrator requires a code from an authenticator app, as well as your password, to sign in. ' : ''}You'll need an authenticator app, such as Google Authenticator, Microsoft Authenticator, 1Password or your phone's password manager.</p></div>
+    <form><label>Your password<input type="password" name="current" autocomplete="current-password" required></label><p class="err" role="alert"></p><button type="submit" class="btn">Continue</button>${leave}</form>`;
+  const go = (html, fn) => {
+    if ($('#sheet').open) $('#sheet').close();
+    panel(html);
+    wire($('form'), fn);
+    $('#quit').onclick = forced ? signOut : () => { shell(); load().then(() => { tab = 'settings'; render(); }); };
+    return $('form');
+  };
+  go(step1, async fd => {
+    const r = await api('POST', '2fa/start', {current: fd.get('current')});
+    const qr = qrcode(0, 'M'); qr.addData(r.link); qr.make();
+    const touch = matchMedia('(pointer:coarse)').matches;
+    const f = go(`<div><h1 class="h2">Add Ledger to your app</h1><p class="lead">${touch ? 'Tap the button to open your authenticator app, or scan the code from another device.' : 'Scan this with your authenticator app.'}</p></div>
+      ${touch ? `<a class="btn" href="${esc(r.link)}">Open in authenticator app</a>` : ''}
+      <div class="qr">${qr.createSvgTag({cellSize: 5, margin: 3, scalable: true})}</div>
+      <details><summary>Can't scan? Enter this key instead</summary><div class="code" style="font-size:15px">${esc(r.secret.match(/.{1,4}/g).join(' '))}</div></details>
+      <form><label>Then enter the 6-digit code it shows<input name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="8" required></label><p class="err" role="alert"></p><button type="submit" class="btn">Turn on</button>${leave}</form>`, async fd => {
+      const x = await api('POST', '2fa/confirm', {code: fd.get('code')});
+      S = await api('GET', 'state');
+      backupView(x.backup, forced ? boot : () => { shell(); load().then(() => { tab = 'settings'; render(); }); }, forced);
+    });
+    f.elements.code.focus();
+  });
 }
 function recoveryView(code, done = boot) {
   panel(`<div><h1>Save your recovery code</h1><p class="lead">Your data is encrypted with your password. If you forget it, this code is the only way back in. Nobody, including the administrator, can reset it for you.</p></div>
@@ -906,6 +989,7 @@ function setGeneral() {
       <div class="setrow"><span>Data encryption</span><b>${S.user.encrypted ? 'On' : 'Off'}</b></div><p class="sub">${S.user.encrypted ? 'Only your password or recovery code can unlock your data.' : 'Anyone with the database file can read your data. The administrator can reset your password.'}</p>
       <button class="ghost" data-act="encryption">Turn ${S.user.encrypted ? 'off' : 'on'} encryption</button><button class="ghost" data-act="password">Change password</button>${S.user.encrypted ? '<button class="ghost" data-act="recovery">New recovery code</button>' : ''}<button class="ghost" data-act="signout">Sign out</button></section>
   </div><div class="stack">
+    ${twoFactorCard()}
     ${pushCard()}
     <section class="card pad"><h2>Appearance</h2><div class="seg" role="radiogroup" aria-label="Theme">${['light', 'dark', 'system'].map(t => `<label><input type="radio" name="theme" value="${t}" ${t === th ? 'checked' : ''}><span>${t[0].toUpperCase() + t.slice(1)}</span></label>`).join('')}</div></section>
     <section class="card pad"><div class="setrow"><div><h2>Recently deleted</h2><p class="sub">${trash ? (trashCount() ? `${trashCount()} item${trashCount() === 1 ? '' : 's'} you can restore` : 'Nothing to restore') : ''}</p></div><button class="ghost" data-act="trash" ${trashCount() ? '' : 'disabled'}>View</button></div></section>
@@ -924,12 +1008,13 @@ const setReceipts = () => `<div class="settings even"><div class="stack">
   </div></div>`;
 const setAdmin = () => `<div class="settings even"><div class="stack">
     <section class="card pad"><div><h2>People</h2><p class="sub">Everyone has their own private budget.</p></div>
-      ${people ? people.people.map(p => `<div class="setrow"><span>${esc(p.name)} <span class="sub">${esc(p.username)}${p.is_admin ? ' · Admin' : ''}</span></span>${p.id === S.user.id ? '' : `<span>${p.encrypted ? '' : `<button class="mini" data-reset="${p.id}">Reset password</button>`}<button class="mini danger" data-person="${p.id}">Remove</button></span>`}</div>`).join('') + people.invites.map(i => `<div class="setrow"><span class="sub">Invitation, expires ${new Date(i.expires * 1000).toLocaleDateString()}</span><button class="mini danger" data-invite="${i.id}">Cancel</button></div>`).join('') : '<p class="sub">Loading…</p>'}
+      ${people ? people.people.map(p => `<div class="setrow"><span>${esc(p.name)} <span class="sub">${esc(p.username)}${p.is_admin ? ' · Admin' : ''}${p.totp_on ? ' · 2FA' : ''}</span></span>${p.id === S.user.id ? '' : `<span>${p.totp_on ? `<button class="mini" data-off2fa="${p.id}">Turn off 2FA</button>` : ''}${p.encrypted ? '' : `<button class="mini" data-reset="${p.id}">Reset password</button>`}<button class="mini danger" data-person="${p.id}">Remove</button></span>`}</div>`).join('') + people.invites.map(i => `<div class="setrow"><span class="sub">Invitation, expires ${new Date(i.expires * 1000).toLocaleDateString()}</span><button class="mini danger" data-invite="${i.id}">Cancel</button></div>`).join('') : '<p class="sub">Loading…</p>'}
       <button class="ghost" data-act="invite">Invite someone</button></section>
   </div><div class="stack">
     ${backupCard()}
     <section class="card pad"><div><h2>Security</h2><p class="sub">Applies to everyone on this server.</p></div>
       <div class="setrow"><span>Require HTTPS</span><b>${S.https_required ? 'On' : 'Off'}</b></div><p class="sub">${S.https_required ? 'Plain HTTP redirects to HTTPS. Devices show a warning until they trust the Ledger certificate.' : 'Plain HTTP is allowed. Fine behind an HTTPS proxy; otherwise others on your network could read passwords and budgets.'}</p>
+      <div class="setrow"><span>Require two-factor sign-in</span><b>${S.require_2fa ? 'On' : 'Off'}</b></div><p class="sub">${S.require_2fa ? 'Everyone must use a code from an authenticator app to sign in.' : 'Each person decides for themselves.'}</p><button class="ghost" data-act="require2fa">${S.require_2fa ? 'Stop requiring it' : 'Require it for everyone'}</button>
       <button class="ghost" data-act="https">${S.https_required ? 'Make HTTPS optional' : 'Require HTTPS'}</button></section>
   </div></div>`;
 
@@ -1147,9 +1232,10 @@ $('#app').addEventListener('click', async e => {
   else if (D.sub) catSheet(null, D.sub);
   else if (D.manage) manageShared(D.manage);
   else if (D.reset) resetPerson(D.reset);
+  else if (D.off2fa) remove2faSheet(D.off2fa);
   else if (D.person) removePerson(D.person);
   else if (D.invite) { try { await api('DELETE', 'invites/' + D.invite); loadPeople(); } catch (x) { toast(x.message); } }
-  else if (D.act) ({add: () => data && txSheet(), scan: () => scanSheet(), memory: memorySheet, scanning: scanningSheet, newaccount: () => accountSheet(), pushon: pushOn, pushtest: pushTest, pushoff: async () => { await pushOff(); toast('Notifications are off'); render(); }, newrule: () => txSheet(null, null, 'monthly'), trash: () => trash && trashSheet(),
+  else if (D.act) ({add: () => data && txSheet(), scan: () => scanSheet(), memory: memorySheet, scanning: scanningSheet, newaccount: () => accountSheet(), on2fa: () => setup2fa(false), off2fa: off2faSheet, backupcodes: backupCodesSheet, require2fa: require2faSheet, pushon: pushOn, pushtest: pushTest, pushoff: async () => { await pushOff(); toast('Notifications are off'); render(); }, newrule: () => txSheet(null, null, 'monthly'), trash: () => trash && trashSheet(),
     filters: () => { filtersOpen = !filtersOpen; $('.filters').hidden = !filtersOpen; b.setAttribute('aria-expanded', filtersOpen); },
     clearfilters: () => { F = {...NOFILTER}; render(); }, newcat: () => catSheet(), retry: load, signout: signOut, password: passwordSheet, backup: backupNow, name: nameSheet, recovery: recoverySheet, invite, newshared: newShared, join: joinShared, https: httpsSheet, encryption: encryptionSheet,
     theme: () => { setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'); render(); }})[D.act]?.();

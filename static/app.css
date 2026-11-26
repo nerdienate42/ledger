@@ -320,3 +320,9 @@ h1,h2,p,summary,.sub,label{overflow-wrap:anywhere}
  .filters .custom{grid-column:1/-1}
  .l1{grid-template-columns:minmax(0,1fr) 100px 44px}
 }
+
+/* two-factor */
+.qr{display:grid;place-items:center}.qr svg{width:min(220px,70vw);height:auto;background:#fff;border-radius:12px}
+.code.backups{font-size:17px;line-height:1.9;columns:2;text-align:left}
+h1.h2{font-size:21px}
+.panel .setrow{flex-wrap:wrap}

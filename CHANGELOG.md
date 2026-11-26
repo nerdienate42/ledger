@@ -2,6 +2,10 @@
 
 Newest first. Every build is a git tag; "released" means it went to production.
 
+## v0.3.4 (build 22)
+- Two-factor sign-in with an authenticator app, optional for each person, with backup codes and "don't ask again on this device for 30 days". The administrator can require it for everyone, and turn it off for someone who's lost their phone.
+- Failed sign-ins are also limited per account, from any address, and the limit survives restarts.
+
 ## v0.3.4 (build 21)
 - Devices unused for 14 days sign in again; every session still ends after 30 days.
 - Security alerts: a notification when a new device signs in, or a password is changed or reset. On by default; turn off in Settings > General.
