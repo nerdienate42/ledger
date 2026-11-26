@@ -74,6 +74,7 @@ class Install(unittest.TestCase):
         server.write_text(good)
         g("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "fixed")
         g("tag", "v0.4.2")
+        g("tag", "v0.4.3-beta.1")  # only on the beta channel
         g("remote", "add", "origin", self.origin)
         g("push", "-q", "origin", "main", "--tags")
         self.prefix = f"{self.tmp}/root"
@@ -106,12 +107,11 @@ class Install(unittest.TestCase):
         self.assertIn("Installed v0.4.2.", out)  # newest on main
         p = Path(self.prefix)
         conf = (p / "etc/ledger/ledger.env").read_text()
-        for line in ("LEDGER_DOMAIN=budget.example.com", "LEDGER_PROXY_IP=192.168.1.10", "LEDGER_CHANNEL=main", "LEDGER_AUTO_UPDATE=0", "LEDGER_BIND=127.0.0.1"):
+        for line in ("LEDGER_DOMAIN=budget.example.com,", "LEDGER_PROXY_IP=192.168.1.10", "LEDGER_CHANNEL=main", "LEDGER_AUTO_UPDATE=0", "LEDGER_BIND=0.0.0.0", "LEDGER_PORT=8080"):
             self.assertIn(line, conf)
-        caddy = (p / "etc/caddy/ledger.caddy").read_text()
-        self.assertIn("budget.example.com {", caddy)
-        self.assertIn("trusted_proxies 192.168.1.10", caddy)
-        self.assertEqual((p / "etc/caddy/Caddyfile").read_text(), "import ledger.caddy\n")
+        self.assertIn(socket.gethostname(), conf)  # this machine's own name works too
+        self.assertFalse((p / "etc/caddy").exists())  # a proxy is up to the person installing
+        self.assertNotIn("AmbientCapabilities", (p / "etc/systemd/system/ledger.service").read_text())
         for unit in ("ledger.service", "ledger-update.path", "ledger-update.service", "ledger-check.timer", "ledger-check.service"):
             self.assertTrue((p / "etc/systemd/system" / unit).exists(), unit)
         self.assertIn("ExecStart=/usr/bin/python3 /opt/ledger/app/server.py", (p / "etc/systemd/system/ledger.service").read_text())
@@ -167,34 +167,48 @@ class Install(unittest.TestCase):
         code, out = self.ledger("status")
         self.assertIn("Ledger v0.4.2, main channel", out)
 
+        # the administrator switches to beta in the app; nothing is installed until they update
+        self.assertEqual(admin("POST", "updates", {"action": "channel", "channel": "nightly"})[0], 400)
+        self.assertEqual(admin("POST", "updates", {"action": "channel", "channel": "beta"})[0], 200)
+        self.assertEqual((data / "update-request").read_text().strip(), "channel beta")
+        self.assertEqual(self.ledger("requested"), (0, ""))
+        conf = (p / "etc/ledger/ledger.env").read_text()
+        self.assertEqual(conf.count("LEDGER_CHANNEL="), 1)
+        self.assertIn("LEDGER_CHANNEL=beta", conf)
+        self.assertIn("LEDGER_DOMAIN=budget.example.com", conf)  # the rest is kept
+        st = admin("GET", "updates")[1]
+        self.assertEqual((st["channel"], st["current"], st["latest"], st["available"]), ("beta", "v0.4.2", "v0.4.3-beta.1", True))
+        self.assertEqual(self.ledger("update", "--yes")[0], 0)
+        self.assertEqual(self.health(), "v0.4.3-beta.1")
+
+        # and back to main on the server: the beta stays until main has something newer
+        code, out = self.ledger("channel", "main")
+        self.assertEqual(code, 0, out)
+        self.assertIn("Now following the main channel.", out)
+        self.assertEqual(self.ledger("channel"), (0, "Following the main channel.\n"))
+        self.assertEqual(self.ledger("channel", "stable")[0], 1)
+        self.assertEqual(admin.login("owner", "owner-password-1")[0], 200)
+        st = admin("GET", "updates")[1]
+        self.assertEqual((st["channel"], st["current"], st["latest"], st["available"]), ("main", "v0.4.3-beta.1", "v0.4.2", False))
+        self.assertEqual(self.health(), "v0.4.3-beta.1")
+
         # re-running the installer keeps settings and data
         out = self.install()
         self.assertIn("Keeping the existing settings", out)
         self.assertIn(f"LEDGER_PORT={self.port}", (p / "etc/ledger/ledger.env").read_text())
 
-    def test_beta_channel_and_no_caddy(self):
-        out = self.install("--channel", "beta", "--no-caddy", "--version", "v0.4.0-beta.1")
+    def test_beta_channel_port_and_bind(self):
+        out = self.install("--channel", "beta", "--version", "v0.4.0-beta.1", "--port", "80", "--bind", "127.0.0.1")
         self.assertIn("Installed v0.4.0-beta.1.", out)
         conf = Path(self.prefix, "etc/ledger/ledger.env").read_text()
-        self.assertIn("LEDGER_BIND=0.0.0.0", conf)
-        self.assertIn("LEDGER_CHANNEL=beta", conf)
-        self.assertFalse(Path(self.prefix, "etc/caddy").exists())
+        for line in ("LEDGER_BIND=127.0.0.1", "LEDGER_PORT=80", "LEDGER_CHANNEL=beta"):
+            self.assertIn(line, conf)
+        # a port below 1024 without running as root
+        self.assertIn("AmbientCapabilities=CAP_NET_BIND_SERVICE", Path(self.prefix, "etc/systemd/system/ledger.service").read_text())
 
     def test_bad_options(self):
-        for args in (["--channel", "nightly"], ["--domain", "bad domain"], ["--version", "latest"], ["--whatever"]):
+        for args in (["--channel", "nightly"], ["--domain", "bad domain"], ["--version", "latest"], ["--whatever"], ["--port", "70000"], ["--port", "http"], ["--bind", "any where"], ["--no-caddy"]):
             r = subprocess.run(["bash", str(ROOT / "install.sh"), *args], capture_output=True, text=True,
                                env={**os.environ, "LEDGER_PREFIX": self.prefix, "LEDGER_INSTALL_TEST": "1"})
             self.assertNotEqual(r.returncode, 0, args)
         self.assertFalse(Path(self.prefix).exists())  # refused before changing anything
-
-    def test_existing_caddy_settings_are_kept(self):
-        caddy = Path(self.prefix, "etc/caddy")
-        caddy.mkdir(parents=True)
-        (caddy / "Caddyfile").write_text("cloud.example.com {\n\treverse_proxy 127.0.0.1:9000\n}\n")
-        self.install()
-        text = (caddy / "Caddyfile").read_text()
-        self.assertTrue(text.startswith("cloud.example.com {"))
-        self.assertTrue(text.rstrip().endswith("import ledger.caddy"))
-        self.assertTrue((caddy / "Caddyfile.before-ledger").exists())
-        self.install()  # not added twice
-        self.assertEqual((caddy / "Caddyfile").read_text().count("import ledger.caddy"), 1)

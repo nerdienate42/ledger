@@ -1,6 +1,6 @@
 # Ledger
 An open-source personal budgeting app. Python + SQLite, no build step.
-Needs `python3-cryptography`, and Caddy for HTTPS.
+Needs `python3-cryptography`. For HTTPS, a reverse proxy such as Caddy.
 
 ## Install
 On a Debian 12+ or Ubuntu 22.04+ server:
@@ -9,7 +9,7 @@ On a Debian 12+ or Ubuntu 22.04+ server:
 curl -fsSL https://raw.githubusercontent.com/nerdienate42/ledger/main/install.sh | sudo bash
 ```
 
-Then open the address it prints and create the first account, which becomes the administrator. Updates come from Settings > Admin or `sudo ledger update`. Options (your own domain, a proxy, the beta channel, automatic updates) are in [docs/install.md](docs/install.md).
+Then open the address it prints (port 8080) and create the first account, which becomes the administrator. Updates come from Settings > Admin or `sudo ledger update`, following main or beta releases. Ledger doesn't install a proxy; for HTTPS, put your own in front, such as Caddy ([docs/reverse-proxy.md](docs/reverse-proxy.md)). Options are in [docs/install.md](docs/install.md).
 
 ## This server
 The development server runs two instances side by side, set up by hand rather than with install.sh:
