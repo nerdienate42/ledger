@@ -12,20 +12,13 @@ Needs `python3-cryptography`, and Caddy for HTTPS.
 | Service / user | ledger@prod / ledger-prod | ledger@dev / ledger-dev |
 
 ## Working on Ledger
-1. Start a branch from `main`: `git switch -c short-name`. `main` always works.
-2. Make the change, with tests. `systemctl restart ledger@dev` after changing server.py; static files are live.
-3. Run `python3 -m unittest discover -s tests`.
-4. Raise BUILD in server.py, add it to CHANGELOG.md, and commit. This is the build to review.
-5. Once approved: `git switch main`, `git merge --no-ff short-name`, `git tag vVERSION-build.N`.
-6. To release: `ledger-deploy --check TAG`, then `ledger-deploy TAG`. It refuses tags that aren't on `main` or fail their tests, backs up the production database to /var/backups/ledger, and rolls back if unhealthy.
+Changes move from `development` (the development instance) to `beta` (production here) to `main` (published). See [docs/release-policy.md](docs/release-policy.md) for branches, version numbers and fixes.
 
-### From build to public release (once Ledger is on GitHub)
-1. Development: build and review, as above.
-2. Production: deploy the approved build with `ledger-deploy` and use it for real for a while. Problems go back to step 1 as a new build, and the trial starts again.
-3. GitHub: give the exact commit that passed its trial a plain tag, and publish only up to that commit. Nothing is published that hasn't run in production.
-
-VERSION names the release being worked towards, so the published code is identical to what was tried. Use v0.1.1 for fixes, v0.2 for features. Ideas and known gaps are in TODO.md.
-
+- Work happens in /opt/ledger/dev, normally on `development` or a feature branch from it. `systemctl restart ledger@dev` after changing server.py; static files are live. The development instance runs whatever is checked out there.
+- Tests: `python3 -m unittest discover -s tests`.
+- Release to production: `ledger-deploy --check TAG`, then `ledger-deploy TAG`, for a `vX.Y.Z-beta.N` tag on `beta`.
+- Promote to main (the owner's decision): `ledger-promote TAG`.
+- The commands are installed from ops/ with `sudo ops/install-tools`, so a branch checked out for development never changes how releases work.
 - Schema changes: append to MIGRATIONS in server.py.
 - Reset dev: `systemctl stop ledger@dev; rm /var/lib/ledger-dev/ledger.db*; systemctl start ledger@dev`
 

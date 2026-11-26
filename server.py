@@ -46,7 +46,7 @@ HOSTS = set(os.environ.get("LEDGER_HOSTS", "localhost,ledger,ledger.local,ledger
 HTTPS_PORT = os.environ.get("LEDGER_HTTPS_PORT", "443")
 PROXY_IP = os.environ.get("LEDGER_PROXY_IP", "")  # an outer reverse proxy, if any
 HOSTS |= {h for h in re.split(r"[ ,]+", os.environ.get("LEDGER_DOMAIN", "").lower()) if h}
-VERSION, BUILD = "0.3.4", 22  # bump BUILD for every build handed over for review
+VERSION, BUILD = "0.4.0", 23  # VERSION: the release being worked towards; BUILD: up by one for every build handed over
 SESSION_DAYS = 30  # at most, however often it's used
 IDLE_DAYS = 14  # a device unused this long signs in again
 TRUST_DAYS = 30  # "don't ask for a code on this device"
@@ -948,7 +948,7 @@ def source_archive():
     """This exact version's source, which the AGPL entitles users to."""
     out = io.BytesIO()
     with tarfile.open(fileobj=out, mode="w:gz") as t:
-        for f in ("server.py", "receipts.py", "push.py", "twofactor.py", "static", "ops", "tests", "README.md", "CHANGELOG.md", "LICENSE"):
+        for f in ("server.py", "receipts.py", "push.py", "twofactor.py", "static", "ops", "tests", "docs", "README.md", "CHANGELOG.md", "LICENSE"):
             t.add(ROOT / f, "ledger/" + f, filter=lambda i: i if i.isdir() or i.isfile() else None)
     return out.getvalue()
 
@@ -1898,7 +1898,7 @@ def route(h, c, method, path, q, b):
 
     u = session_user(h, c)
     if key == ("GET", "/api/state"):
-        return {"env": ENV, "version": f"v{VERSION} (build {BUILD})",
+        return {"env": ENV, "version": f"{version()} (build {BUILD})" if (ROOT / "VERSION").exists() else f"v{VERSION} (build {BUILD})",
                 "first_run": not c.execute("SELECT 1 FROM users").fetchone(),
                 "https_required": https_required(c), "https": h.https(), "https_port": HTTPS_PORT,
                 "backup": backup_state() if u and u["is_admin"] else None,

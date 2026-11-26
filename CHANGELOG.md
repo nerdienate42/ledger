@@ -2,6 +2,11 @@
 
 Newest first. Every build is a git tag; "released" means it went to production.
 
+## v0.4.0 (build 23, in development)
+- A release workflow: development, then beta (production), then main. See docs/release-policy.md.
+- Production shows its beta release name, such as "v0.4.0-beta.1 (build 23)".
+- The source download includes the docs.
+
 ## v0.3.4 (build 22)
 - Two-factor sign-in with an authenticator app, optional for each person, with backup codes and "don't ask again on this device for 30 days". The administrator can require it for everyone, and turn it off for someone who's lost their phone.
 - Failed sign-ins are also limited per account, from any address, and the limit survives restarts.
