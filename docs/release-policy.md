@@ -39,6 +39,12 @@ ledger-promote v0.4.0-beta.3
 - **The exact commit you ran becomes the release.** It's merged into `main` and tagged with the plain version (`v0.4.0-beta.3` becomes `v0.4.0`), so what's published is exactly what you used.
 - **Nothing is ever committed directly to `main`.** It only receives `beta`.
 
+## GitHub
+The repository on GitHub holds `main` and `beta`, with their version tags. `development` stays on the server.
+- After a beta release: `git push origin beta vX.Y.Z-beta.N`
+- After promoting to main: `git push origin main vX.Y.Z`
+- Never force-push either branch, so what's on GitHub only ever moves forward.
+
 ## Fixes
 - **Usually:** fix on `development` and promote as usual.
 - **Urgent** (wrong figures, lost data, security): fix directly on `beta` (or a short branch from it), tag the next beta and release it. Then merge `beta` back into `development` straight away, so the fix isn't lost.
