@@ -1081,6 +1081,79 @@ class Receipts(Base):
                 p.terminate()
                 p.wait()
 
+    def test_online_orders(self):
+        u = self.user("ord")
+        # an order paid partly with a gift card: counted at full price, with the gift card noted
+        FakeOllama.reply["read"] = lambda b: {**self.RECEIPT, "kind": "online order", "merchant": "Amazon", "gift_cards_and_credits": 5, "total": 15.75}
+        id_, x = self.scan(u, images=[self.JPEG] * 6)  # a long screenshot, in pieces
+        self.assertEqual((x["status"], x["online"], x["credit_cents"], x["total_cents"]), ("review", True, 500, 1575))
+        self.assertEqual(len(FakeOllama.seen[-2]["messages"][0]["images"]), 6)
+        self.assertIn("online order", FakeOllama.seen[-2]["messages"][0]["content"])
+        self.assertEqual(self.status(u("POST", "receipts", {"images": [self.JPEG] * 7}), 400)["error"], "Add between 1 and 6 photos, or fewer long screenshots.")
+        # an order history: one order at a time
+        FakeOllama.reply["read"] = lambda b: {**self.RECEIPT, "kind": "several orders", "items": []}
+        x = self.scan(u)[1]
+        self.assertEqual((x["status"], x["error"]), ("failed", "This shows several orders. Open one order, then scan a screenshot of its details."))
+        FakeOllama.reply["read"] = lambda b: {**self.RECEIPT, "kind": "not a purchase", "items": []}
+        self.assertEqual(self.scan(u)[1]["error"], "This doesn't look like a receipt or an order.")
+        # the items agree with the printed subtotal: the rest is worked out exactly, whatever the fee lines said
+        FakeOllama.reply["read"] = lambda b: {**self.RECEIPT, "kind": "online order", "subtotal": 15, "tax": .75, "tip_and_fees": 6.99, "discounts": 1.5, "total": 15.75}
+        x = self.scan(u)[1]
+        self.assertEqual((x["extra_cents"], x["total_cents"]), (75, 1575))
+        # the grand total after a gift card, given as the total: the gift card goes back on, and nothing is invented
+        FakeOllama.reply["read"] = lambda b: {**self.RECEIPT, "subtotal": 15, "gift_cards_and_credits": 5, "total": 10.75}
+        x = self.scan(u)[1]
+        self.assertEqual((x["extra_cents"], x["total_cents"], x["credit_cents"]), (75, 1575, 500))
+        FakeOllama.reply["read"] = lambda b: {**self.RECEIPT, "subtotal": 15, "total": 10.75}  # misread, and it shows
+        x = self.scan(u)[1]
+        self.assertEqual((x["extra_cents"], x["total_cents"]), (75, 1075))
+        # a missed quantity: short of the subtotal by exactly one more of a single item
+        FakeOllama.reply["read"] = lambda b: {**self.RECEIPT, "subtotal": 21, "total": 21.75}
+        x = self.scan(u)[1]
+        self.assertEqual(([i["amount_cents"] for i in x["items"]], x["extra_cents"]), ([400, 1200, 500], 75))
+        self.assertEqual(x["checks"], ["PAPER TWL was counted 2 times, to match the order's subtotal. Check the quantity."])
+        FakeOllama.reply["read"] = lambda b: {**self.RECEIPT, "subtotal": 27, "total": 27.75}  # 12 short: three more at 4 or two more at 6, so no guess
+        x = self.scan(u)[1]
+        self.assertEqual(([i["amount_cents"] for i in x["items"]], x.get("checks")), ([400, 600, 500], None))
+        # a refund for an item that was already left out isn't taken off again
+        FakeOllama.reply["read"] = lambda b: {**self.RECEIPT, "items": self.RECEIPT["items"] + [{"name": "Eggs refunded", "amount": -3.99}]}
+        x = self.scan(u)[1]
+        self.assertEqual([i["amount_cents"] for i in x["items"]], [400, 600, 500])
+        FakeOllama.reply["read"] = lambda b: {**self.RECEIPT, "tax": .65, "items": self.RECEIPT["items"] + [{"name": "Eggs refunded", "amount": -3.99}]}  # tax misread too
+        self.assertEqual([i["amount_cents"] for i in self.scan(u)[1]["items"]], [400, 600, 500])
+        # a subtotal that still includes a refunded item: the items already add up, so no quantity is guessed
+        FakeOllama.reply["read"] = lambda b: {**self.RECEIPT, "subtotal": 21, "total": 15.75}
+        x = self.scan(u)[1]
+        self.assertEqual(([i["amount_cents"] for i in x["items"]], x.get("checks")), ([400, 600, 500], None))
+        # the subtotal includes the refunded item, and a fee is a cent off: the subtotal still settles it
+        FakeOllama.reply["read"] = lambda b: {**self.RECEIPT, "subtotal": 18.99, "tax": .74, "items": self.RECEIPT["items"] + [{"name": "Eggs refunded", "amount": -3.99}]}
+        x = self.scan(u)[1]
+        self.assertEqual(([i["amount_cents"] for i in x["items"]], x["extra_cents"]), ([400, 600, 500], 75))
+        # a date without a year: the latest one that isn't in the future, whatever year the model guessed
+        today = dt.date.today()
+        for back, guess in ((0, 2001), (1, today.year)):
+            day = today - dt.timedelta(days=back * 3)
+            FakeOllama.reply["read"] = lambda b: {**self.RECEIPT, "date": day.replace(year=guess).isoformat() if not (day.month == 2 and day.day == 29) else "", "year_shown": False}
+            self.assertEqual(self.scan(u)[1]["date"], day.isoformat())
+        FakeOllama.reply["read"] = lambda b: {**self.RECEIPT, "date": (today + dt.timedelta(days=5)).replace(year=today.year).isoformat(), "year_shown": False}
+        self.assertEqual(self.scan(u)[1]["date"], (today + dt.timedelta(days=5)).replace(year=today.year - 1).isoformat())
+        # a coupon inside the subtotal that wasn't counted: items over both the subtotal and the total by the same amount
+        FakeOllama.reply["read"] = lambda b: {**self.RECEIPT, "subtotal": 13.50, "total": 14.25}
+        x = self.scan(u)[1]
+        self.assertEqual((x["extra_cents"], x["total_cents"]), (-75, 1425))
+        # a refund for a left-out item given as a discount: the subtotal shows what it really is
+        FakeOllama.reply["read"] = lambda b: {**self.RECEIPT, "subtotal": 18.99, "discounts": 3.99, "tax": .74, "total": 15.75}
+        x = self.scan(u)[1]
+        self.assertEqual((x["extra_cents"], x["total_cents"]), (75, 1575))
+        # a real return on a store receipt stays
+        FakeOllama.reply["read"] = lambda b: {**self.RECEIPT, "items": self.RECEIPT["items"] + [{"name": "RETURN LAMP", "amount": -3.99}], "total": 11.76}
+        x = self.scan(u)[1]
+        self.assertEqual([i["amount_cents"] for i in x["items"]], [400, 600, 500, -399])
+        # older answers without the new fields still work
+        FakeOllama.reply["read"] = lambda b: self.RECEIPT
+        x = self.scan(u)[1]
+        self.assertEqual((x["status"], x["online"], x["credit_cents"]), ("review", False, 0))
+
     def test_failed_scan_can_be_entered_by_hand(self):
         u = self.user("jo")
         FakeOllama.reply["read"] = lambda b: "nonsense"
@@ -1232,7 +1305,7 @@ class Receipts(Base):
 
     def test_uploads(self):
         u = self.user("ed")
-        for bad in ([], ["!!"], [base64.b64encode(b"<svg>").decode()], [self.JPEG] * 5, "x"):
+        for bad in ([], ["!!"], [base64.b64encode(b"<svg>").decode()], [self.JPEG] * 7, "x"):
             self.status(u("POST", "receipts", {"images": bad}), 400)
         big = json.dumps({"images": ["A" * 100_000]})
         self.assertEqual(Client(self.port).raw("POST", "/api/receipts", big)[0].status, 403)  # signed out: refused unread

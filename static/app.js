@@ -642,16 +642,30 @@ const recurringCard = () => `<section class="card list"><div class="chead"><h2>R
   ruleRow(x, `${FREQS[x.freq]} · ${x.paused ? 'Paused' : x.next ? 'next ' + dayName(x.next) : 'Ended'}`)).join('') || '<p class="empty">Rent, paychecks and subscriptions can add themselves.</p>'}</section>`;
 
 /* ---------- receipts ---------- */
-const MAX_PHOTOS = 4;
+const MAX_PHOTOS = 4, MAX_PIECES = 6;
 async function shrink(file) {
   // Re-encoding keeps uploads small and drops location data from the photo.
   let img;
   try { img = await createImageBitmap(file); } catch { throw Error(/heic|heif/i.test(file.type + file.name) ? "This browser can't read HEIC photos. Use Safari, or save it as a JPEG first." : "That file isn't an image this browser can read."); }
-  const k = Math.min(1, 1100 / Math.min(img.width, img.height), 3600 / Math.max(img.width, img.height));
+  // A long screenshot keeps its text size, and is cut into pieces when it's sent (pieces()).
+  const tall = img.height / img.width > 1.8;
+  const k = Math.min(1, 1100 / Math.min(img.width, img.height), (tall ? 14000 : 3600) / Math.max(img.width, img.height));
   const c = document.createElement('canvas');
   c.width = Math.round(img.width * k); c.height = Math.round(img.height * k);
   const g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height); g.drawImage(img, 0, 0, c.width, c.height);
   return c;
+}
+// Vision models read a very tall image poorly, or not at all, so long screenshots go as overlapping pieces of a
+// normal shape, like photos of a long receipt taken top to bottom.
+function pieces(c) {
+  const h = Math.round(c.width * 1.5);
+  if (c.height <= h * 1.2) return [c];
+  const n = Math.ceil((c.height - h) / (h * .88)) + 1, step = (c.height - h) / (n - 1);
+  return Array.from({length: n}, (_, i) => {
+    const t = document.createElement('canvas'); t.width = c.width; t.height = h;
+    t.getContext('2d').drawImage(c, 0, Math.round(i * step), c.width, h, 0, 0, c.width, h);
+    return t;
+  });
 }
 function scanSheet(kind = '') {
   if (!S.scanning) {
@@ -662,14 +676,16 @@ function scanSheet(kind = '') {
   }
   let taken = '';
   const shots = [], pump = kind === 'pump', most = pump ? 1 : MAX_PHOTOS, touch = matchMedia('(pointer:coarse)').matches;
-  const f = sheet(pump ? 'Scan a gas pump' : 'Scan a receipt', `<p class="sub">${pump ? 'After fueling, fill the photo with the sale, gallons and price. Tilt to avoid glare.' : 'Lay it flat in good light and get the whole receipt in. For a long one, add photos from top to bottom.'}</p>
+  const f = sheet(pump ? 'Scan a gas pump' : 'Scan a receipt', `<p class="sub">${pump ? 'After fueling, fill the photo with the sale, gallons and price. Tilt to avoid glare.' : 'Lay it flat in good light and get the whole receipt in. For a long one, add photos from top to bottom. Screenshots of online orders work too.'}</p>
     <div class="shots"></div>${touch ? '' : '<p class="sub">You can also drag an image here or paste one.</p>'}
     ${data.accounts.some(a => !a.archived) ? `<label>Account<select name="account"><option value="">${pump ? 'Use the default' : 'Work it out from the receipt'}</option>${acctOptions()}</select></label>` : ''}
     <div class="pick">${touch ? `<label class="ghost">${icon('camera')} Take photo<input type="file" accept="image/*" capture="environment" hidden></label>` : ''}<label class="ghost">${icon('upload')} Upload image<input type="file" accept="image/*" ${pump ? '' : 'multiple'} hidden></label></div>`, {
     label: 'Scan',
     save: async fd => {
       if (!shots.length) throw Error('Add a photo first.');
-      const b0 = bid, r = await api('POST', 'receipts', {images: shots.map(c => c.toDataURL('image/jpeg', .85).split(',')[1]), account_id: fd.get('account') || null, ...(pump ? {kind, taken} : {})});
+      const sent = shots.flatMap(pieces);
+      if (sent.length > MAX_PIECES) throw Error('These screenshots are too long to read together. Remove one, or scan one order at a time.');
+      const b0 = bid, r = await api('POST', 'receipts', {images: sent.map(c => c.toDataURL('image/jpeg', .85).split(',')[1]), account_id: fd.get('account') || null, ...(pump ? {kind, taken} : {})});
       $('#sheet').close(); await load();
       if (b0 === bid) toast(pump ? 'Reading the pump' : 'Reading your receipt');
       return true;
@@ -766,7 +782,7 @@ function reviewReceipt(x, id, b0, photos, del) {
   const focus = x.status === 'review' && !pump;
   let items = x.items.map(i => ({...i, known: focus && i.by === 'memory'})), showKnown = false;
   const f = sheet(pump ? (saved ? 'Gas' : 'Review gas') : saved ? 'Receipt' : x.status === 'review' ? 'Review receipt' : 'Enter a receipt', `
-    ${x.duplicate && !saved ? '<p class="warn">⚠ You already saved one with this store, date and total. Discard this if it\'s the same.</p>' : ''}${x.note ? `<p class="err">${esc(x.note)}</p>` : ''}
+    ${x.duplicate && !saved ? '<p class="warn">⚠ You already saved one with this store, date and total. Discard this if it\'s the same.</p>' : ''}${x.note ? `<p class="err">${esc(x.note)}</p>` : ''}${!saved ? (x.checks || []).map(c => `<p class="warn">⚠ ${esc(c)}</p>`).join('') : ''}${x.credit_cents && !saved ? `<p class="sub">${exact(x.credit_cents)} of this was paid with a gift card, store credit or points. It's counted as spending here, at the full price. To count only what was charged, take it off in Tax, tips and discounts.</p>` : ''}
     ${x.images ? `<details><summary>Show photo</summary><div class="photos">${photos(x.images)}</div></details>` : ''}
     ${fuel ? `<p class="num">${[fuel.quantity && `${fuel.quantity.toFixed(3)} ${fuel.unit || 'units'}`, fuel.price && `$${fuel.price.toFixed(3)} each`, esc(fuel.grade)].filter(Boolean).join(' · ')}</p>${saved ? '' : fuel.checked === true ? '<p class="sub">✓ The numbers on the pump agree with each other.</p>' : `<p class="warn">⚠ ${fuel.checked === false ? "The sale, quantity and price don't agree. Check the amount against the photo." : fuel.total_read ? "The amount couldn't be confirmed from the other numbers, so check it." : "The sale amount couldn't be read, so this was worked out. Check it."}</p>`}` : ''}
     <div class="half"><label>${pump ? 'Station (optional)' : 'Store'}<input name="merchant" maxlength="60" autocomplete="off" value="${esc(x.merchant)}"></label><label><span>Date${!saved && !x.date_sure ? ' <b class="warn">check</b>' : ''}</span><input type="date" name="date" value="${x.date}"></label></div>
