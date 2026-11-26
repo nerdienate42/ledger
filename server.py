@@ -48,7 +48,7 @@ PROXY_IP = os.environ.get("LEDGER_PROXY_IP", "")  # an outer reverse proxy, if a
 BIND = os.environ.get("LEDGER_BIND", "127.0.0.1")  # 0.0.0.0 when another machine's proxy connects directly
 UPDATES = Path(os.environ.get("LEDGER_UPDATES") or Path(DB).resolve().parent / "update.json")  # written by the `ledger` command
 HOSTS |= {h for h in re.split(r"[ ,]+", os.environ.get("LEDGER_DOMAIN", "").lower()) if h}
-VERSION, BUILD = "0.4.0", 26  # VERSION: the release being worked towards; BUILD: up by one for every build handed over
+VERSION, BUILD = "0.4.0", 27  # VERSION: the release being worked towards; BUILD: up by one for every build handed over
 SESSION_DAYS = 30  # at most, however often it's used
 IDLE_DAYS = 14  # a device unused this long signs in again
 TRUST_DAYS = 30  # "don't ask for a code on this device"
@@ -1736,8 +1736,8 @@ def save_receipt(c, bd, u, id_, b):
         if type(a) is not int or not 0 < abs(a) <= MAX_CENTS:
             raise Bad("Enter a valid amount for every item.")
         items.append({"k": x["k"] if type(x.get("k")) is int else -1, "name": text(x.get("name"), 80, True), "amount_cents": a, "category_id": x["category_id"]})
-    extra = b.get("extra_cents", 0)
-    if type(extra) is not int or abs(extra) > MAX_CENTS:
+    extra, credit, count = b.get("extra_cents", 0), b.get("credit_cents", old.get("credit_cents", 0)), b.get("count_credit", old.get("count_credit", True))
+    if type(extra) is not int or abs(extra) > MAX_CENTS or type(credit) is not int or not 0 <= credit <= MAX_CENTS or type(count) is not bool:
         raise Bad("Enter a valid amount.")
     store = text(b.get("merchant"), 60)
     try:
@@ -1745,11 +1745,14 @@ def save_receipt(c, bd, u, id_, b):
     except (KeyError, TypeError, ValueError):
         raise Bad("Choose a valid date.")
     try:
-        totals = receipts.split(items, extra)
+        # Paid partly with a gift card or store credit: the person chooses whether that part counts as spending.
+        totals = receipts.split(items, extra - (0 if count else credit))
     except receipts.ScanError as e:
         raise Bad(str(e))
     if any(not 0 < v <= MAX_CENTS for v in totals.values()):
-        raise Bad("Each category's items must add up to more than zero.")
+        raise Bad("Each category's items must add up to more than zero." if count or not credit else "Without the gift card part, each category must still add up to more than zero.")
+    if credit and u["settings"].get("count_gift_cards", True) != count:  # the next receipt starts with the same choice
+        save_settings(c, {"id": u["id"], "dek": u["dek"], "shared": False, "settings": u["settings"]}, count_gift_cards=count)
     learn(c, bd, store, items)
     for k, x in enumerate(items):
         x["k"] = k
@@ -1757,7 +1760,8 @@ def save_receipt(c, bd, u, id_, b):
     by = {"by": old["by"], "by_id": old["by_id"], "account_id": account}
     pump = {k: old[k] for k in ("kind", "fuel") if k in old}
     tx = write_receipt_tx(c, bd, id_, {"merchant": store, "date": date, "items": items, **by, **pump}, totals, old.get("tx", ()))
-    put_receipt(c, bd, id_, "saved", {"merchant": store, "date": date, "items": items, "extra_cents": extra, "tx": tx, **by, **pump})
+    gift = {"credit_cents": credit, "count_credit": count} if credit else {}
+    put_receipt(c, bd, id_, "saved", {"merchant": store, "date": date, "items": items, "extra_cents": extra, "tx": tx, **by, **pump, **gift})
 
 
 def route_receipts(h, c, u, bd, method, path, b, today):

@@ -1154,6 +1154,31 @@ class Receipts(Base):
         x = self.scan(u)[1]
         self.assertEqual((x["status"], x["online"], x["credit_cents"]), ("review", False, 0))
 
+    def test_gift_card_choice(self):
+        u = self.user("gift")
+        FakeOllama.reply["read"] = lambda b: {**self.RECEIPT, "kind": "online order", "gift_cards_and_credits": 5}
+        id_, x = self.scan(u)
+        self.assertEqual(x["credit_cents"], 500)
+        spent = lambda: sum(t["amount_cents"] for t in u.month()[1]["transactions"])
+        body = self.body(x, u.food, u.home, u.food)
+        # only what was charged: the gift card part is shared out between the categories
+        self.status(u("PUT", "receipts/" + id_, {**body, "credit_cents": 500, "count_credit": False}), 200)
+        self.assertEqual(spent(), 1075)
+        x = u("GET", "receipts/" + id_)[1]
+        self.assertEqual((x["credit_cents"], x["count_credit"], x["extra_cents"]), (500, False, 75))
+        self.assertIs(u("GET", "state")[1]["user"]["settings"]["count_gift_cards"], False)  # the next one starts the same way
+        # changed later: the full price; a body without the choice keeps what was saved
+        self.status(u("PUT", "receipts/" + id_, {**body, "credit_cents": 500, "count_credit": True}), 200)
+        self.assertEqual(spent(), 1575)
+        self.status(u("PUT", "receipts/" + id_, body), 200)
+        self.assertEqual(spent(), 1575)
+        self.assertIs(u("GET", "state")[1]["user"]["settings"]["count_gift_cards"], True)
+        for bad in ({"credit_cents": -1}, {"credit_cents": "5"}, {"count_credit": "no"}):
+            self.status(u("PUT", "receipts/" + id_, {**body, **bad}), 400)
+        self.assertEqual(self.status(u("PUT", "receipts/" + id_, {**body, "credit_cents": 2000, "count_credit": False}), 400)["error"],
+                         "Without the gift card part, each category must still add up to more than zero.")
+        self.assertEqual(spent(), 1575)
+
     def test_failed_scan_can_be_entered_by_hand(self):
         u = self.user("jo")
         FakeOllama.reply["read"] = lambda b: "nonsense"
