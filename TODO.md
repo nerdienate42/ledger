@@ -8,7 +8,7 @@
 
 ## Before opening it outside the home network
 - [ ] Two-factor sign-in
-- [ ] Test behind the real Caddy server
+- [x] Test behind the real Caddy server (see docs/reverse-proxy.md)
 
 ## Before GitHub
 - [ ] Release only builds that have been tried in production first (see README); add a publish script that enforces it

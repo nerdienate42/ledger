@@ -58,19 +58,13 @@ Ledger backs itself up every day, checks each copy, and keeps 30 days in a `back
 - Caddy (ops/*.caddy, ops/Caddyfile -> /etc/caddy/; production's file is only replaced by ledger-deploy) terminates HTTPS with a private CA in /etc/ledger/ca, name-constrained to this server. Devices can fetch the public certificate from http://HOST/ledger-ca.crt. The server's address appears in ops/Caddyfile and the CA's name constraints.
 - Each account has a random AES-256-GCM data key, wrapped by password and recovery code (scrypt) and by session tokens. Amounts, dates, notes, categories, payment accounts, receipts and settings are encrypted; names, usernames and the month of each transaction are not.
 - No one can reset a password without the recovery code.
+- A shared budget has its own key, handed over inside the invitation link. Removing a member ends their access through the app, but does not change the key.
 - HTTPS is off by default and can be required at first setup or in Settings. Plain-HTTP sessions use a separate cookie and are revoked when HTTPS becomes required.
 - Encryption is each person's choice (off by default). When off, the data key is stored beside the data, so treat the database as readable. Turning it back on doesn't protect older backups.
 - `ledger-reset-password prod NAME` resets an account that has encryption off.
 
-## Behind another reverse proxy
-Create /etc/ledger/proxy.env, then `systemctl restart caddy ledger@prod ledger@dev`:
-
-    LEDGER_DOMAIN=budget.example.com
-    LEDGER_PROXY_IP=192.168.1.10
-
-Point the proxy at http://HOST:80, for example `reverse_proxy 192.168.1.16:80`.
-
-- A shared budget has its own key, handed over inside the invitation link. Removing a member ends their access through the app, but does not change the key.
+## Behind your own domain
+To reach Ledger at your own domain through Caddy, nginx or Cloudflare, see [docs/reverse-proxy.md](docs/reverse-proxy.md). In short: point the proxy at port 80, put the domain and the proxy's address in /etc/ledger/proxy.env, and restart.
 
 ## License
 AGPL-3.0-only, see LICENSE. Anyone who runs a modified version for others must offer them its source; Settings links to /source.tar.gz, which is built from the running code.
