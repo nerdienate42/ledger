@@ -1014,20 +1014,20 @@ function updatesCard() {
   const u = S.updates;
   if (!u) return '';
   const busy = updBusy(u) || updWait;
-  const note = busy ? `<p class="sub">${u.status === 'updating' || updWait === 2 ? 'Updating… Ledger restarts in a moment, and this page reloads when it’s back.' : 'Checking…'}</p>`
+  const note = busy ? `<p class="sub">${u.status === 'updating' || updWait === 2 ? 'Updating… Ledger restarts in a moment, and this page reloads when it’s back.' : updWait === 3 ? 'Changing channel…' : 'Checking…'}</p>`
     : u.status === 'failed' ? `<p class="err">${esc(u.message || 'The last update failed.')}</p>`
     : u.message && !u.available && !/^Updated to/.test(u.message) ? `<p class="sub">${esc(u.message)}</p>` : '';
   return `<section class="card pad"><div><h2>Updates</h2><p class="sub">${u.available ? `Ledger ${esc(u.latest)} is available.` : 'Ledger is up to date.'}${u.auto ? ' New releases install themselves daily.' : ''}</p></div>
     <div class="setrow"><span>This version</span><b>${esc(u.current || 'Unknown')}</b></div>
     <div class="setrow"><span>Newest release</span><span>${esc(u.latest || '—')}</span></div>
-    <div class="setrow"><span>Channel</span><span>${u.channel === 'beta' ? 'Beta (early releases)' : 'Main'}</span></div>
+    <div class="setrow"><span>Channel</span><span>${u.channel === 'beta' ? 'Beta' : 'Main'}<button class="mini" data-act="channel" ${busy ? 'disabled' : ''}>Change</button></span></div>
     <div class="setrow"><span>Last checked</span><span>${when(u.checked)}</span></div>${note}
     ${u.available ? `<button class="btn" data-act="update" ${busy ? 'disabled' : ''}>Update to ${esc(u.latest)}</button>` : ''}<button class="ghost" data-act="checkupdates" ${busy ? 'disabled' : ''}>Check now</button></section>`;
 }
-async function askUpdates(action) {
-  try { await api('POST', 'updates', {action}); } catch (x) { updWait = 0; toast(x.message); render(); return; }
+async function askUpdates(action, channel) {
+  try { await api('POST', 'updates', {action, channel}); } catch (x) { updWait = 0; toast(x.message); render(); return; }
   const from = S.updates.current, until = Date.now() + 10 * 60e3;
-  updWait = action === 'update' ? 2 : 1; render();
+  updWait = {update: 2, channel: 3}[action] || 1; render();
   await new Promise(r => setTimeout(r, 2000));
   while (Date.now() < until) {
     let u = null;
@@ -1037,12 +1037,21 @@ async function askUpdates(action) {
       if (u.current !== from) { toast(`Updated to ${u.current}`); setTimeout(() => location.reload(), 800); return; }
       if (u.status === 'failed') toast('The update didn’t work. Nothing changed.');
       else if (action === 'check') toast(u.available ? `${u.latest} is available` : 'Ledger is up to date');
+      else if (action === 'channel') toast(u.channel === channel ? `Following ${channel === 'beta' ? 'beta' : 'main'}${u.available ? `. ${u.latest} is available` : ''}` : (u.message || 'The channel didn’t change'));
       if (tab === 'settings') render();
       return;
     }
     await new Promise(r => setTimeout(r, 2500));
   }
   updWait = 0; toast('Still working. Check again in a few minutes.'); render();
+}
+function channelSheet() {
+  const u = S.updates, cur = u.channel === 'beta' ? 'beta' : 'main';
+  sheet('Update channel', `<p class="sub">Which releases this server is offered. Changing it installs nothing by itself.</p>
+    <label class="check"><input type="radio" name="channel" value="main" ${cur === 'main' ? 'checked' : ''}><span>Main<span class="sub hint">Releases that have already run as a beta. The steady choice.</span></span></label>
+    <label class="check"><input type="radio" name="channel" value="beta" ${cur === 'beta' ? 'checked' : ''}><span>Beta<span class="sub hint">New versions first, before they reach main. They’ve been tested, but may still have rough edges.</span></span></label>
+    ${cur === 'beta' && /-beta\./.test(u.current || '') ? `<p class="sub">Going back to main keeps ${esc(u.current)} until main has a newer release; then updates follow main.</p>` : ''}`, {
+    label: 'Use this channel', done: 'Changing channel…', save: f => { const ch = f.get('channel'); if (ch !== cur) askUpdates('channel', ch); }});
 }
 const updateSheet = () => sheet(`Update to ${esc(S.updates.latest)}?`, `<p>Ledger backs up all data first, then restarts with the new version. It’s unavailable for a few seconds, and everyone stays signed in.</p><p class="sub">If the new version doesn’t start, Ledger goes back to ${esc(S.updates.current || 'this version')} by itself, with the data as it was.</p>`,
   {label: 'Update now', save: () => { askUpdates('update'); }});
@@ -1279,7 +1288,7 @@ $('#app').addEventListener('click', async e => {
   else if (D.invite) { try { await api('DELETE', 'invites/' + D.invite); loadPeople(); } catch (x) { toast(x.message); } }
   else if (D.act) ({add: () => data && txSheet(), scan: () => scanSheet(), memory: memorySheet, scanning: scanningSheet, newaccount: () => accountSheet(), on2fa: () => setup2fa(false), off2fa: off2faSheet, backupcodes: backupCodesSheet, require2fa: require2faSheet, pushon: pushOn, pushtest: pushTest, pushoff: async () => { await pushOff(); toast('Notifications are off'); render(); }, newrule: () => txSheet(null, null, 'monthly'), trash: () => trash && trashSheet(),
     filters: () => { filtersOpen = !filtersOpen; $('.filters').hidden = !filtersOpen; b.setAttribute('aria-expanded', filtersOpen); },
-    clearfilters: () => { F = {...NOFILTER}; render(); }, newcat: () => catSheet(), retry: load, signout: signOut, password: passwordSheet, backup: backupNow, name: nameSheet, recovery: recoverySheet, invite, newshared: newShared, join: joinShared, https: httpsSheet, encryption: encryptionSheet, update: updateSheet, checkupdates: () => askUpdates('check'),
+    clearfilters: () => { F = {...NOFILTER}; render(); }, newcat: () => catSheet(), retry: load, signout: signOut, password: passwordSheet, backup: backupNow, name: nameSheet, recovery: recoverySheet, invite, newshared: newShared, join: joinShared, https: httpsSheet, encryption: encryptionSheet, update: updateSheet, checkupdates: () => askUpdates('check'), channel: channelSheet,
     theme: () => { setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'); render(); }})[D.act]?.();
 });
 $('#app').addEventListener('change', e => {

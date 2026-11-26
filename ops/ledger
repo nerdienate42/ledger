@@ -6,6 +6,7 @@
   ledger status                  what's running, and whether an update is available
   ledger check                   look for a newer release now
   ledger update [--yes] [TAG]    update to the newest release (or TAG), going back if it doesn't start
+  ledger channel [main|beta]     show or change which releases to follow
   ledger restore [FILE]          list backups, or replace all data with one
   ledger reset-password USER     a temporary password, for accounts with encryption off
 
@@ -134,7 +135,9 @@ def systemctl(*a, check=True):
 
 
 def healthy(tag, seconds=30):
-    url = f"http://127.0.0.1:{C['LEDGER_PORT']}/api/health"
+    host = C.get("LEDGER_BIND", "127.0.0.1")
+    host = "127.0.0.1" if host in ("", "0.0.0.0", "::") else f"[{host}]" if ":" in host else host
+    url = f"http://{host}:{C['LEDGER_PORT']}/api/health"
     for _ in range(seconds * 2):
         try:
             with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(url, timeout=3) as r:
@@ -218,6 +221,34 @@ def update(target=None, yes=False):
         return False
 
 
+def set_channel(channel):
+    """Follow main or beta from now on. Nothing is installed: a newer release is offered as an update.
+    Going from beta to main keeps the beta until main has something newer."""
+    if channel not in ("main", "beta"):
+        raise RuntimeError("The channel is main or beta.")
+    lines = CONF.read_text().splitlines()
+    out, done = [], False
+    for line in lines:
+        if line.strip().partition("=")[0].strip() == "LEDGER_CHANNEL":
+            if not done:
+                out.append(f"LEDGER_CHANNEL={channel}")
+            done = True
+        else:
+            out.append(line)
+    if not done:
+        out.append(f"LEDGER_CHANNEL={channel}")
+    tmp = CONF.with_name(CONF.name + ".tmp")
+    tmp.write_text("\n".join(out) + "\n")
+    os.chmod(tmp, CONF.stat().st_mode & 0o777)
+    os.replace(tmp, CONF)
+    C["LEDGER_CHANNEL"] = channel
+    save_state(message=f"Now following the {channel} channel.")
+    try:
+        return check(quiet=True)
+    except (RuntimeError, subprocess.TimeoutExpired):
+        return save_state(message=f"Now following the {channel} channel, but couldn't check for releases yet.")
+
+
 def as_app(*args):
     """Run server.py as the app's own user, with its settings."""
     env = {"PATH": "/usr/bin:/bin", "PYTHONDONTWRITEBYTECODE": "1", **{k: v for k, v in C.items() if k.startswith("LEDGER_")}}
@@ -229,7 +260,7 @@ def as_app(*args):
 
 def main(argv):
     cmd, rest = (argv[0] if argv else "status"), argv[1:]
-    if cmd in ("update", "restore", "reset-password", "requested", "check", "switch") and os.geteuid() != 0 and C["LEDGER_SYSTEMCTL"] == "systemctl":
+    if (cmd in ("update", "restore", "reset-password", "requested", "check", "switch") or cmd == "channel" and rest) and os.geteuid() != 0 and C["LEDGER_SYSTEMCTL"] == "systemctl":
         sys.exit("Run this with sudo.")
     if cmd == "status":
         try:
@@ -246,6 +277,13 @@ def main(argv):
         s = check(quiet="--auto" in rest)
         if "--auto" in rest and C["LEDGER_AUTO_UPDATE"] == "1" and s.get("newer"):
             return 0 if update(yes=True) else 1
+        return 0
+    if cmd == "channel":
+        if not rest:
+            say(f"Following the {C['LEDGER_CHANNEL']} channel.")
+            return 0
+        s = set_channel(rest[0])
+        say(f"Now following the {rest[0]} channel." + (f" {s['latest']} is available: ledger update" if s.get("newer") else ""))
         return 0
     if cmd == "update":
         tags = [a for a in rest if not a.startswith("-")]
@@ -268,6 +306,8 @@ def main(argv):
         try:
             if what == "check":
                 check(quiet=True)
+            elif what in ("channel main", "channel beta"):
+                set_channel(what.split()[1])
             elif what == "update":
                 update(yes=True)
         except Exception as e:

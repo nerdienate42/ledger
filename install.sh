@@ -5,7 +5,9 @@
 # Install Ledger on a Debian 12+ or Ubuntu 22.04+ server:
 #   curl -fsSL https://raw.githubusercontent.com/nerdienate42/ledger/main/install.sh | sudo bash
 # With options (sudo bash -s -- --help to list them):
-#   curl -fsSL https://raw.githubusercontent.com/nerdienate42/ledger/main/install.sh | sudo bash -s -- --domain budget.example.com
+#   curl -fsSL https://raw.githubusercontent.com/nerdienate42/ledger/main/install.sh | sudo bash -s -- --channel beta
+#
+# Ledger answers plain HTTP on port 8080. For HTTPS, put your own proxy (Caddy, nginx...) in front: docs/reverse-proxy.md.
 #
 # Afterwards, `ledger` manages it: ledger status, ledger update. Re-running this script repairs settings
 # without touching data.
@@ -16,8 +18,8 @@ CHANNEL=main
 VERSION_WANTED=""
 DOMAIN=""
 PROXY_IP=""
-CADDY=1
 PORT=8080
+BIND=0.0.0.0
 AUTO=0
 # Only for testing the installer itself: put everything under a folder, and skip packages and services.
 P=${LEDGER_PREFIX:-}
@@ -28,10 +30,14 @@ usage() {
 	cat <<'EOF'
 Install Ledger, a personal budgeting app.
 
-  --domain NAME     Your own domain, such as budget.example.com. Caddy gets an HTTPS certificate for it
-                    automatically, which needs the domain pointing here and ports 80 and 443 open.
-  --proxy-ip IP     Another proxy (such as Caddy or nginx on another machine) sends traffic here; trust it.
-  --no-caddy        Don't install Caddy. Ledger listens on port 8080 for your own proxy; use with --proxy-ip.
+Ledger answers plain HTTP on port 8080. For HTTPS, put your own proxy in front of it (Caddy, nginx,
+a router): see docs/reverse-proxy.md.
+
+  --port N          Listen on another port (default 8080). Ports below 1024, such as 80, work too.
+  --bind ADDR       Listen on one address only, such as 127.0.0.1 when your proxy runs on this machine.
+  --domain NAME     The name people use to reach Ledger through your proxy, such as budget.example.com.
+                    Comma separate several. This machine's own name always works.
+  --proxy-ip IP     Your proxy's address, if it's on another machine; Ledger trusts what it forwards.
   --channel NAME    main (default) or beta, for testing new versions before everyone else.
   --version TAG     Install a particular release, such as v0.4.0.
   --auto-update     Install new releases by itself, once a day. Otherwise the administrator is told about
@@ -44,7 +50,8 @@ while [ $# -gt 0 ]; do
 	case $1 in
 		--domain) DOMAIN=${2:?}; shift ;;
 		--proxy-ip) PROXY_IP=${2:?}; shift ;;
-		--no-caddy) CADDY=0 ;;
+		--port) PORT=${2:?}; shift ;;
+		--bind) BIND=${2:?}; shift ;;
 		--channel) CHANNEL=${2:?}; shift ;;
 		--version) VERSION_WANTED=${2:?}; shift ;;
 		--auto-update) AUTO=1 ;;
@@ -60,7 +67,9 @@ say() { printf '\033[1m%s\033[0m\n' "$*"; }
 fail() { printf 'Error: %s\n' "$*" >&2; exit 1; }
 
 [[ "$CHANNEL" =~ ^(main|beta)$ ]] || fail "--channel is main or beta"
-[[ -z "$DOMAIN" || "$DOMAIN" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] || fail "--domain should be a name like budget.example.com"
+[[ -z "$DOMAIN" || "$DOMAIN" =~ ^[A-Za-z0-9]([A-Za-z0-9.,-]*[A-Za-z0-9])?$ ]] || fail "--domain should be a name like budget.example.com"
+if ! [[ "$PORT" =~ ^[0-9]+$ ]] || [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then fail "--port should be a number from 1 to 65535"; fi
+[[ "$BIND" =~ ^[0-9A-Fa-f:.]+$ ]] || fail "--bind should be an address like 127.0.0.1"
 [[ -z "$PROXY_IP" || "$PROXY_IP" =~ ^[0-9A-Fa-f:.]+$ ]] || fail "--proxy-ip should be an address like 192.168.1.10"
 [[ -z "$VERSION_WANTED" || "$VERSION_WANTED" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-beta\.[0-9]+)?$ ]] || fail "--version should look like v0.4.0"
 if [ "$SKIP" != 1 ]; then
@@ -80,16 +89,7 @@ if [ "$SKIP" != 1 ]; then
 	say "Installing what Ledger needs..."
 	export DEBIAN_FRONTEND=noninteractive
 	apt-get update -qq
-	pkgs="python3 python3-cryptography git ca-certificates sqlite3"
-	if [ "$CADDY" = 1 ] && ! command -v caddy >/dev/null; then
-		if apt-cache show caddy >/dev/null 2>&1; then
-			pkgs="$pkgs caddy"
-		else
-			fail "Caddy isn't available from this system's package sources (it is on Debian 12+ and Ubuntu 24.04+). Install it from https://caddyserver.com/docs/install, or run again with --no-caddy to use your own proxy."
-		fi
-	fi
-	# shellcheck disable=SC2086
-	apt-get install -y -qq --no-install-recommends $pkgs >/dev/null
+	apt-get install -y -qq --no-install-recommends python3 python3-cryptography git ca-certificates sqlite3 curl >/dev/null
 fi
 python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))' || fail "Ledger needs Python 3.10 or newer."
 python3 -c 'import cryptography' 2>/dev/null || fail "The python3-cryptography package is missing."
@@ -111,20 +111,21 @@ fi
 # ---------- settings (kept if they exist, so re-running doesn't undo changes)
 mkdir -p "$(dirname "$CONF")"
 if [ ! -f "$CONF" ]; then
-	bind=127.0.0.1
-	[ "$CADDY" = 0 ] && bind=0.0.0.0
+	names=$(hostname 2>/dev/null || true)
+	[ -n "$names" ] && names="$names,$names.local"
+	[ -n "$DOMAIN" ] && names="$DOMAIN${names:+,$names}"
 	cat > "$CONF" <<EOF
 # Ledger's settings. After changing them: sudo systemctl restart ledger
 LEDGER_ENV=prod
 LEDGER_PORT=$PORT
-LEDGER_BIND=$bind
+LEDGER_BIND=$BIND
 LEDGER_DB=/var/lib/ledger/ledger.db
 LEDGER_HTTPS_PORT=443
-# Your own domain(s), comma separated
-LEDGER_DOMAIN=$DOMAIN
+# Names people use to reach Ledger, comma separated (IP addresses always work)
+LEDGER_DOMAIN=$names
 # A proxy on another machine that sends traffic here
 LEDGER_PROXY_IP=$PROXY_IP
-# Updates: main or beta; 1 to install new releases by itself
+# Updates: main or beta (also changeable in Settings > Admin); 1 to install new releases by itself
 LEDGER_CHANNEL=$CHANNEL
 LEDGER_AUTO_UPDATE=$AUTO
 LEDGER_REPO=$REPO
@@ -134,6 +135,8 @@ EOF
 	chmod 644 "$CONF"
 else
 	say "Keeping the existing settings in $CONF."
+	PORT=$(sed -n 's/^LEDGER_PORT=//p' "$CONF" | tail -n 1); PORT=${PORT:-8080}
+	BIND=$(sed -n 's/^LEDGER_BIND=//p' "$CONF" | tail -n 1); BIND=${BIND:-127.0.0.1}
 fi
 mkdir -p "$DATA"
 chmod 700 "$DATA"
@@ -162,6 +165,7 @@ Environment=PYTHONDONTWRITEBYTECODE=1
 WorkingDirectory=/opt/ledger/app
 ExecStart=/usr/bin/python3 /opt/ledger/app/server.py
 Restart=on-failure
+$([ "$PORT" -lt 1024 ] && echo "AmbientCapabilities=CAP_NET_BIND_SERVICE")
 NoNewPrivileges=yes
 ProtectSystem=full
 ProtectHome=yes
@@ -205,32 +209,6 @@ Type=oneshot
 ExecStart=/usr/local/bin/ledger check --auto
 EOF
 
-# ---------- Caddy
-if [ "$CADDY" = 1 ]; then
-	mkdir -p "$P/etc/caddy"
-	site=":80"
-	[ -n "$DOMAIN" ] && site="$DOMAIN"
-	{
-		echo "# Ledger. Written by install.sh; re-running it replaces this file."
-		echo "$site {"
-		echo "	encode gzip"
-		echo "	reverse_proxy 127.0.0.1:$PORT {"
-		[ -n "$PROXY_IP" ] && echo "		trusted_proxies $PROXY_IP"
-		echo "	}"
-		echo "}"
-	} > "$P/etc/caddy/ledger.caddy"
-	main="$P/etc/caddy/Caddyfile"
-	if [ ! -f "$main" ] || { grep -q 'root \* /usr/share/caddy' "$main" && [ "$(grep -cvE '^\s*(#.*)?$' "$main")" -le 4 ]; }; then
-		# missing, or still the package's welcome page: replace it
-		[ -f "$main" ] && cp "$main" "$main.before-ledger"
-		echo "import ledger.caddy" > "$main"
-	elif ! grep -q '^import ledger.caddy' "$main"; then
-		cp "$main" "$main.before-ledger"
-		printf '\nimport ledger.caddy\n' >> "$main"
-		say "Added Ledger to your existing Caddy settings. If another site already uses port 80, see $P/etc/caddy/ledger.caddy."
-	fi
-fi
-
 if [ "$SKIP" = 1 ]; then
 	say "Test install finished (no services started)."
 	exit 0
@@ -239,27 +217,21 @@ fi
 systemctl daemon-reload
 systemctl enable --now ledger.service ledger-update.path ledger-check.timer >/dev/null 2>&1
 systemctl restart ledger.service
-if [ "$CADDY" = 1 ]; then
-	caddy validate --config /etc/caddy/Caddyfile >/dev/null 2>&1 || fail "Caddy's settings aren't valid; see: caddy validate --config /etc/caddy/Caddyfile"
-	systemctl enable caddy >/dev/null 2>&1
-	systemctl restart caddy
-fi
+hc=127.0.0.1
+case $BIND in 0.0.0.0|::|127.0.0.1) ;; *:*) hc="[$BIND]" ;; *) hc=$BIND ;; esac
 for _ in $(seq 40); do
-	curl -fsS "http://127.0.0.1:$PORT/api/health" >/dev/null 2>&1 && break
+	curl -fsS "http://$hc:$PORT/api/health" >/dev/null 2>&1 && break
 	sleep .5
 done
-curl -fsS "http://127.0.0.1:$PORT/api/health" >/dev/null || fail "Ledger didn't start. See: journalctl -u ledger"
+curl -fsS "http://$hc:$PORT/api/health" >/dev/null || fail "Ledger didn't start. See: journalctl -u ledger"
 ledger check >/dev/null 2>&1 || true
 
 ip=$(hostname -I 2>/dev/null | awk '{print $1}')
 echo
 say "Ledger $release is running."
-if [ -n "$DOMAIN" ]; then
-	echo "  Open: https://$DOMAIN"
-elif [ "$CADDY" = 1 ]; then
-	echo "  Open: http://${ip:-this-server}"
-else
-	echo "  Point your proxy at http://${ip:-this-server}:$PORT"
-fi
+url="http://${ip:-this-server}"
+[ "$PORT" = 80 ] || url="$url:$PORT"
+echo "  Open: $url"
+echo "  This is plain HTTP. For HTTPS, put your own proxy in front: see docs/reverse-proxy.md."
 echo "  Create the first account straight away: it becomes the administrator."
 echo "  Manage it with: ledger status, sudo ledger update"

@@ -2,8 +2,9 @@
 
 Newest first. Every build is a git tag; "released" means it went to production.
 
-## v0.4.0 (build 24, in development)
-- An installer: one command sets up Ledger and everything it needs on Debian or Ubuntu, from GitHub. See docs/install.md.
+## v0.4.0 (build 25, in development)
+- An installer: one command sets up Ledger and what it needs on Debian or Ubuntu, from GitHub. Ledger listens on port 8080; a proxy for HTTPS is left to you. See docs/install.md.
+- The administrator chooses main or beta releases, in Settings > Admin > Updates or with `sudo ledger channel`.
 - Updates from GitHub: the server checks daily, and the administrator updates from Settings > Admin or with `sudo ledger update`. Each update is backed up first, and goes back by itself if the new version doesn't start. Automatic updates are optional.
 - The `ledger` command: status, check, update, restore, reset-password.
 - LEDGER_BIND chooses the address Ledger listens on; a proxy at LEDGER_PROXY_IP is trusted only for its forwarded headers.

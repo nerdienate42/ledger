@@ -9,6 +9,19 @@ You'll want this for:
 - **Passkeys** such as Face ID, which need a domain name
 - **Reaching Ledger away from home**, if you choose to (read [Before you open it to the internet](#before-you-open-it-to-the-internet) first)
 
+## If you installed with install.sh
+Ledger listens on **port 8080**, and its settings are in `/etc/ledger/ledger.env`, not `proxy.env`. Wherever this guide says port 80, use 8080; wherever it says `proxy.env`, use `ledger.env`; and restart with `sudo systemctl restart ledger`. `LEDGER_DOMAIN` already holds the server's own name; add your domain to it with a comma.
+
+**Caddy on the same machine as Ledger** is the simplest way to get HTTPS. Install Caddy (https://caddyserver.com/docs/install, or `sudo apt install caddy` on Debian 12+ and Ubuntu 24.04+), then put this in `/etc/caddy/Caddyfile`:
+```
+budget.example.com {
+	reverse_proxy 127.0.0.1:8080
+}
+```
+The domain must point at this machine, and ports 80 and 443 must be reachable from the internet for the certificate. Nothing else is needed: Ledger trusts a proxy on its own machine. In `/etc/ledger/ledger.env`, add the domain to `LEDGER_DOMAIN`, and set `LEDGER_BIND=127.0.0.1` so Ledger can only be reached through Caddy. Then `sudo systemctl restart ledger caddy`.
+
+The rest of this guide covers a proxy on another machine.
+
 ## How the pieces fit
 
 ```

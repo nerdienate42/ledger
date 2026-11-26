@@ -48,7 +48,7 @@ PROXY_IP = os.environ.get("LEDGER_PROXY_IP", "")  # an outer reverse proxy, if a
 BIND = os.environ.get("LEDGER_BIND", "127.0.0.1")  # 0.0.0.0 when another machine's proxy connects directly
 UPDATES = Path(os.environ.get("LEDGER_UPDATES") or Path(DB).resolve().parent / "update.json")  # written by the `ledger` command
 HOSTS |= {h for h in re.split(r"[ ,]+", os.environ.get("LEDGER_DOMAIN", "").lower()) if h}
-VERSION, BUILD = "0.4.0", 24  # VERSION: the release being worked towards; BUILD: up by one for every build handed over
+VERSION, BUILD = "0.4.0", 25  # VERSION: the release being worked towards; BUILD: up by one for every build handed over
 SESSION_DAYS = 30  # at most, however often it's used
 IDLE_DAYS = 14  # a device unused this long signs in again
 TRUST_DAYS = 30  # "don't ask for a code on this device"
@@ -951,8 +951,10 @@ def update_state():
     return out
 
 
-def request_update(action):
-    if action not in ("check", "update"):
+def request_update(action, channel=None):
+    if action == "channel" and channel in ("main", "beta"):
+        action = "channel " + channel
+    elif action not in ("check", "update"):
         raise Bad("Invalid request.")
     if not update_state():
         raise Bad("Updates on this server are managed another way.", 404)
@@ -2023,7 +2025,7 @@ def route(h, c, method, path, q, b):
         if not u["is_admin"]:
             raise Bad("Only the administrator can do that.", 403)
         if method == "POST":
-            request_update(b.get("action"))
+            request_update(b.get("action"), b.get("channel"))
         state = update_state()
         if not state:
             raise Bad("Updates on this server are managed another way.", 404)
