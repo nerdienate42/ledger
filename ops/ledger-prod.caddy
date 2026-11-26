@@ -11,7 +11,7 @@
 			# An outer reverse proxy, if set in /etc/ledger/proxy.env
 			trusted_proxies {$LEDGER_PROXY_IP:127.0.0.1}
 			# Cookies ignore ports, so keep each instance from seeing the other's sessions.
-			header_up Cookie "(__Host-)?ledger-dev=[^;]*" "x=0"
+			header_up Cookie "(__Host-)?ledger-dev(-device)?=[^;]*" "x=0"
 		}
 	}
 }

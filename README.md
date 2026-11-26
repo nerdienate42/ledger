@@ -36,6 +36,9 @@ Tested with made-up receipts and pumps: qwen3.5:9b to read, ministral-3:8b to ch
 
 Settings can ask Ollama to download models. It only does so when the administrator presses Install.
 
+## Sessions and alerts
+A sign-in lasts 30 days at most, and ends sooner if the device isn't used for 14 days. A long-lived cookie with a random id marks each browser, so the first sign-in from a new one can trigger a security alert; only its hash is stored.
+
 ## Notifications
 Optional, per device, in Settings > General. They use Web Push, so the page must be HTTPS with a certificate the device trusts (your own domain, or Ledger's certificate installed on the device), and this server needs to reach the internet. On iPhones and iPads, Ledger must be added to the home screen. Messages are encrypted for the device; Apple, Google, Mozilla or Microsoft carry them without being able to read them, but can see that a message was sent and from which internet address.
 

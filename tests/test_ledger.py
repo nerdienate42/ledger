@@ -62,9 +62,15 @@ class Client:
 
     def __call__(self, method, path, body=None):
         r, data = self.raw(method, "/api/" + path, None if method == "GET" else json.dumps(body or {}))
-        if r.getheader("Set-Cookie"):
-            self.set_cookie = r.getheader("Set-Cookie")
-            self.cookie = self.set_cookie.split(";")[0]
+        cookies = r.headers.get_all("Set-Cookie") or []
+        self.set_cookie_all = cookies
+        main = [x for x in cookies if "-device=" not in x]
+        if main:
+            self.set_cookie = main[0]
+            self.cookie = "; ".join([main[0].split(";")[0]] + [x for x in self.cookie.split("; ") if "-device=" in x])
+        for x in cookies:
+            if "-device=" in x:
+                self.cookie = "; ".join([x.split(";")[0]] + [y for y in self.cookie.split("; ") if y and "-device=" not in y])
         return r.status, json.loads(data) if data else {}
 
     def me(self):
@@ -1492,6 +1498,41 @@ class Notifications(Receipts):
         self.scan(u)
         self.assertEqual(self.read(key, auth, self.arrived("/nat", 3)[2][2])["title"], "Receipt couldn't be read")
 
+    def alerts(self, path, n):
+        return [self.read(*k, b) for p, _, b in self.arrived(path, n) for k in [self.keys[path]]]
+
+    def test_new_device_alerts(self):
+        u = self.register("sid")
+        self.keys = {}
+        key, auth, _ = self.device(u, "sid")
+        self.keys["/sid"] = (key, auth)
+        phone = Client(self.port)
+        phone.headers = {"User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Version/18.0 Mobile/15E148 Safari/604.1"}
+        raw = phone.raw
+        phone.raw = lambda m, p, b=None, h=None: raw(m, p, b, {**phone.headers, **(h or {})})
+        self.status(phone.login("sid"), 200)
+        m = self.alerts("/sid", 1)[0]
+        self.assertEqual(m["title"], "New sign-in to Ledger")
+        self.assertIn("Safari on iPhone signed in", m["body"])
+        self.assertIn("If this wasn't you, change your password.", m["body"])
+        device = [x for x in phone.set_cookie_all if "-device=" in x][0].split(";")[0]
+        # the same browser again: no alert
+        phone.cookie = device
+        self.status(phone.login("sid"), 200)
+        time.sleep(.5)
+        self.assertEqual(len([x for x in FakePush.got if x[0] == "/sid"]), 1)
+        # turned off: no alert for a new device; back on: alerts again
+        self.status(u("PUT", "alerts", {"on": False}), 200)
+        self.status(Client(self.port).login("sid"), 200)
+        time.sleep(.5)
+        self.assertEqual(len([x for x in FakePush.got if x[0] == "/sid"]), 1)
+        self.status(u("PUT", "alerts", {"on": True}), 200)
+        self.status(u("PUT", "alerts", {"on": "yes"}), 400)
+        self.status(u("POST", "password", {"current": "sid-password-1", "password": "sid-password-2"}), 200)
+        self.assertEqual(self.alerts("/sid", 2)[1]["title"], "Your Ledger password was changed")
+        temp = self.status(self.admin("POST", f"people/{u.id}/reset", {"current": "anna-password-1"}), 200)["password"]
+        self.assertEqual(self.alerts("/sid", 3)[2]["title"], "Your Ledger password was reset")
+
     def test_devices_come_and_go(self):
         u, v = self.register("opal"), self.register("otto")
         self.status(u("POST", "push/test"), 400)  # none yet
@@ -1634,6 +1675,57 @@ class Limits(Base):
     def test_many_good_sign_ins_are_fine(self):
         self.register("quin")
         self.assertEqual({Client(self.port).login("quin")[0] for _ in range(30)}, {200})
+
+
+class Sessions(Base):
+    def age(self, days, field="used"):
+        self.stop()
+        c = sqlite3.connect(self.path)
+        c.execute(f"UPDATE sessions SET {field}={field}-?", (days * 86400,))
+        c.commit()
+        c.close()
+        type(self).proc, type(self).port = start(self.path)
+        for u in self.users:
+            u.port = self.port
+
+    def tearDown(self):
+        self.admin.port = self.port
+        self.admin.login("anna")  # it may have gone idle in the test
+
+    def test_idle_devices_sign_in_again(self):
+        a, b = self.register("ida"), Client(self.port)
+        self.status(b.login("ida"), 200)
+        self.users = [a, b, self.admin]
+        self.age(13)
+        self.status(a.month(), 200)  # used: the clock starts again
+        self.age(2)
+        self.status(a.month(), 200)
+        self.status(b.month(), 401)  # 15 days unused
+        self.status(b.login("ida"), 200)
+        self.status(b.month(), 200)
+
+    def test_thirty_days_at_most(self):
+        a = self.register("ivo")
+        self.users = [a, self.admin]
+        self.age(31, "expires")
+        self.status(a.month(), 401)
+
+    def test_device_cookie(self):
+        c = Client(self.port)
+        self.register("ike")
+        self.status(c.login("ike"), 200)
+        got = [x for x in c.set_cookie_all if "-device=" in x][0]
+        self.assertIn("HttpOnly", got)
+        self.assertIn("Max-Age=31536000", got)
+        self.assertIn("SameSite=Strict", got)
+        sys.path.insert(0, str(ROOT))
+        sys.dont_write_bytecode = True
+        import server
+        for agent, want in (("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Version/18.0 Mobile/15E148 Safari/604.1", "Safari on iPhone"),
+                            ("Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/130.0 Mobile Safari/537.36", "Chrome on Android"),
+                            ("Mozilla/5.0 (Windows NT 10.0) AppleWebKit/537.36 Chrome/130.0 Safari/537.36 Edg/130.0", "Edge on Windows"),
+                            ("Mozilla/5.0 (Macintosh) Gecko/20100101 Firefox/132.0", "Firefox on Mac"), ("", "A browser"), (None, "A browser")):
+            self.assertEqual(server.device_name(agent), want)
 
 
 class Upgrades(unittest.TestCase):

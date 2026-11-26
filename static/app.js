@@ -121,13 +121,14 @@ async function pushOff() {
   if (s) { try { await api('DELETE', 'push', {endpoint: s.endpoint}); } catch {} try { await s.unsubscribe(); } catch {} }
 }
 async function pushTest() { try { await api('POST', 'push/test'); toast('Sent. It should arrive in a few seconds.'); } catch (e) { toast(e.message); } }
+const alertsBox = () => `<label class="check"><input type="checkbox" name="signin_alerts" ${S.user.settings.signin_alerts !== false ? 'checked' : ''}><span>Security alerts<span class="sub hint">When a new device signs in to your account, or your password changes. Sent to every device with notifications on.</span></span></label>`;
 function pushCard() {
-  const head = '<div><h2>Notifications</h2><p class="sub">Get told on this device when a scanned receipt is ready.</p></div>';
+  const head = '<div><h2>Notifications</h2><p class="sub">Get told on this device when a scanned receipt is ready, and about sign-ins.</p></div>';
   const why = !isSecureContext ? `Notifications need HTTPS with a certificate this device trusts. You're using plain HTTP.`
     : !canPush() ? (isIOS() ? 'On an iPhone or iPad, add Ledger to your home screen first (Share, then Add to Home Screen), then open it from there.' : "This browser doesn't support notifications.")
     : Notification.permission === 'denied' ? "Blocked for this site. Allow notifications in your browser's or phone's settings, then reload." : '';
-  if (why) return `<section class="card pad">${head}<p class="sub">${why}</p></section>`;
-  return `<section class="card pad">${head}<div class="setrow"><span>This device</span><b>${pushSub ? 'On' : 'Off'}</b></div>${pushSub ? '<button class="ghost" data-act="pushtest">Send a test</button><button class="ghost" data-act="pushoff">Turn off</button>' : '<button class="btn" data-act="pushon">Turn on</button>'}</section>`;
+  if (why) return `<section class="card pad">${head}<p class="sub">${why}</p>${alertsBox()}</section>`;
+  return `<section class="card pad">${head}<div class="setrow"><span>This device</span><b>${pushSub ? 'On' : 'Off'}</b></div>${pushSub ? '<button class="ghost" data-act="pushtest">Send a test</button><button class="ghost" data-act="pushoff">Turn off</button>' : '<button class="btn" data-act="pushon">Turn on</button>'}${alertsBox()}</section>`;
 }
 async function goReceipt(id, b = '') {
   if (b !== bid) { if (b && !S.shared.some(x => x.id === b)) return; await openBudget(b); }
@@ -1155,6 +1156,7 @@ $('#app').addEventListener('click', async e => {
 });
 $('#app').addEventListener('change', e => {
   if (e.target.name === 'theme') setTheme(e.target.value);
+  if (e.target.name === 'signin_alerts') api('PUT', 'alerts', {on: e.target.checked}).then(() => { S.user.settings.signin_alerts = e.target.checked; toast(e.target.checked ? 'Security alerts on' : 'Security alerts off'); }, x => { e.target.checked = !e.target.checked; toast(x.message); });
   if (e.target.matches('.switch')) openBudget(e.target.value);
   if (e.target.name === 'trendcat') { trendCat = e.target.value; render(); }
   if (e.target.dataset.sf) { SF[e.target.dataset.sf] = e.target.value; $$('.sfcustom').forEach(x => x.hidden = SF.period !== 'custom'); loadStats(); }

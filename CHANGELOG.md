@@ -2,6 +2,10 @@
 
 Newest first. Every build is a git tag; "released" means it went to production.
 
+## v0.3.4 (build 21)
+- Devices unused for 14 days sign in again; every session still ends after 30 days.
+- Security alerts: a notification when a new device signs in, or a password is changed or reset. On by default; turn off in Settings > General.
+
 ## v0.3.3 (build 20)
 - Phone layout: date boxes no longer overlap on iPhones, form fields match, and every screen was checked for overlaps, clipped text and small buttons.
 

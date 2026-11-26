@@ -45,8 +45,9 @@ HOSTS = set(os.environ.get("LEDGER_HOSTS", "localhost,ledger,ledger.local,ledger
 HTTPS_PORT = os.environ.get("LEDGER_HTTPS_PORT", "443")
 PROXY_IP = os.environ.get("LEDGER_PROXY_IP", "")  # an outer reverse proxy, if any
 HOSTS |= {h for h in re.split(r"[ ,]+", os.environ.get("LEDGER_DOMAIN", "").lower()) if h}
-VERSION, BUILD = "0.3.3", 20  # bump BUILD for every build handed over for review
-SESSION_DAYS = 30
+VERSION, BUILD = "0.3.4", 21  # bump BUILD for every build handed over for review
+SESSION_DAYS = 30  # at most, however often it's used
+IDLE_DAYS = 14  # a device unused this long signs in again
 INVITE_DAYS = 7
 TRASH_DAYS = 30
 PHOTO_DAYS = 14  # receipt photos; the items read from them are kept
@@ -151,8 +152,15 @@ def m8(c):
                  p256dh TEXT NOT NULL, auth TEXT NOT NULL, created INTEGER NOT NULL)""")
 
 
+def m9(c):
+    c.execute("ALTER TABLE sessions ADD COLUMN used INTEGER")  # last use, to end idle sessions
+    # Browsers that have signed in to an account, so a new one can be pointed out. Only a hash of a random id.
+    c.execute("""CREATE TABLE devices(user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, hash BLOB NOT NULL,
+                 first INTEGER NOT NULL, PRIMARY KEY(user_id, hash))""")
+
+
 # Append new migrations; never edit one that has been deployed.
-MIGRATIONS = [m1, m2, m3, m4, m5, m6, m7, m8]
+MIGRATIONS = [m1, m2, m3, m4, m5, m6, m7, m8, m9]
 
 
 def init_db():
@@ -167,6 +175,7 @@ def init_db():
                 c.execute(f"PRAGMA user_version={i}")
             for t in ("sessions", "invites", "share_invites"):
                 c.execute(f"DELETE FROM {t} WHERE expires<?", (int(time.time()),))
+            c.execute("DELETE FROM sessions WHERE used<?", (int(time.time()) - IDLE_DAYS * 86400,))
         empty_expired_trash(c)
 
 
@@ -413,10 +422,56 @@ def limit_keys(ip, name):
 # ---------- accounts ----------
 def start_session(h, c, uid, dek):
     token = secrets.token_urlsafe(32)
-    c.execute("INSERT INTO sessions VALUES(?,?,?,?,?)",
-              (sha("id:" + token), uid, seal(sha("key:" + token), dek, "session:" + uid),
-               int(time.time()) + SESSION_DAYS * 86400, int(h.https())))
+    now = int(time.time())
+    c.execute("INSERT INTO sessions(hash,user_id,wrapped,expires,https,used) VALUES(?,?,?,?,?,?)",
+              (sha("id:" + token), uid, seal(sha("key:" + token), dek, "session:" + uid), now + SESSION_DAYS * 86400, int(h.https()), now))
     return token
+
+
+# ---------- sign-in alerts ----------
+def self_agent(h):
+    return h.headers.get("User-Agent")
+
+
+def device_name(agent):
+    """A rough description from the browser's own label, like "Safari on iPhone"."""
+    agent = agent or ""
+    where = next((n for k, n in (("iPhone", "iPhone"), ("iPad", "iPad"), ("Android", "Android"), ("CrOS", "Chromebook"), ("Windows", "Windows"),
+                                 ("Macintosh", "Mac"), ("Linux", "Linux")) if k in agent), "")
+    what = next((n for k, n in (("Edg/", "Edge"), ("OPR/", "Opera"), ("Firefox/", "Firefox"), ("FxiOS", "Firefox"), ("CriOS", "Chrome"),
+                                ("Chrome/", "Chrome"), ("Safari/", "Safari")) if k in agent), "A browser")
+    return f"{what} on {where}" if where else what
+
+
+def alerts_on(c, uid, dek):
+    r = c.execute("SELECT settings FROM users WHERE id=?", (uid,)).fetchone()
+    return open_json(dek, r["settings"], "settings:" + uid).get("signin_alerts", True) if r else False
+
+
+def alert(uid, title, body):
+    """Tell this person's devices, in the background so signing in isn't slowed down."""
+    def run():
+        try:
+            with closing(connect()) as c:
+                notify(c, uid, {"title": title, "body": body + " If this wasn't you, change your password.", "tag": "security"})
+        except Exception as e:
+            print("Alert failed:", repr(e), file=sys.stderr, flush=True)
+    threading.Thread(target=run, daemon=True).start()
+
+
+def check_device(h, c, uid, dek, first=False):
+    """Remember this browser for the account, and alert other devices if it's a new one."""
+    raw = h.device_id()
+    if not raw:
+        raw = secrets.token_urlsafe(24)
+        h.new_device = raw
+    seen = c.execute("SELECT 1 FROM devices WHERE user_id=? AND hash=?", (uid, sha("device:" + raw))).fetchone()
+    if not seen:
+        c.execute("INSERT INTO devices VALUES(?,?,?)", (uid, sha("device:" + raw), int(time.time())))
+        c.execute("DELETE FROM devices WHERE user_id=? AND hash NOT IN (SELECT hash FROM devices WHERE user_id=? ORDER BY first DESC LIMIT 50)", (uid, uid))
+        if not first and alerts_on(c, uid, dek):
+            when = dt.datetime.now().strftime("%b %-d at %-I:%M %p")
+            alert(uid, "New sign-in to Ledger", f"{device_name(h.headers.get('User-Agent'))} signed in to your account on {when}, from {h.ip()}.")
 
 
 def wrap(secret_, uid, kind, dek):
@@ -460,6 +515,7 @@ def register(h, c, b):
                    None if encrypt else dek, display))
         if first:
             set_https(c, want_https)
+        check_device(h, c, uid, dek, first=True)
         c.execute("INSERT INTO budgets(id,shared) VALUES(?,0)", (uid,))
         c.execute("DELETE FROM invites WHERE hash=?", (sha(invite),))
         h.set_token = start_session(h, c, uid, dek)
@@ -477,6 +533,7 @@ def login(h, c, b):
         raise Bad("Wrong username or password.", 403)
     with writing(c):
         h.set_token = start_session(h, c, u["id"], dek)
+        check_device(h, c, u["id"], dek)
     LIMIT.clear(*keys)
     return {"ok": True}
 
@@ -497,6 +554,9 @@ def recover(h, c, b):
                   (salt, wrapped, rsalt, rwrapped, u["id"]))
         c.execute("DELETE FROM sessions WHERE user_id=?", (u["id"],))
         h.set_token = start_session(h, c, u["id"], dek)
+        check_device(h, c, u["id"], dek, first=True)
+    if alerts_on(c, u["id"], dek):
+        alert(u["id"], "Your Ledger password was reset", f"It was reset with your recovery code, on {device_name(h.headers.get('User-Agent'))}.")
     LIMIT.clear(*keys)
     return {"recovery": new}
 
@@ -525,6 +585,8 @@ def reset_password(c, uid):
         if not c.execute("UPDATE users SET salt=?,wrapped=? WHERE id=? AND open_key IS NOT NULL", (salt, wrapped, uid)).rowcount:
             raise Bad("That account has just been encrypted.")
         c.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
+    if alerts_on(c, uid, r["open_key"]):
+        alert(uid, "Your Ledger password was reset", "The administrator gave your account a temporary password.")
     return temp
 
 
@@ -548,10 +610,13 @@ def session_user(h, c):
     token = h.token()
     if not token:
         return None
-    r = c.execute("""SELECT u.id,u.username,COALESCE(NULLIF(u.name,''),u.username) AS name,u.is_admin,u.settings,u.open_key IS NULL AS encrypted,s.wrapped FROM sessions s JOIN users u ON u.id=s.user_id
-                     WHERE s.hash=? AND s.expires>? AND s.https=?""", (sha("id:" + token), int(time.time()), int(h.https()))).fetchone()
+    r = c.execute("""SELECT u.id,u.username,COALESCE(NULLIF(u.name,''),u.username) AS name,u.is_admin,u.settings,u.open_key IS NULL AS encrypted,s.wrapped,s.used FROM sessions s JOIN users u ON u.id=s.user_id
+                     WHERE s.hash=? AND s.expires>? AND s.https=? AND (s.used IS NULL OR s.used>?)""",
+                  (sha("id:" + token), int(time.time()), int(h.https()), int(time.time()) - IDLE_DAYS * 86400)).fetchone()
     if not r:
         return None
+    if (r["used"] or 0) < time.time() - 3600:  # at most hourly, to keep writes rare
+        c.execute("UPDATE sessions SET used=? WHERE hash=?", (int(time.time()), sha("id:" + token)))
     dek = unseal(sha("key:" + token), r["wrapped"], "session:" + r["id"])
     return {"id": r["id"], "username": r["username"], "name": r["name"], "is_admin": bool(r["is_admin"]), "encrypted": bool(r["encrypted"]), "dek": dek,
             "settings": open_json(dek, r["settings"], "settings:" + r["id"])}
@@ -1653,6 +1718,15 @@ def route(h, c, method, path, q, b):
         with writing(c):
             c.execute("UPDATE users SET salt=?,wrapped=? WHERE id=?", (salt, wrapped, u["id"]))
             c.execute("DELETE FROM sessions WHERE user_id=? AND hash<>?", (u["id"], sha("id:" + h.token())))
+        if u["settings"].get("signin_alerts", True):
+            alert(u["id"], "Your Ledger password was changed", f"It was changed on {device_name(self_agent(h))}, and your other devices were signed out.")
+        return {"ok": True}
+    if key == ("PUT", "/api/alerts"):
+        if type(b.get("on")) is not bool:
+            raise Bad("Invalid request.")
+        with writing(c):
+            u = session_user(h, c)
+            save_settings(c, {"id": u["id"], "dek": u["dek"], "shared": False, "settings": u["settings"]}, signin_alerts=b["on"])
         return {"ok": True}
     if key == ("PUT", "/api/profile"):
         with writing(c):
@@ -1892,7 +1966,7 @@ STATIC = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascri
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     timeout = 60
-    set_token = None
+    set_token = new_device = None
 
     def log_message(self, *args):
         """No request log: addresses would record searches and who uses what, in the clear."""
@@ -1921,6 +1995,16 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         return True
 
+    def device_cookie(self):
+        return ("__Host-" if self.https() else "") + f"ledger-{ENV}-device"
+
+    def device_id(self):
+        try:
+            m = SimpleCookie(self.headers.get("Cookie", "")).get(self.device_cookie())
+        except CookieError:
+            return None
+        return m.value if m and re.fullmatch(r"[\w-]{20,64}", m.value) else None
+
     def token(self):
         try:
             m = SimpleCookie(self.headers.get("Cookie", "")).get(self.cookie())
@@ -1946,13 +2030,15 @@ class Handler(BaseHTTPRequestHandler):
         if self.set_token is not None and code == 200:
             age = SESSION_DAYS * 86400 if self.set_token else 0
             self.send_header("Set-Cookie", f"{self.cookie()}={self.set_token}; Path=/; Max-Age={age}; {'Secure; ' if self.https() else ''}HttpOnly; SameSite=Strict")
+        if self.new_device and code == 200:  # identifies the browser, not the person; a year, so new ones stand out
+            self.send_header("Set-Cookie", f"{self.device_cookie()}={self.new_device}; Path=/; Max-Age=31536000; {'Secure; ' if self.https() else ''}HttpOnly; SameSite=Strict")
         if self.close_connection:
             self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(body)
 
     def handle_any(self):
-        self.set_token, read = None, False
+        self.set_token, self.new_device, read = None, None, False
         path, _, qs = self.path.partition("?")
         try:
             body, n = {}, self.headers.get("Content-Length") or "0"
