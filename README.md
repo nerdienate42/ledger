@@ -41,6 +41,8 @@ Tested with made-up receipts and pumps: qwen3.5:9b to read, ministral-3:8b to ch
 
 Settings can ask Ollama to download models. It only does so when the administrator presses Install.
 
+Screenshots of online orders work too: an order's page on a website or in an app, or a confirmation email. Ledger records the site (such as Amazon) as the store and the day the order was placed, and leaves out recommended products, refunded items and anything listed only as savings. A screenshot of several orders, such as an order history, is turned away; scan one order at a time. Long screenshots are sent in overlapping pieces, because vision models misread or fail on very tall images. Where part of an order was paid with a gift card or store credit, the full price counts as spending, and the review screen says so.
+
 ## Sessions and alerts
 A sign-in lasts 30 days at most, and ends sooner if the device isn't used for 14 days. A long-lived cookie with a random id marks each browser, so the first sign-in from a new one can trigger a security alert; only its hash is stored.
 
