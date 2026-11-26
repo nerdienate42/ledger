@@ -62,9 +62,15 @@ class Client:
 
     def __call__(self, method, path, body=None):
         r, data = self.raw(method, "/api/" + path, None if method == "GET" else json.dumps(body or {}))
-        if r.getheader("Set-Cookie"):
-            self.set_cookie = r.getheader("Set-Cookie")
-            self.cookie = self.set_cookie.split(";")[0]
+        cookies = r.headers.get_all("Set-Cookie") or []
+        self.set_cookie_all = cookies
+        main = [x for x in cookies if "-device=" not in x]
+        if main:
+            self.set_cookie = main[0]
+            self.cookie = "; ".join([main[0].split(";")[0]] + [x for x in self.cookie.split("; ") if "-device=" in x])
+        for x in cookies:
+            if "-device=" in x:
+                self.cookie = "; ".join([x.split(";")[0]] + [y for y in self.cookie.split("; ") if y and "-device=" not in y])
         return r.status, json.loads(data) if data else {}
 
     def me(self):
@@ -1492,6 +1498,41 @@ class Notifications(Receipts):
         self.scan(u)
         self.assertEqual(self.read(key, auth, self.arrived("/nat", 3)[2][2])["title"], "Receipt couldn't be read")
 
+    def alerts(self, path, n):
+        return [self.read(*k, b) for p, _, b in self.arrived(path, n) for k in [self.keys[path]]]
+
+    def test_new_device_alerts(self):
+        u = self.register("sid")
+        self.keys = {}
+        key, auth, _ = self.device(u, "sid")
+        self.keys["/sid"] = (key, auth)
+        phone = Client(self.port)
+        phone.headers = {"User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Version/18.0 Mobile/15E148 Safari/604.1"}
+        raw = phone.raw
+        phone.raw = lambda m, p, b=None, h=None: raw(m, p, b, {**phone.headers, **(h or {})})
+        self.status(phone.login("sid"), 200)
+        m = self.alerts("/sid", 1)[0]
+        self.assertEqual(m["title"], "New sign-in to Ledger")
+        self.assertIn("Safari on iPhone signed in", m["body"])
+        self.assertIn("If this wasn't you, change your password.", m["body"])
+        device = [x for x in phone.set_cookie_all if "-device=" in x][0].split(";")[0]
+        # the same browser again: no alert
+        phone.cookie = device
+        self.status(phone.login("sid"), 200)
+        time.sleep(.5)
+        self.assertEqual(len([x for x in FakePush.got if x[0] == "/sid"]), 1)
+        # turned off: no alert for a new device; back on: alerts again
+        self.status(u("PUT", "alerts", {"on": False}), 200)
+        self.status(Client(self.port).login("sid"), 200)
+        time.sleep(.5)
+        self.assertEqual(len([x for x in FakePush.got if x[0] == "/sid"]), 1)
+        self.status(u("PUT", "alerts", {"on": True}), 200)
+        self.status(u("PUT", "alerts", {"on": "yes"}), 400)
+        self.status(u("POST", "password", {"current": "sid-password-1", "password": "sid-password-2"}), 200)
+        self.assertEqual(self.alerts("/sid", 2)[1]["title"], "Your Ledger password was changed")
+        temp = self.status(self.admin("POST", f"people/{u.id}/reset", {"current": "anna-password-1"}), 200)["password"]
+        self.assertEqual(self.alerts("/sid", 3)[2]["title"], "Your Ledger password was reset")
+
     def test_devices_come_and_go(self):
         u, v = self.register("opal"), self.register("otto")
         self.status(u("POST", "push/test"), 400)  # none yet
@@ -1634,6 +1675,229 @@ class Limits(Base):
     def test_many_good_sign_ins_are_fine(self):
         self.register("quin")
         self.assertEqual({Client(self.port).login("quin")[0] for _ in range(30)}, {200})
+
+
+class Sessions(Base):
+    def age(self, days, field="used"):
+        self.stop()
+        c = sqlite3.connect(self.path)
+        c.execute(f"UPDATE sessions SET {field}={field}-?", (days * 86400,))
+        c.commit()
+        c.close()
+        type(self).proc, type(self).port = start(self.path)
+        for u in self.users:
+            u.port = self.port
+
+    def tearDown(self):
+        self.admin.port = self.port
+        self.admin.login("anna")  # it may have gone idle in the test
+
+    def test_idle_devices_sign_in_again(self):
+        a, b = self.register("ida"), Client(self.port)
+        self.status(b.login("ida"), 200)
+        self.users = [a, b, self.admin]
+        self.age(13)
+        self.status(a.month(), 200)  # used: the clock starts again
+        self.age(2)
+        self.status(a.month(), 200)
+        self.status(b.month(), 401)  # 15 days unused
+        self.status(b.login("ida"), 200)
+        self.status(b.month(), 200)
+
+    def test_thirty_days_at_most(self):
+        a = self.register("ivo")
+        self.users = [a, self.admin]
+        self.age(31, "expires")
+        self.status(a.month(), 401)
+
+    def test_device_cookie(self):
+        c = Client(self.port)
+        self.register("ike")
+        self.status(c.login("ike"), 200)
+        got = [x for x in c.set_cookie_all if "-device=" in x][0]
+        self.assertIn("HttpOnly", got)
+        self.assertIn("Max-Age=31536000", got)
+        self.assertIn("SameSite=Strict", got)
+        sys.path.insert(0, str(ROOT))
+        sys.dont_write_bytecode = True
+        import server
+        for agent, want in (("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Version/18.0 Mobile/15E148 Safari/604.1", "Safari on iPhone"),
+                            ("Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/130.0 Mobile Safari/537.36", "Chrome on Android"),
+                            ("Mozilla/5.0 (Windows NT 10.0) AppleWebKit/537.36 Chrome/130.0 Safari/537.36 Edg/130.0", "Edge on Windows"),
+                            ("Mozilla/5.0 (Macintosh) Gecko/20100101 Firefox/132.0", "Firefox on Mac"), ("", "A browser"), (None, "A browser")):
+            self.assertEqual(server.device_name(agent), want)
+
+
+class TwoFactor(Base):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        sys.path.insert(0, str(ROOT))
+        sys.dont_write_bytecode = True
+        import twofactor
+        cls.tf = twofactor
+
+    def tearDown(self):
+        self.admin.port = self.port
+        self.admin.login("anna")
+        if self.admin("GET", "state")[1].get("require_2fa"):
+            c = sqlite3.connect(self.path)
+            c.execute("DELETE FROM config WHERE key='require_2fa'")
+            c.commit()
+            c.close()
+
+    def now_code(self, secret, ahead=0):
+        return self.tf.code_at(self.tf.raw(secret), int(time.time() // 30) + ahead)
+
+    def turn_on(self, u, password=None):
+        r = self.status(u("POST", "2fa/start", {"current": password or u.name + "-password-1"}), 200)
+        self.assertTrue(r["link"].startswith("otpauth://totp/Ledger%20%28dev%29%3A") and f"secret={r['secret']}" in r["link"])
+        self.status(u("POST", "2fa/confirm", {"code": "000000" if self.now_code(r["secret"]) != "000000" else "111111"}), 403)
+        codes = self.status(u("POST", "2fa/confirm", {"code": self.now_code(r["secret"])}), 200)["backup"]
+        self.assertEqual((len(codes), len(set(codes))), (10, 10))
+        u.secret, u.backup = r["secret"], codes
+        return u
+
+    def user(self, name):
+        u = self.register(name)
+        u.name = name
+        return u
+
+    def sign_in(self, name, password=None, client=None):
+        c = client or Client(self.port)
+        r = self.status(c.login(name, password), 200)
+        return c, r
+
+    def test_standard_examples(self):
+        """RFC 6238, appendix B (SHA-1, 8 digits)."""
+        key = b"12345678901234567890"
+        for t, want in ((59, "94287082"), (1111111109, "07081804"), (1111111111, "14050471"), (1234567890, "89005924"), (2000000000, "69279037"), (20000000000, "65353130")):
+            self.assertEqual(self.tf.code_at(key, t // 30, 8), want)
+
+    def test_signing_in(self):
+        u = self.turn_on(self.user("tia"))
+        self.assertTrue(u("GET", "state")[1]["user"]["totp_on"])
+        c, r = self.sign_in("tia")
+        self.assertEqual(set(r), {"two_factor", "ticket"})
+        self.status(c.month(), 401)  # not signed in yet
+        self.status(c("POST", "login/code", {"ticket": r["ticket"], "code": "12345"}), 403)
+        self.status(c("POST", "login/code", {"ticket": "nope", "code": self.now_code(u.secret)}), 410)
+        # the code just used to turn it on can't be used again; the next one can
+        self.status(c("POST", "login/code", {"ticket": r["ticket"], "code": self.now_code(u.secret)}), 403)
+        self.status(c("POST", "login/code", {"ticket": r["ticket"], "code": self.now_code(u.secret, 1)}), 200)
+        self.status(c.month(), 200)
+        self.status(c("POST", "login/code", {"ticket": r["ticket"], "code": self.now_code(u.secret, 1)}), 410)  # tickets work once
+        # backup codes, once each, in any case and with or without the dash
+        c2, r = self.sign_in("tia")
+        self.status(c2("POST", "login/code", {"ticket": r["ticket"], "code": u.backup[0].upper().replace("-", "")}), 200)
+        c3, r = self.sign_in("tia")
+        self.status(c3("POST", "login/code", {"ticket": r["ticket"], "code": u.backup[0]}), 403)
+        self.status(c3("POST", "login/code", {"ticket": r["ticket"], "code": u.backup[1]}), 200)
+        # wrong password never gets as far as a code
+        self.status(Client(self.port).login("tia", "wrong-password"), 403)
+
+    def test_remembered_device(self):
+        u = self.turn_on(self.user("ron2"))
+        c, r = self.sign_in("ron2")
+        self.status(c("POST", "login/code", {"ticket": r["ticket"], "code": self.now_code(u.secret, 1), "remember": True}), 200)
+        self.status(c("POST", "logout"), 200)
+        _, r = self.sign_in("ron2", client=c)
+        self.assertEqual(r, {"ok": True})  # no code needed here
+        _, r = self.sign_in("ron2")
+        self.assertIn("ticket", r)  # but elsewhere it is
+        self.status(u("POST", "password", {"current": "ron2-password-1", "password": "ron2-password-2"}), 200)
+        _, r = self.sign_in("ron2", "ron2-password-2", client=c)
+        self.assertIn("ticket", r)  # a password change forgets remembered devices
+
+    def test_turning_off_and_new_backup_codes(self):
+        u = self.turn_on(self.user("ula"))
+        self.status(u("POST", "2fa/off", {"current": "wrong-pass-1", "code": u.backup[0]}), 403)
+        self.status(u("POST", "2fa/off", {"current": "ula-password-1", "code": "123"}), 403)
+        old = u.backup
+        new = self.status(u("POST", "2fa/backup", {"current": "ula-password-1"}), 200)["backup"]
+        self.status(u("POST", "2fa/off", {"current": "ula-password-1", "code": old[0]}), 403)
+        self.status(u("POST", "2fa/off", {"current": "ula-password-1", "code": new[0]}), 200)
+        self.assertFalse(u("GET", "state")[1]["user"]["totp_on"])
+        self.assertEqual(self.sign_in("ula")[1], {"ok": True})
+        self.status(u("POST", "2fa/backup", {"current": "ula-password-1"}), 400)
+
+    def test_encrypted_account_and_recovery(self):
+        u = self.register("val", encrypt=True)
+        u.name = "val"
+        self.turn_on(u)
+        raw = b"".join(Path(self.path + x).read_bytes() for x in ("", "-wal") if os.path.exists(self.path + x))
+        self.assertNotIn(u.secret.encode(), raw)
+        self.assertNotIn(base64.b32decode(u.secret + "=" * (-len(u.secret) % 8)), raw)
+        c = Client(self.port)
+        self.status(c("POST", "recover", {"username": "val", "password": "val-password-2", "recovery": u.reg["recovery"]}), 200)
+        self.assertFalse(c("GET", "state")[1]["user"]["totp_on"])  # lost phone: the recovery code gets you back in
+        self.assertEqual(self.sign_in("val", "val-password-2")[1], {"ok": True})
+
+    def test_required_for_everyone(self):
+        a, u = self.admin, self.user("wyn")
+        self.status(a("PUT", "2fa/require", {"required": True, "current": "anna-password-1"}), 400)  # admin first
+        self.status(u("PUT", "2fa/require", {"required": True, "current": "wyn-password-1"}), 403)
+        a.name = "anna"
+        self.turn_on(a, "anna-password-1")
+        self.status(a("PUT", "2fa/require", {"required": True, "current": "anna-password-1"}), 200)
+        st = u("GET", "state")[1]
+        self.assertEqual((st["require_2fa"], st["user"]["must_2fa"]), (True, True))
+        self.status(u.month(), 428)
+        self.status(u("POST", "transactions", {}), 428)
+        self.turn_on(u)  # setting it up is allowed
+        self.status(u.month(), 200)
+        self.status(u("POST", "2fa/off", {"current": "wyn-password-1", "code": u.backup[0]}), 403)  # can't turn it off now
+        # the administrator can turn it off for someone who's lost their phone
+        self.status(u("DELETE", f"people/{a.id}/2fa", {"current": "wyn-password-1"}), 403)
+        self.status(a("DELETE", f"people/{u.id}/2fa", {"current": "wrong-pass-1"}), 403)
+        self.status(a("DELETE", f"people/{u.id}/2fa", {"current": "anna-password-1"}), 200)
+        self.status(a("DELETE", f"people/{u.id}/2fa", {"current": "anna-password-1"}), 400)
+        c, r = self.sign_in("wyn")
+        self.assertEqual(r, {"ok": True})
+        self.status(c.month(), 428)  # straight back to setting it up
+        self.assertEqual([p["totp_on"] for p in a("GET", "people")[1]["people"] if p["id"] == u.id], [0])
+        self.status(a("PUT", "2fa/require", {"required": False, "current": "anna-password-1"}), 200)
+        self.status(c.month(), 200)
+
+    def test_setup_needs_password_and_expires(self):
+        u = self.user("xia")
+        self.status(u("POST", "2fa/start", {"current": "wrong-pass-1"}), 403)
+        self.status(u("POST", "2fa/confirm", {"code": "123456"}), 410)
+
+
+class AccountThrottle(Base):
+    def test_across_addresses_and_restarts(self):
+        self.register("zed2")
+        tries = [Client(self.port) for _ in range(14)]
+        codes = []
+        for n, c in enumerate(tries):
+            c.headers = {"X-Forwarded-For": f"10.0.0.{n}"}
+            raw = c.raw
+            c.raw = lambda m, p, b=None, h=None, c=c, raw=raw: raw(m, p, b, {**c.headers, **(h or {})})
+            codes.append(c.login("zed2", "wrong-password")[0])
+        self.assertEqual(codes[:10], [403] * 10)
+        self.assertEqual(set(codes[10:]), {429})  # ten free tries, then a wait, whatever the address
+        self.assertEqual(tries[13].login("zed2")[0], 429)  # even with the right password, until the wait is over
+        self.stop()
+        type(self).proc, type(self).port = start(self.path)
+        self.admin.port = self.port
+        self.assertEqual(Client(self.port).login("zed2")[0], 429)  # kept across a restart
+        c = sqlite3.connect(self.path)
+        c.execute("UPDATE throttle SET last=last-3600")
+        c.commit()
+        c.close()
+        self.assertEqual(Client(self.port).login("zed2")[0], 200)
+        self.assertEqual(Client(self.port).login("zed2", "wrong-password")[0], 403)  # and a success starts afresh
+
+    def test_unknown_names_behave_the_same(self):
+        codes = []
+        for n in range(12):
+            c = Client(self.port)
+            c.headers = {"X-Forwarded-For": f"10.1.0.{n}"}
+            raw = c.raw
+            c.raw = lambda m, p, b=None, h=None, c=c, raw=raw: raw(m, p, b, {**c.headers, **(h or {})})
+            codes.append(c.login("nobody-at-all", "wrong-password")[0])
+        self.assertEqual(codes[-1], 429)
 
 
 class Upgrades(unittest.TestCase):

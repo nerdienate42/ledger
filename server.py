@@ -36,6 +36,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 import push
 import receipts
+import twofactor
 
 ROOT = Path(__file__).resolve().parent
 ENV = os.environ.get("LEDGER_ENV", "dev")
@@ -45,8 +46,11 @@ HOSTS = set(os.environ.get("LEDGER_HOSTS", "localhost,ledger,ledger.local,ledger
 HTTPS_PORT = os.environ.get("LEDGER_HTTPS_PORT", "443")
 PROXY_IP = os.environ.get("LEDGER_PROXY_IP", "")  # an outer reverse proxy, if any
 HOSTS |= {h for h in re.split(r"[ ,]+", os.environ.get("LEDGER_DOMAIN", "").lower()) if h}
-VERSION, BUILD = "0.3.3", 20  # bump BUILD for every build handed over for review
-SESSION_DAYS = 30
+VERSION, BUILD = "0.3.4", 22  # bump BUILD for every build handed over for review
+SESSION_DAYS = 30  # at most, however often it's used
+IDLE_DAYS = 14  # a device unused this long signs in again
+TRUST_DAYS = 30  # "don't ask for a code on this device"
+ACCOUNT_FREE_FAILS, ACCOUNT_MAX_WAIT = 10, 3600  # per account, from anywhere: then waits double from a minute up to an hour
 INVITE_DAYS = 7
 TRASH_DAYS = 30
 PHOTO_DAYS = 14  # receipt photos; the items read from them are kept
@@ -151,8 +155,24 @@ def m8(c):
                  p256dh TEXT NOT NULL, auth TEXT NOT NULL, created INTEGER NOT NULL)""")
 
 
+def m9(c):
+    c.execute("ALTER TABLE sessions ADD COLUMN used INTEGER")  # last use, to end idle sessions
+    # Browsers that have signed in to an account, so a new one can be pointed out. Only a hash of a random id.
+    c.execute("""CREATE TABLE devices(user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, hash BLOB NOT NULL,
+                 first INTEGER NOT NULL, PRIMARY KEY(user_id, hash))""")
+
+
+def m10(c):
+    # Two-factor sign-in. The secret and backup codes are sealed with the account's data key; whether it's on is not.
+    c.execute("ALTER TABLE users ADD COLUMN totp BLOB")
+    c.execute("ALTER TABLE users ADD COLUMN totp_on INTEGER NOT NULL DEFAULT 0")
+    c.execute("ALTER TABLE devices ADD COLUMN trusted INTEGER")  # until when this browser needn't give a code
+    # Failed sign-ins per account, whatever the address, kept across restarts. The key is a hash of the username.
+    c.execute("CREATE TABLE throttle(key BLOB PRIMARY KEY, fails INTEGER NOT NULL, last INTEGER NOT NULL)")
+
+
 # Append new migrations; never edit one that has been deployed.
-MIGRATIONS = [m1, m2, m3, m4, m5, m6, m7, m8]
+MIGRATIONS = [m1, m2, m3, m4, m5, m6, m7, m8, m9, m10]
 
 
 def init_db():
@@ -167,6 +187,8 @@ def init_db():
                 c.execute(f"PRAGMA user_version={i}")
             for t in ("sessions", "invites", "share_invites"):
                 c.execute(f"DELETE FROM {t} WHERE expires<?", (int(time.time()),))
+            c.execute("DELETE FROM sessions WHERE used<?", (int(time.time()) - IDLE_DAYS * 86400,))
+            c.execute("DELETE FROM throttle WHERE last<?", (int(time.time()) - 86400,))
         empty_expired_trash(c)
 
 
@@ -406,6 +428,33 @@ class Limiter:
 LIMIT = Limiter()
 
 
+def account_wait(c, name):
+    """Seconds before this account may try again; 0 if it may now."""
+    r = c.execute("SELECT fails,last FROM throttle WHERE key=?", (sha("account:" + name),)).fetchone()
+    if not r or r["fails"] < ACCOUNT_FREE_FAILS or r["last"] < time.time() - 86400:
+        return 0
+    wait = min(ACCOUNT_MAX_WAIT, 60 * 2 ** min(r["fails"] - ACCOUNT_FREE_FAILS, 10))
+    return max(0, int(r["last"] + wait - time.time()))
+
+
+def account_check(c, name):
+    wait = account_wait(c, name)
+    if wait:
+        raise Bad(f"Too many failed sign-ins for this account. Try again in {max(1, round(wait / 60))} minute{'s' if wait > 90 else ''}.", 429)
+
+
+def account_failed(c, name):
+    now, key = int(time.time()), sha("account:" + name)
+    with writing(c):
+        r = c.execute("SELECT fails,last FROM throttle WHERE key=?", (key,)).fetchone()
+        fails = 1 if not r or r["last"] < now - 86400 else r["fails"] + 1
+        c.execute("INSERT OR REPLACE INTO throttle VALUES(?,?,?)", (key, fails, now))
+
+
+def account_ok(c, name):
+    c.execute("DELETE FROM throttle WHERE key=?", (sha("account:" + name),))
+
+
 def limit_keys(ip, name):
     return [((ip, name), 5), ((ip,), 25)]
 
@@ -413,10 +462,56 @@ def limit_keys(ip, name):
 # ---------- accounts ----------
 def start_session(h, c, uid, dek):
     token = secrets.token_urlsafe(32)
-    c.execute("INSERT INTO sessions VALUES(?,?,?,?,?)",
-              (sha("id:" + token), uid, seal(sha("key:" + token), dek, "session:" + uid),
-               int(time.time()) + SESSION_DAYS * 86400, int(h.https())))
+    now = int(time.time())
+    c.execute("INSERT INTO sessions(hash,user_id,wrapped,expires,https,used) VALUES(?,?,?,?,?,?)",
+              (sha("id:" + token), uid, seal(sha("key:" + token), dek, "session:" + uid), now + SESSION_DAYS * 86400, int(h.https()), now))
     return token
+
+
+# ---------- sign-in alerts ----------
+def self_agent(h):
+    return h.headers.get("User-Agent")
+
+
+def device_name(agent):
+    """A rough description from the browser's own label, like "Safari on iPhone"."""
+    agent = agent or ""
+    where = next((n for k, n in (("iPhone", "iPhone"), ("iPad", "iPad"), ("Android", "Android"), ("CrOS", "Chromebook"), ("Windows", "Windows"),
+                                 ("Macintosh", "Mac"), ("Linux", "Linux")) if k in agent), "")
+    what = next((n for k, n in (("Edg/", "Edge"), ("OPR/", "Opera"), ("Firefox/", "Firefox"), ("FxiOS", "Firefox"), ("CriOS", "Chrome"),
+                                ("Chrome/", "Chrome"), ("Safari/", "Safari")) if k in agent), "A browser")
+    return f"{what} on {where}" if where else what
+
+
+def alerts_on(c, uid, dek):
+    r = c.execute("SELECT settings FROM users WHERE id=?", (uid,)).fetchone()
+    return open_json(dek, r["settings"], "settings:" + uid).get("signin_alerts", True) if r else False
+
+
+def alert(uid, title, body):
+    """Tell this person's devices, in the background so signing in isn't slowed down."""
+    def run():
+        try:
+            with closing(connect()) as c:
+                notify(c, uid, {"title": title, "body": body + " If this wasn't you, change your password.", "tag": "security"})
+        except Exception as e:
+            print("Alert failed:", repr(e), file=sys.stderr, flush=True)
+    threading.Thread(target=run, daemon=True).start()
+
+
+def check_device(h, c, uid, dek, first=False):
+    """Remember this browser for the account, and alert other devices if it's a new one."""
+    raw = h.device_id()
+    if not raw:
+        raw = secrets.token_urlsafe(24)
+        h.new_device = raw
+    seen = c.execute("SELECT 1 FROM devices WHERE user_id=? AND hash=?", (uid, sha("device:" + raw))).fetchone()
+    if not seen:
+        c.execute("INSERT INTO devices(user_id,hash,first) VALUES(?,?,?)", (uid, sha("device:" + raw), int(time.time())))
+        c.execute("DELETE FROM devices WHERE user_id=? AND hash NOT IN (SELECT hash FROM devices WHERE user_id=? ORDER BY first DESC LIMIT 50)", (uid, uid))
+        if not first and alerts_on(c, uid, dek):
+            when = dt.datetime.now().strftime("%b %-d at %-I:%M %p")
+            alert(uid, "New sign-in to Ledger", f"{device_name(h.headers.get('User-Agent'))} signed in to your account on {when}, from {h.ip()}.")
 
 
 def wrap(secret_, uid, kind, dek):
@@ -454,12 +549,13 @@ def register(h, c, b):
     rsalt, rwrapped = wrap(norm_recovery(code), uid, "recovery", dek)
     with writing(c):
         first = check()
-        c.execute("INSERT INTO users VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        c.execute("INSERT INTO users(id,username,is_admin,created,salt,wrapped,rsalt,rwrapped,settings,open_key,name) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                   (uid, name, int(first), dt.date.today().isoformat(), salt, wrapped, rsalt, rwrapped,
                    seal_json(dek, {"budget_cents": 0, "onboarded": False}, "settings:" + uid),
                    None if encrypt else dek, display))
         if first:
             set_https(c, want_https)
+        check_device(h, c, uid, dek, first=True)
         c.execute("INSERT INTO budgets(id,shared) VALUES(?,0)", (uid,))
         c.execute("DELETE FROM invites WHERE hash=?", (sha(invite),))
         h.set_token = start_session(h, c, uid, dek)
@@ -470,24 +566,180 @@ def register(h, c, b):
 def login(h, c, b):
     name, pw = username(b), secret(b, "password")
     keys = limit_keys(h.ip(), name)
+    account_check(c, name)
     LIMIT.attempt(*keys)
     u = c.execute("SELECT * FROM users WHERE username=?", (name,)).fetchone()
     dek = unwrap(pw, u["salt"], u["wrapped"], u["id"], "password") if u else kdf(pw, b"0" * 16) and None
     if not dek:
+        account_failed(c, name)
         raise Bad("Wrong username or password.", 403)
-    with writing(c):
-        h.set_token = start_session(h, c, u["id"], dek)
     LIMIT.clear(*keys)
+    if u["totp_on"] and not trusted_device(h, c, u["id"]):
+        # The password was right; hold on to it briefly while we wait for the code.
+        ticket = secrets.token_urlsafe(24)
+        with PENDING_LOCK:
+            now = time.time()
+            for k in [k for k, v in PENDING.items() if v["until"] < now]:
+                PENDING.pop(k)
+            if len(PENDING) > 500:
+                raise Bad("Too many sign-ins at once. Try again in a minute.", 429)
+            PENDING[sha("ticket:" + ticket)] = {"uid": u["id"], "name": name, "dek": dek, "until": now + 300}
+        return {"two_factor": True, "ticket": ticket}
+    with writing(c):
+        account_ok(c, name)
+        h.set_token = start_session(h, c, u["id"], dek)
+        check_device(h, c, u["id"], dek)
     return {"ok": True}
+
+
+# ---------- two-factor sign-in ----------
+PENDING, PENDING_LOCK = {}, threading.Lock()  # sign-ins waiting for a code: ticket hash -> details
+SETUP = {}  # user id -> (secret, until), between showing a new secret and the first good code
+
+
+def totp_data(c, uid, dek):
+    r = c.execute("SELECT totp FROM users WHERE id=?", (uid,)).fetchone()
+    return open_json(dek, r["totp"], "totp:" + uid) if r and r["totp"] else None
+
+
+def save_totp(c, uid, dek, data):
+    c.execute("UPDATE users SET totp=?,totp_on=? WHERE id=?", (seal_json(dek, data, "totp:" + uid) if data else None, int(bool(data)), uid))
+    c.execute("UPDATE devices SET trusted=NULL WHERE user_id=?", (uid,))
+
+
+def use_code(c, uid, dek, code):
+    """True if the code (from the app, or an unused backup code) is good; it then can't be used again."""
+    data = totp_data(c, uid, dek)
+    if not data:
+        return False
+    if twofactor.looks_like_backup(code):
+        h_ = twofactor.backup_hash(uid, code)
+        if h_ not in data["backup"]:
+            return False
+        data["backup"].remove(h_)
+        save_totp(c, uid, dek, data)
+        if alerts_on(c, uid, dek):
+            left = len(data["backup"])
+            alert(uid, "A backup code was used", f"Someone signed in to Ledger with one of your backup codes. {left} left.")
+        return True
+    step = twofactor.check(data["secret"], code, data.get("last"))
+    if step is None:
+        return False
+    c.execute("UPDATE users SET totp=? WHERE id=?", (seal_json(dek, {**data, "last": step}, "totp:" + uid), uid))
+    return True
+
+
+def trusted_device(h, c, uid):
+    raw = h.device_id()
+    return bool(raw and c.execute("SELECT 1 FROM devices WHERE user_id=? AND hash=? AND trusted>?", (uid, sha("device:" + raw), int(time.time()))).fetchone())
+
+
+def login_code(h, c, b):
+    ticket, code = b.get("ticket"), b.get("code")
+    if not isinstance(ticket, str) or not isinstance(code, str) or len(code) > 20:
+        raise Bad("Enter the code from your authenticator app.")
+    with PENDING_LOCK:
+        p = PENDING.get(sha("ticket:" + ticket))
+        if p and p["until"] < time.time():
+            PENDING.pop(sha("ticket:" + ticket))
+            p = None
+    if not p:
+        raise Bad("That took too long. Sign in again.", 410)
+    account_check(c, p["name"])
+    keys = limit_keys(h.ip(), "code:" + p["name"])
+    LIMIT.attempt(*keys)
+    with writing(c):
+        good = use_code(c, p["uid"], p["dek"], code)
+    if not good:
+        account_failed(c, p["name"])
+        raise Bad("That code didn't work. Check it, and that your phone's clock is right.", 403)
+    with PENDING_LOCK:
+        PENDING.pop(sha("ticket:" + ticket), None)
+    LIMIT.clear(*keys)
+    with writing(c):
+        account_ok(c, p["name"])
+        h.set_token = start_session(h, c, p["uid"], p["dek"])
+        check_device(h, c, p["uid"], p["dek"])
+        if b.get("remember") is True:
+            c.execute("UPDATE devices SET trusted=? WHERE user_id=? AND hash=?",
+                      (int(time.time()) + TRUST_DAYS * 86400, p["uid"], sha("device:" + (h.device_id() or h.new_device))))
+    return {"ok": True}
+
+
+def require_2fa(c):
+    r = c.execute("SELECT value FROM config WHERE key='require_2fa'").fetchone()
+    return bool(r and r["value"] == "1")
+
+
+def route_2fa(h, c, u, method, path, b):
+    uid = u["id"]
+    if (method, path) == ("POST", "/api/2fa/start"):
+        dek = recheck(h, c, u, secret(b, "current"))
+        secret_ = twofactor.new_secret()
+        with PENDING_LOCK:
+            SETUP[uid] = (secret_, time.time() + 900)
+        issuer = "Ledger" if ENV == "prod" else f"Ledger ({ENV})"
+        return {"secret": secret_, "link": twofactor.link(secret_, u["username"], issuer)}
+    if (method, path) == ("POST", "/api/2fa/confirm"):
+        with PENDING_LOCK:
+            secret_, until = SETUP.get(uid, (None, 0))
+        if not secret_ or until < time.time():
+            raise Bad("That took too long. Start again.", 410)
+        LIMIT.attempt(((("setup", uid)), 10))
+        step = twofactor.check(secret_, b.get("code") if isinstance(b.get("code"), str) else "", None)
+        if step is None:
+            raise Bad("That code didn't work. Check it, and that your phone's clock is right.", 403)
+        codes = twofactor.new_backup_codes()
+        with writing(c):
+            save_totp(c, uid, u["dek"], {"secret": secret_, "last": step, "backup": [twofactor.backup_hash(uid, x) for x in codes]})
+        with PENDING_LOCK:
+            SETUP.pop(uid, None)
+        if u["settings"].get("signin_alerts", True):
+            alert(uid, "Two-factor sign-in turned on", "Your Ledger account now asks for a code when signing in.")
+        return {"backup": codes}
+    if (method, path) == ("POST", "/api/2fa/off"):
+        if require_2fa(c):
+            raise Bad("The administrator requires two-factor sign-in for everyone.", 403)
+        recheck(h, c, u, secret(b, "current"))
+        with writing(c):
+            if not use_code(c, uid, u["dek"], b.get("code") if isinstance(b.get("code"), str) else ""):
+                raise Bad("That code didn't work.", 403)
+            save_totp(c, uid, u["dek"], None)
+        if u["settings"].get("signin_alerts", True):
+            alert(uid, "Two-factor sign-in turned off", "Your Ledger account no longer asks for a code.")
+        return {"ok": True}
+    if (method, path) == ("POST", "/api/2fa/backup"):
+        dek = recheck(h, c, u, secret(b, "current"))
+        data = totp_data(c, uid, dek)
+        if not data:
+            raise Bad("Two-factor sign-in isn't on.")
+        codes = twofactor.new_backup_codes()
+        with writing(c):
+            c.execute("UPDATE users SET totp=? WHERE id=?", (seal_json(dek, {**data, "backup": [twofactor.backup_hash(uid, x) for x in codes]}, "totp:" + uid), uid))
+        return {"backup": codes}
+    if (method, path) == ("PUT", "/api/2fa/require"):
+        if not u["is_admin"]:
+            raise Bad("Only the administrator can do that.", 403)
+        if type(b.get("required")) is not bool:
+            raise Bad("Invalid request.")
+        if b["required"] and not u["totp_on"]:
+            raise Bad("Turn on two-factor sign-in for your own account first.")
+        recheck(h, c, u, secret(b, "current"))
+        with writing(c):
+            c.execute("INSERT OR REPLACE INTO config VALUES('require_2fa',?)", (str(int(b["required"])),))
+        return {"ok": True}
+    raise Bad("Not found.", 404)
 
 
 def recover(h, c, b):
     name, pw, code = username(b), new_password(b), norm_recovery(secret(b, "recovery"))
     keys = limit_keys(h.ip(), name)
+    account_check(c, name)
     LIMIT.attempt(*keys)
     u = c.execute("SELECT * FROM users WHERE username=?", (name,)).fetchone()
     dek = unwrap(code, u["rsalt"], u["rwrapped"], u["id"], "recovery") if u else kdf(code, b"0" * 16) and None
     if not dek:
+        account_failed(c, name)
         raise Bad("That username and recovery code don't match.", 403)
     new = new_recovery()
     salt, wrapped = wrap(pw, u["id"], "password", dek)
@@ -496,7 +748,15 @@ def recover(h, c, b):
         c.execute("UPDATE users SET salt=?,wrapped=?,rsalt=?,rwrapped=? WHERE id=?",
                   (salt, wrapped, rsalt, rwrapped, u["id"]))
         c.execute("DELETE FROM sessions WHERE user_id=?", (u["id"],))
+        had_2fa = u["totp_on"]
+        if had_2fa:  # a lost phone is a common reason for recovering
+            save_totp(c, u["id"], dek, None)
+        account_ok(c, name)
         h.set_token = start_session(h, c, u["id"], dek)
+        check_device(h, c, u["id"], dek, first=True)
+    if alerts_on(c, u["id"], dek):
+        alert(u["id"], "Your Ledger password was reset", f"It was reset with your recovery code, on {device_name(h.headers.get('User-Agent'))}."
+              + (" Two-factor sign-in was turned off." if had_2fa else ""))
     LIMIT.clear(*keys)
     return {"recovery": new}
 
@@ -525,6 +785,8 @@ def reset_password(c, uid):
         if not c.execute("UPDATE users SET salt=?,wrapped=? WHERE id=? AND open_key IS NOT NULL", (salt, wrapped, uid)).rowcount:
             raise Bad("That account has just been encrypted.")
         c.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
+    if alerts_on(c, uid, r["open_key"]):
+        alert(uid, "Your Ledger password was reset", "The administrator gave your account a temporary password.")
     return temp
 
 
@@ -548,12 +810,15 @@ def session_user(h, c):
     token = h.token()
     if not token:
         return None
-    r = c.execute("""SELECT u.id,u.username,COALESCE(NULLIF(u.name,''),u.username) AS name,u.is_admin,u.settings,u.open_key IS NULL AS encrypted,s.wrapped FROM sessions s JOIN users u ON u.id=s.user_id
-                     WHERE s.hash=? AND s.expires>? AND s.https=?""", (sha("id:" + token), int(time.time()), int(h.https()))).fetchone()
+    r = c.execute("""SELECT u.id,u.username,COALESCE(NULLIF(u.name,''),u.username) AS name,u.is_admin,u.settings,u.open_key IS NULL AS encrypted,u.totp_on,s.wrapped,s.used FROM sessions s JOIN users u ON u.id=s.user_id
+                     WHERE s.hash=? AND s.expires>? AND s.https=? AND (s.used IS NULL OR s.used>?)""",
+                  (sha("id:" + token), int(time.time()), int(h.https()), int(time.time()) - IDLE_DAYS * 86400)).fetchone()
     if not r:
         return None
+    if (r["used"] or 0) < time.time() - 3600:  # at most hourly, to keep writes rare
+        c.execute("UPDATE sessions SET used=? WHERE hash=?", (int(time.time()), sha("id:" + token)))
     dek = unseal(sha("key:" + token), r["wrapped"], "session:" + r["id"])
-    return {"id": r["id"], "username": r["username"], "name": r["name"], "is_admin": bool(r["is_admin"]), "encrypted": bool(r["encrypted"]), "dek": dek,
+    return {"id": r["id"], "username": r["username"], "name": r["name"], "is_admin": bool(r["is_admin"]), "encrypted": bool(r["encrypted"]), "totp_on": bool(r["totp_on"]), "dek": dek,
             "settings": open_json(dek, r["settings"], "settings:" + r["id"])}
 
 
@@ -683,7 +948,7 @@ def source_archive():
     """This exact version's source, which the AGPL entitles users to."""
     out = io.BytesIO()
     with tarfile.open(fileobj=out, mode="w:gz") as t:
-        for f in ("server.py", "receipts.py", "push.py", "static", "ops", "tests", "README.md", "CHANGELOG.md", "LICENSE"):
+        for f in ("server.py", "receipts.py", "push.py", "twofactor.py", "static", "ops", "tests", "README.md", "CHANGELOG.md", "LICENSE"):
             t.add(ROOT / f, "ledger/" + f, filter=lambda i: i if i.isdir() or i.isfile() else None)
     return out.getvalue()
 
@@ -1626,6 +1891,8 @@ def route(h, c, method, path, q, b):
         return register(h, c, b)
     if key == ("POST", "/api/login"):
         return login(h, c, b)
+    if key == ("POST", "/api/login/code"):
+        return login_code(h, c, b)
     if key == ("POST", "/api/recover"):
         return recover(h, c, b)
 
@@ -1637,9 +1904,15 @@ def route(h, c, method, path, q, b):
                 "backup": backup_state() if u and u["is_admin"] else None,
                 "shared": shared_budgets(c, u) if u else [],
                 "scanning": bool(u and scan_config(c)),
-                "user": u and {k: u[k] for k in ("id", "username", "name", "is_admin", "encrypted", "settings")}}
+                "require_2fa": require_2fa(c),
+                "user": u and {**{k: u[k] for k in ("id", "username", "name", "is_admin", "encrypted", "totp_on", "settings")},
+                               "must_2fa": require_2fa(c) and not u["totp_on"]}}
     if not u:
         raise Bad("Please sign in.", 401)
+    if require_2fa(c) and not u["totp_on"] and path not in ("/api/logout", "/api/2fa/start", "/api/2fa/confirm"):
+        raise Bad("Set up two-factor sign-in first.", 428)
+    if path.startswith("/api/2fa/"):
+        return route_2fa(h, c, u, method, path, b)
 
     if key == ("POST", "/api/logout"):
         with writing(c):
@@ -1653,6 +1926,16 @@ def route(h, c, method, path, q, b):
         with writing(c):
             c.execute("UPDATE users SET salt=?,wrapped=? WHERE id=?", (salt, wrapped, u["id"]))
             c.execute("DELETE FROM sessions WHERE user_id=? AND hash<>?", (u["id"], sha("id:" + h.token())))
+            c.execute("UPDATE devices SET trusted=NULL WHERE user_id=?", (u["id"],))
+        if u["settings"].get("signin_alerts", True):
+            alert(u["id"], "Your Ledger password was changed", f"It was changed on {device_name(self_agent(h))}, and your other devices were signed out.")
+        return {"ok": True}
+    if key == ("PUT", "/api/alerts"):
+        if type(b.get("on")) is not bool:
+            raise Bad("Invalid request.")
+        with writing(c):
+            u = session_user(h, c)
+            save_settings(c, {"id": u["id"], "dek": u["dek"], "shared": False, "settings": u["settings"]}, signin_alerts=b["on"])
         return {"ok": True}
     if key == ("PUT", "/api/profile"):
         with writing(c):
@@ -1670,8 +1953,17 @@ def route(h, c, method, path, q, b):
         if not u["is_admin"]:
             raise Bad("Only the administrator can do that.", 403)
         if key == ("GET", "/api/people"):
-            return {"people": [dict(r) for r in c.execute("SELECT id,username,COALESCE(NULLIF(name,''),username) AS name,is_admin,created,open_key IS NULL AS encrypted FROM users ORDER BY rowid")],
+            return {"people": [dict(r) for r in c.execute("SELECT id,username,COALESCE(NULLIF(name,''),username) AS name,is_admin,created,open_key IS NULL AS encrypted,totp_on FROM users ORDER BY rowid")],
                     "invites": [dict(r) for r in c.execute("SELECT id,expires FROM invites WHERE expires>?", (int(time.time()),))]}
+        m = re.fullmatch(r"/api/people/([0-9a-f]{16})/2fa", path)
+        if m and method == "DELETE":
+            recheck(h, c, u, secret(b, "current"))
+            with writing(c):
+                if not c.execute("UPDATE users SET totp=NULL,totp_on=0 WHERE id=? AND totp_on=1", (m[1],)).rowcount:
+                    raise Bad("Two-factor sign-in isn't on for that account.")
+                c.execute("UPDATE devices SET trusted=NULL WHERE user_id=?", (m[1],))
+            alert(m[1], "Two-factor sign-in turned off", "The administrator turned off two-factor sign-in for your account.")
+            return {"ok": True}
         m = re.fullmatch(r"/api/people/([0-9a-f]{16})/reset", path)
         if m and method == "POST":
             recheck(h, c, u, secret(b, "current"))
@@ -1884,7 +2176,7 @@ def version():
 
 # ---------- http ----------
 STATIC = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
-          "/theme.js": ("theme.js", "text/javascript"), "/sw.js": ("sw.js", "text/javascript"), "/app.css": ("app.css", "text/css"),
+          "/theme.js": ("theme.js", "text/javascript"), "/qrcode.js": ("qrcode.js", "text/javascript"), "/sw.js": ("sw.js", "text/javascript"), "/app.css": ("app.css", "text/css"),
           "/icon.svg": ("icon.svg", "image/svg+xml"),
           "/icon-180.png": ("icon-180.png", "image/png"), "/icon-512.png": ("icon-512.png", "image/png"), "/manifest.json": ("manifest.json", "application/manifest+json")}
 
@@ -1892,7 +2184,7 @@ STATIC = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascri
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     timeout = 60
-    set_token = None
+    set_token = new_device = None
 
     def log_message(self, *args):
         """No request log: addresses would record searches and who uses what, in the clear."""
@@ -1921,6 +2213,16 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         return True
 
+    def device_cookie(self):
+        return ("__Host-" if self.https() else "") + f"ledger-{ENV}-device"
+
+    def device_id(self):
+        try:
+            m = SimpleCookie(self.headers.get("Cookie", "")).get(self.device_cookie())
+        except CookieError:
+            return None
+        return m.value if m and re.fullmatch(r"[\w-]{20,64}", m.value) else None
+
     def token(self):
         try:
             m = SimpleCookie(self.headers.get("Cookie", "")).get(self.cookie())
@@ -1946,13 +2248,15 @@ class Handler(BaseHTTPRequestHandler):
         if self.set_token is not None and code == 200:
             age = SESSION_DAYS * 86400 if self.set_token else 0
             self.send_header("Set-Cookie", f"{self.cookie()}={self.set_token}; Path=/; Max-Age={age}; {'Secure; ' if self.https() else ''}HttpOnly; SameSite=Strict")
+        if self.new_device and code == 200:  # identifies the browser, not the person; a year, so new ones stand out
+            self.send_header("Set-Cookie", f"{self.device_cookie()}={self.new_device}; Path=/; Max-Age=31536000; {'Secure; ' if self.https() else ''}HttpOnly; SameSite=Strict")
         if self.close_connection:
             self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(body)
 
     def handle_any(self):
-        self.set_token, read = None, False
+        self.set_token, self.new_device, read = None, None, False
         path, _, qs = self.path.partition("?")
         try:
             body, n = {}, self.headers.get("Content-Length") or "0"
