@@ -2,7 +2,10 @@
 
 Newest first. Every build is a git tag; "released" means it went to production.
 
-## v0.4.0 (build 33, in development)
+## v0.4.0 (build 34, in development)
+- Tapping a saved receipt shows it to read: store, date, account, each item with its category, tax, tips and discounts, any gift card left out, the total and the photo. Edit opens the editor; Delete can be undone.
+
+## v0.4.0 (build 33)
 - This server: each instance has its own settings file, /etc/ledger/ledger.env for production and /etc/ledger/ledger-dev.env for development, chosen by a systemd drop-in (ops/ledger@prod.conf, ops/ledger@dev.conf). The shared proxy.env is gone. ledger-deploy and ledger-restore read the new names.
 
 ## v0.4.0 (build 32)
