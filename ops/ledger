@@ -79,7 +79,40 @@ def state_path():
     return Path(C["LEDGER_DB"]).parent / "update.json"
 
 
+def as_user(fn, *args):
+    """Run fn as the app's own user, and return what it returns. The data folder is that user's, so anything in it
+    may be a link planted to point anywhere: root must never write, read or change ownership there itself."""
+    if os.geteuid() != 0 or C["LEDGER_USER"] == "root":
+        return fn(*args)
+    u = pwd.getpwnam(C["LEDGER_USER"])
+    r, w = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.close(r)
+        try:
+            os.setgroups([])
+            os.setgid(u.pw_gid)
+            os.setuid(u.pw_uid)
+            out = {"ok": fn(*args)}
+        except BaseException as e:
+            out = {"error": str(e) or repr(e)}
+        os.write(w, json.dumps(out, default=str).encode())
+        os._exit(0)
+    os.close(w)
+    with os.fdopen(r, "rb") as f:
+        raw = f.read()
+    os.waitpid(pid, 0)
+    got = json.loads(raw or b'{"error": "it stopped without saying why"}')
+    if "error" in got:
+        raise RuntimeError(got["error"])
+    return got["ok"]
+
+
 def save_state(**changes):
+    return as_user(_save_state, changes)
+
+
+def _save_state(changes):
     p = state_path()
     try:
         s = json.loads(p.read_text())
@@ -88,19 +121,11 @@ def save_state(**changes):
     s.update(changes, current=current(), channel=C["LEDGER_CHANNEL"], auto=C["LEDGER_AUTO_UPDATE"] == "1")
     s["newer"] = bool(s.get("latest") and current() and TAG.fullmatch(current()) and key(s["latest"]) > key(current()))
     tmp = p.with_name("update.json.tmp")
+    tmp.unlink(missing_ok=True)
     tmp.write_text(json.dumps(s))
-    own(tmp)
+    os.chmod(tmp, 0o600)
     os.replace(tmp, p)
     return s
-
-
-def own(path, mode=0o600):
-    os.chmod(path, mode)
-    try:
-        u = pwd.getpwnam(C["LEDGER_USER"])
-        os.chown(path, u.pw_uid, u.pw_gid)
-    except (KeyError, PermissionError):
-        pass
 
 
 def fetch():
@@ -150,17 +175,44 @@ def healthy(tag, seconds=30):
 
 
 def backup(why):
+    return as_user(_backup, why)
+
+
+def _backup(why):
     db = Path(C["LEDGER_DB"])
     if not db.exists():
         return None
     folder = db.parent / "backups"
     folder.mkdir(mode=0o700, exist_ok=True)
-    own(folder, 0o700)
     out = folder / time.strftime(f"ledger-%Y-%m-%d-%H%M%S-before-{why}.db")
     with sqlite3.connect(db) as a, sqlite3.connect(out) as b:
         a.backup(b)
-    own(out)
-    return out
+    os.chmod(out, 0o600)
+    return str(out)
+
+
+def _put_back(saved):
+    """The data as it was before an update that didn't start."""
+    db = Path(C["LEDGER_DB"])
+    for extra in (db.with_name(db.name + "-wal"), db.with_name(db.name + "-shm")):
+        extra.unlink(missing_ok=True)
+    tmp = db.with_name(db.name + ".restoring")
+    tmp.unlink(missing_ok=True)
+    shutil.copyfile(saved, tmp)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, db)
+
+
+def _take_request():
+    """What Settings > Admin asked for, read and removed."""
+    req = Path(C["LEDGER_DB"]).parent / "update-request"
+    try:
+        with open(req) as f:
+            what = f.read(100).strip()
+    except OSError:
+        return ""
+    req.unlink(missing_ok=True)
+    return what
 
 
 def switch_to(tag):
@@ -169,7 +221,8 @@ def switch_to(tag):
 
 
 def update(target=None, yes=False):
-    with open("/run/lock/ledger-update.lock" if os.access("/run/lock", os.W_OK) else state_path().with_name("update.lock"), "w") as lock:
+    # A lock file root owns; the data folder's would be the app user's to point elsewhere.
+    with open("/run/lock/ledger-update.lock" if os.geteuid() == 0 else state_path().with_name("update.lock"), "w") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -207,11 +260,7 @@ def update(target=None, yes=False):
         if old:
             switch_to(old)
         if saved:
-            db = Path(C["LEDGER_DB"])
-            for extra in (db.with_name(db.name + "-wal"), db.with_name(db.name + "-shm")):
-                extra.unlink(missing_ok=True)
-            shutil.copyfile(saved, db)
-            own(db)
+            as_user(_put_back, saved)
         systemctl("start", C["LEDGER_SERVICE"], check=False)
         save_state(status="failed", message=f"{target} didn't start, so Ledger went back to {old}.")
         if old and healthy(old):
@@ -297,12 +346,9 @@ def main(argv):
         say(target)
         return 0
     if cmd == "requested":  # from the app: Settings > Admin
-        req = Path(C["LEDGER_DB"]).parent / "update-request"
-        try:
-            what = req.read_text().strip()
-        except OSError:
+        what = as_user(_take_request)
+        if not what:
             return 0
-        req.unlink(missing_ok=True)
         try:
             if what == "check":
                 check(quiet=True)

@@ -2232,6 +2232,7 @@ class AppLock(Base):
         self.status(u("POST", "lock"), 200)
         self.assertEqual(self.status(u("GET", "month?m=2026-11"), 423)["error"], "Ledger is locked. Unlock it to carry on.")
         self.status(u("PUT", "settings", {"budget_cents": 1}), 423)
+        self.status(u("PUT", "lock", {"after": None}), 423)  # the setting can't be turned off from a locked device
         me = u("GET", "state")[1]["user"]
         self.assertEqual((me["locked"], me["name"], me["passkeys"]), (True, "Lola", 0))
         self.assertNotIn("settings", me)  # nothing of the budget
