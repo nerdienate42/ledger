@@ -2,6 +2,9 @@
 
 Newest first. Every build is a git tag; "released" means it went to production.
 
+## v0.4.0-beta.2 (build 39, not yet released)
+- Temporary categories, for a trip or anything one-off: tick Temporary when adding or editing a category, and choose its last month. After that month it disappears from new months and from the lists to choose from, and stays in the months it was used, in Stats too. Its sub-categories end with it. Recently ended ones are listed on the Budget page, to extend if a trip runs long.
+
 ## v0.4.0-beta.1 (build 38), released 2026-11-28
 Covers builds 23 to 38, below. **Changes the database:** adds a passkeys table and an app lock setting per device. Going back to v0.3.4 means restoring the backup ledger-deploy makes just before upgrading.
 

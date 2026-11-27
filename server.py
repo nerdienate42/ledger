@@ -67,7 +67,7 @@ def check_proxy_settings():
         sys.exit("LEDGER_PROXY_ONLY needs LEDGER_PROXY_IP, the proxy's address. For a proxy on this machine, set LEDGER_BIND=127.0.0.1 instead.")
 UPDATES = Path(os.environ.get("LEDGER_UPDATES") or Path(DB).resolve().parent / "update.json")  # written by the `ledger` command
 HOSTS |= {h for h in re.split(r"[ ,]+", os.environ.get("LEDGER_DOMAIN", "").lower()) if h}
-VERSION, BUILD = "0.4.0", 38  # VERSION: the release being worked towards; BUILD: up by one for every build handed over
+VERSION, BUILD = "0.4.0", 39  # VERSION: the release being worked towards; BUILD: up by one for every build handed over
 SESSION_DAYS = 30  # at most, however often it's used
 IDLE_DAYS = 14  # a device unused this long signs in again
 TRUST_DAYS = 30  # "don't ask for a code on this device"
@@ -1373,6 +1373,35 @@ def parse_cat(b, parent):
             "limits": {ALWAYS: cents(b.get("limit_cents", 0))}, "parent": parent, "archived": False}
 
 
+def parse_until(b, this, parent=None):
+    """The last month of a temporary category, such as a trip's; None for an ordinary one."""
+    v = b.get("until")
+    if v in (None, ""):
+        return None
+    if parent:
+        raise Bad("Only a main category can be temporary. Its sub-categories end with it.")
+    if not isinstance(v, str) or not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", v):
+        raise Bad("Choose the month it ends after.")
+    if v < this:
+        raise Bad("A temporary category ends this month or later.")
+    return v
+
+
+def end_temporary(c, bd, today):
+    """Temporary categories whose last month is over are archived from the month after, with their sub-categories.
+    They stay in the months they were used, and can be brought back by giving them a later end."""
+    this, cats = today.isoformat()[:7], list_rows(c, bd, "categories")
+    done = {x["id"]: x["until"] for x in cats if x.get("until") and x["until"] < this and not x["archived"] and not x["parent"]}
+    if not done:
+        return
+    now = time.time()
+    with writing(c):
+        for x in cats:
+            until = done.get(x["id"]) or done.get(x["parent"])
+            if until and not x["archived"]:
+                put_cat(c, bd, {**x, "archived": True, "archived_at": now, "archived_m": next_month(until), "ended": True}, x["id"])
+
+
 def add_cat(c, u, b, today):
     parent = b.get("parent")
     if parent is not None:
@@ -1380,7 +1409,8 @@ def add_cat(c, u, b, today):
         if p["parent"] or p["archived"]:
             raise Bad("Sub-categories can't be nested further.")
     x, this = parse_cat(b, parent), today.isoformat()[:7]
-    return put_cat(c, u, {**x, "limits": {this: x["limits"][ALWAYS]}, "created_m": this})  # past months didn't have it
+    until = parse_until(b, this, parent)
+    return put_cat(c, u, {**x, "limits": {this: x["limits"][ALWAYS]}, "created_m": this, **({"until": until} if until else {})})  # past months didn't have it
 
 
 # ---------- payment accounts ----------
@@ -1457,7 +1487,7 @@ def parse_tx(c, u, b, current=None, account=None):
 
 def local_today(q):
     """The browser's date (time zones differ), kept within a day of ours."""
-    now = dt.date.today()
+    now = dt.date.fromisoformat(os.environ["LEDGER_TEST_TODAY"]) if os.environ.get("LEDGER_TEST_TODAY") else dt.date.today()  # tests only
     try:
         d = dt.date.fromisoformat(q.get("today", ""))
     except ValueError:
@@ -2413,6 +2443,7 @@ def route(h, c, method, path, q, b):
         return route_scanning(c, method, path, b)
 
     bd, today = open_budget(c, u, q.get("b")), local_today(q)
+    end_temporary(c, bd, today)
     if path.startswith("/api/receipts"):
         return route_receipts(h, c, u, bd, method, path, b, today)
     if key == ("GET", "/api/memory"):
@@ -2553,8 +2584,17 @@ def route(h, c, method, path, q, b):
                     skip_missed(c, bd, rule, id_, today)
             elif method == "PUT":
                 new, h = parse_cat(b, old["parent"]), history(old, "limits", "limit_cents")
-                put_cat(c, bd, {**old, **new, "archived": old["archived"],
-                                "limits": change_amount(h, new["limits"][ALWAYS], b.get("when", "now"), today)}, id_)
+                x = {**old, **new, "archived": old["archived"], "limits": change_amount(h, new["limits"][ALWAYS], b.get("when", "now"), today)}
+                if "until" in b:
+                    this = today.isoformat()[:7]
+                    until = old.get("until") if b["until"] == old.get("until") else parse_until(b, this, old["parent"])
+                    x = {k: v for k, v in x.items() if k != "until"} | ({"until": until} if until else {})
+                    if old.get("ended") and (until is None or until >= this):  # brought back: so are the sub-categories it took with it
+                        x = {k: v for k, v in x.items() if k not in ("archived_at", "archived_m", "ended")} | {"archived": False}
+                        for k in list_rows(c, bd, "categories"):
+                            if k["parent"] == id_ and k.get("ended"):
+                                put_cat(c, bd, {**{f: v for f, v in k.items() if f not in ("archived_at", "archived_m", "ended")}, "archived": False}, k["id"])
+                put_cat(c, bd, x, id_)
             else:  # archive, so past transactions keep their category
                 now = time.time()
                 for x in list_rows(c, bd, "categories"):

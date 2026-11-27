@@ -528,7 +528,8 @@ function overview() {
     ? `<span class="sub">${left < 0 ? '⚠ Over budget by' : 'Left to spend'}</span><strong>${money(Math.abs(left))}</strong><div>${meter(spent, budget)}<p class="sub" style="margin-top:8px">${money(spent)} of ${money(budget)}${fromIncome ? ' income' : ''} spent</p></div>`
     : `<span class="sub">Spent this month</span><strong>${money(spent)}</strong><button class="link" data-tab="budget">Set a spending budget</button>`;
   const rows = cats.map(c => {
-    const l = c.limit - c.spent, state = c.archived ? 'Removed category' : !c.limit ? 'No budget set' : l < 0 ? `⚠ ${money(-l)} over` : `${money(l)} left`;
+    const l = c.limit - c.spent, state = (c.archived ? (c.ended ? `Ended after ${monYear(c.until)}` : 'Removed category') : !c.limit ? 'No budget set' : l < 0 ? `⚠ ${money(-l)} over` : `${money(l)} left`)
+      + (c.until && !c.archived ? ` · until ${monYear(c.until)}` : '');
     return `<div class="row"><span class="ico">${esc(c.icon || '•')}</span><span class="grow"><span class="line"><span class="name">${esc(c.name)}</span>${ofLimit(c.spent, c.limit)}</span>${c.limit ? meter(c.spent, c.limit) : ''}<span class="sub">${state}</span></span></div>` +
       c.kids.map(k => `<div class="row child"><span class="grow"><span class="line"><span class="name">${esc(k.name)}${k.limit_cents && k.spent > k.limit_cents ? ' ⚠' : ''}</span>${ofLimit(k.spent, k.limit_cents)}</span>${k.limit_cents ? meter(k.spent, k.limit_cents) : ''}</span></div>`).join('');
   }).join('');
@@ -1157,7 +1158,7 @@ const whenField = () => `<label>Applies<select name="when"><option value="now">F
 function budget() {
   const fromIncome = !!data.settings.from_income, income = sum(data.transactions.filter(t => t.kind === 'income'));
   const b = fromIncome ? income : data.settings.budget_now, a = assignedNow(), live = data.categories.filter(c => !c.archived);
-  const catRow = (c, kid) => `<div class="setcat ${kid ? 'kid' : ''}"><button class="row" data-cat="${c.id}">${kid ? "" : `<span class="ico">${esc(c.icon || "•")}</span>`}<span class="grow"><span class="line"><span class="name">${esc(c.name)}</span><span class="amt sub">${c.limit_now ? money(c.limit_now) : 'No budget'}${c.limit_next !== c.limit_now ? ` → ${c.limit_next ? money(c.limit_next) : 'none'}` : ''}</span></span></span></button>${kid ? '' : `<button class="mini" data-sub="${c.id}" aria-label="Add sub-category to ${esc(c.name)}">+ Sub</button>`}</div>`;
+  const catRow = (c, kid) => `<div class="setcat ${kid ? 'kid' : ''}"><button class="row" data-cat="${c.id}">${kid ? "" : `<span class="ico">${esc(c.icon || "•")}</span>`}<span class="grow"><span class="line"><span class="name">${esc(c.name)}${c.until ? ` <span class="sub">until ${monYear(c.until)}</span>` : ''}</span><span class="amt sub">${c.limit_now ? money(c.limit_now) : 'No budget'}${c.limit_next !== c.limit_now ? ` → ${c.limit_next ? money(c.limit_next) : 'none'}` : ''}</span></span></span></button>${kid ? '' : `<button class="mini" data-sub="${c.id}" aria-label="Add sub-category to ${esc(c.name)}">+ Sub</button>`}</div>`;
   const status = !b ? `${money(a)} assigned to categories` : a > b ? `⚠ Categories add up to ${money(a)}, which is ${money(a - b)} over your budget` : `${money(a)} assigned to categories, ${money(b - a)} unassigned`;
   return `<div class="settings"><div class="stack">
     <section class="card pad"><div><h2>Spending budget${bid ? ': ' + esc(cur_budget().name) : ''}</h2><p class="sub">The most you want to spend each month.${bid ? ' Shared with everyone in this budget.' : ''}</p></div>
@@ -1167,6 +1168,11 @@ function budget() {
       ${b ? meter(a, b).replace(' near', '') : ''}<p class="sub">${status}</p></section>
     <section class="card list"><div class="chead"><h2>Categories</h2><button class="link" data-act="newcat">Add category</button></div>
       ${live.filter(c => !c.parent).map(c => catRow(c) + live.filter(k => k.parent === c.id).map(k => catRow(k, true)).join('')).join('') || '<p class="empty">No categories yet.</p>'}</section>
+    ${(() => {  // temporary categories that have ended, newest first, to extend if a trip runs long
+      const ended = data.categories.filter(c => c.ended && c.archived && !c.parent).sort((x, y) => y.until.localeCompare(x.until)).slice(0, 5);
+      return ended.length ? `<section class="card list"><div class="chead"><h2>Ended</h2><span class="sub">Temporary categories</span></div>${ended.map(c =>
+        `<button class="row" data-cat="${c.id}"><span class="ico">${esc(c.icon || '•')}</span><span class="grow"><span class="line"><span class="name">${esc(c.name)}</span><span class="amt sub">Extend</span></span><span class="sub">Ended after ${monYear(c.until)}</span></span></button>`).join('')}</section>` : '';
+    })()}
   </div><div class="stack">
     ${recurringCard()}
     ${accountsCard()}
@@ -1330,15 +1336,23 @@ async function openTx(id) {
   if (!t) try { t = await api('GET', 'transactions/' + id); } catch (e) { return toast(e.message); }
   txSheet(t);
 }
+const monYear = m => { const [y, mo] = m.split('-'); return new Date(y, mo - 1, 1).toLocaleDateString('en-US', {month: 'short', year: 'numeric'}); };
+const addMonths = (m, n) => { const [y, mo] = m.split('-').map(Number), i = y * 12 + mo - 1 + n; return `${Math.floor(i / 12)}-${String(i % 12 + 1).padStart(2, '0')}`; };
 function catSheet(c, parent = c?.parent ?? null) {
   const p = parent && data.categories.find(x => x.id === parent);
   const hasKids = c && data.categories.some(k => k.parent === c.id && !k.archived);
   const name = `<label>Name<input name="name" maxlength="40" autocomplete="off" value="${esc(c?.name)}" ${c ? '' : 'autofocus'}></label>`;
   const f = sheet(`${c ? 'Edit' : 'Add'} ${p ? 'sub-category' : 'category'}`, `${p ? `<p class="sub">In ${esc(p.icon)} ${esc(p.name)}</p>${name}` : `<div class="two"><label>Icon<input name="icon" maxlength="16" autocomplete="off" placeholder="🎁" value="${esc(c?.icon)}"></label>${name}</div>`}
+    ${p ? '' : (() => {
+      const now = thisMonth(), until = c?.until && c.until >= now ? c.until : addMonths(now, 1);
+      return `<label class="check"><input type="checkbox" name="temp" ${c?.until ? 'checked' : ''}><span>Temporary<span class="sub hint">For a trip or something one-off. It disappears after the month you choose, and stays in the months it was used.${c?.ended ? ` It ended after ${monYear(c.until)}; choose a new last month to bring it back.` : ''}</span></span></label>
+        <label id="untilf" ${c?.until ? '' : 'hidden'}>Last month<select name="until">${Array.from({length: 12}, (_, i) => addMonths(now, i)).map(m => `<option value="${m}" ${m === until ? 'selected' : ''}>${mName(m, true)}</option>`).join('')}</select></label>`;
+    })()}
     <label>Monthly budget${p ? ' (optional)' : ''}<input name="limit" inputmode="decimal" autocomplete="off" placeholder="$0" value="${plain(c?.limit_now)}"></label>${c ? whenField() : ''}${c && c.limit_next !== c.limit_now ? `<p class="sub">Changes to ${money(c.limit_next)} next month.</p>` : ''}${hasKids ? '<p class="sub">This covers its sub-categories too.</p>' : ''}${c ? '<button type="button" class="ghost" id="mergecat">Merge into another category</button>' : ''}`, {
-    save: async fd => { await api(c ? 'PUT' : 'POST', 'categories' + (c ? '/' + c.id : ''), {name: fd.get('name'), icon: fd.get('icon') ?? '', limit_cents: amount(fd.get('limit'), 'the budget'), parent, when: fd.get('when') ?? 'now'}); },
+    save: async fd => { await api(c ? 'PUT' : 'POST', 'categories' + (c ? '/' + c.id : ''), {name: fd.get('name'), icon: fd.get('icon') ?? '', limit_cents: amount(fd.get('limit'), 'the budget'), parent, when: fd.get('when') ?? 'now', ...(p ? {} : {until: fd.has('temp') ? fd.get('until') : null})}); },
     del: c && (async () => { await api('DELETE', 'categories/' + c.id); }), undo: c && `restore/categories/${c.id}`, delLabel: hasKids ? 'Remove with its sub-categories' : 'Remove'});
   if ($('#mergecat')) $('#mergecat').onclick = () => mergeSheet(c);
+  if (f.elements.temp) f.elements.temp.onchange = e => $('#untilf').hidden = !e.target.checked;
 }
 async function mergeSheet(c) {
   let n;
