@@ -866,7 +866,7 @@ class Receipts(Base):
     def test_scan_review_save_and_split(self):
         u = self.user("bo")
         id_, x = self.scan(u)
-        self.assertEqual((x["status"], x["merchant"], x["date_sure"], x["extra_cents"]), ("review", "Corner Mart #1234", False, 75))
+        self.assertEqual((x["status"], x["merchant"], x["date_sure"], x["extra_cents"]), ("review", "Corner Mart", False, 75))
         self.assertEqual([(i["category_id"], i["guess"]) for i in x["items"]], [(u.food, None), (None, u.home), (None, None)])
         self.assertEqual([b["model"] for b in FakeOllama.seen], ["eyes:7b", "words:3b"])
         self.assertEqual(u.month()[1]["transactions"], [])  # nothing until confirmed
@@ -1153,6 +1153,22 @@ class Receipts(Base):
         FakeOllama.reply["read"] = lambda b: self.RECEIPT
         x = self.scan(u)[1]
         self.assertEqual((x["status"], x["online"], x["credit_cents"]), ("review", False, 0))
+
+    def test_costco_quantity_line(self):
+        """A real receipt that went wrong: "3 @ 7.99" listed as an item beside ORG STACY28Z, and hidden as a discount."""
+        u = self.user("costco")
+        names = [("SPORTSRESORT", 54.99), ("ORG AVOCADO", 13.99), ("QBR LENTILS", 12.99), ("BRN RICE RMN", 9.39), ("PIZZA KIT", 9.59),
+                 ("CF ORG BLBRY", 14.29), ("DAVE'S WHITE", 9.69), ("3 @ 7.99", 23.97), ("ORG STACY28Z", 23.97), ("JIF CRUNCHY", 11.99), ("ORANGE JUICE", 14.99)]
+        answer = {"kind": "receipt", "merchant": "Riverside Market #112", "date": "2026-11-10", "year_shown": True, "discounts": 0, "tax": 10.55, "tip_and_fees": 0,
+                  "gift_cards_and_credits": 0, "subtotal": 175.88, "total": 186.43, "card_last4": "4242", "items": [{"name": n, "amount": a} for n, a in names]}
+        FakeOllama.reply["read"] = lambda b: answer
+        x = self.scan(u)[1]
+        self.assertEqual((x["merchant"], x["extra_cents"], x["total_cents"], len(x["items"])), ("Riverside Market", 1055, 18643, 10))
+        self.assertNotIn("3 @ 7.99", [i["name"] for i in x["items"]])
+        # the same mistake with a name that isn't a quantity line: it shows as not adding up, never as a discount
+        answer["items"][7]["name"] = "ORG STACY 3PK"
+        x = self.scan(u)[1]
+        self.assertEqual((x["extra_cents"], sum(i["amount_cents"] for i in x["items"]) + x["extra_cents"] - x["total_cents"]), (1055, 2397))
 
     def test_gift_card_choice(self):
         u = self.user("gift")
@@ -1574,7 +1590,7 @@ class Notifications(Receipts):
         id_, x = self.scan(u)
         path, head, body = self.arrived("/nat")[0]
         m = self.read(key, auth, body)
-        self.assertEqual((m["title"], m["body"], m["receipt"], m["b"]), ("Receipt ready: Corner Mart #1234", "3 items to check.", id_, ""))
+        self.assertEqual((m["title"], m["body"], m["receipt"], m["b"]), ("Receipt ready: Corner Mart", "3 items to check.", id_, ""))
         self.assertNotIn(b"Corner", body)
         self.assertEqual((head["content-encoding"], head["ttl"]), ("aes128gcm", "86400"))
         # the signature proves it's from the key the browser subscribed with

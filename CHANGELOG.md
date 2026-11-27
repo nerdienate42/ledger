@@ -2,7 +2,13 @@
 
 Newest first. Every build is a git tag; "released" means it went to production.
 
-## v0.4.0 (build 27, in development)
+## v0.4.0 (build 28, in development)
+- Fixed: a quantity line such as "3 @ 7.99" could be read as an extra item, and then hidden as a discount so the receipt still seemed to add up. Quantity lines are never items now, and a total is never balanced by inventing a discount when an item could explain the difference.
+- Store numbers such as "#112" are left out of store names.
+- Saving a receipt dated in another month, such as an online order from weeks ago, says which month it went to, with a button to show it.
+- Notices use the screen's width instead of wrapping early.
+
+## v0.4.0 (build 27)
 - When part of a receipt was paid with a gift card, store credit or points, a checkbox chooses whether that part counts as spending. It starts with your last choice, and can be changed later on the saved receipt.
 
 ## v0.4.0 (build 26)
