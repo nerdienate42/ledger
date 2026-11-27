@@ -2,7 +2,10 @@
 
 Newest first. Every build is a git tag; "released" means it went to production.
 
-## v0.4.0 (build 32, in development)
+## v0.4.0 (build 33, in development)
+- This server: each instance has its own settings file, /etc/ledger/ledger.env for production and /etc/ledger/ledger-dev.env for development, chosen by a systemd drop-in (ops/ledger@prod.conf, ops/ledger@dev.conf). The shared proxy.env is gone. ledger-deploy and ledger-restore read the new names.
+
+## v0.4.0 (build 32)
 - Proxy only (optional, off by default): with LEDGER_PROXY_ONLY=1, Ledger only answers its reverse proxy and its own machine; anyone opening its IP address directly is pointed to the web address. LEDGER_PROXY_SECRET adds a shared secret the proxy sends in a header. Settings that would lock everyone out stop Ledger from starting. install.sh --proxy-only sets it up.
 
 ## v0.4.0 (build 31)

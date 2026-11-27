@@ -3,7 +3,7 @@
 # --check runs the checks only and never touches production.
 # Production runs the beta branch (docs/release-policy.md). New releases must be tagged vX.Y.Z-beta.N on beta;
 # going back to an earlier release that ran here before is also allowed.
-# Ledger serves HTTP itself, on the port in /etc/ledger/prod.env; any proxy in front of it is set up separately.
+# Ledger serves HTTP itself, on the port in /etc/ledger/ledger.env; any proxy in front of it is set up separately.
 set -euo pipefail
 check=""; if [ "${1:-}" = "--check" ]; then check=1; shift; fi
 tag=${1:?usage: ledger-deploy [--check] <tag>}; B=${LEDGER_BASE:-/opt/ledger}; rel=$B/releases/$tag; db=/var/lib/ledger-prod/ledger.db
@@ -30,7 +30,7 @@ else
 fi
 if [ -n "$check" ]; then echo "$tag is ready to release"; exit 0; fi
 if [ ! -d "$rel" ]; then mv "$tmp" "$rel"; tmp=""; fi
-port=$(sed -n 's/^LEDGER_PORT=//p' /etc/ledger/prod.env | tail -n 1); port=${port:-8080}
+port=$(sed -n 's/^LEDGER_PORT=//p' /etc/ledger/ledger.env | tail -n 1); port=${port:-8080}
 install -d -m 700 /var/backups/ledger
 old=$(readlink "$B/prod" || true); bak=""
 systemctl stop ledger@prod

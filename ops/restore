@@ -4,9 +4,10 @@ set -euo pipefail
 case ${1:-} in prod|dev) ;; *) echo "usage: ledger-restore <prod|dev> [backup file]"; exit 1;; esac
 e=$1; file=${2:-}; app=/opt/ledger/$e/server.py
 grep -q '"restore"' "$app" || { echo "The version running in $e doesn't support restore yet"; exit 1; }
+conf=/etc/ledger/ledger.env; [ "$e" = dev ] && conf=/etc/ledger/ledger-dev.env
 set -a
 # shellcheck disable=SC1090
-. "/etc/ledger/$e.env"
+. "$conf"
 set +a
 run() { runuser -u "ledger-$e" -- env LEDGER_ENV="$e" LEDGER_DB="/var/lib/ledger-$e/ledger.db" PYTHONDONTWRITEBYTECODE=1 python3 "$app" restore "$@"; }
 if [ -z "$file" ]; then run; exit; fi

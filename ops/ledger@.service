@@ -8,8 +8,8 @@ StateDirectory=ledger-%i
 StateDirectoryMode=0700
 UMask=0077
 Environment=LEDGER_ENV=%i LEDGER_DB=/var/lib/ledger-%i/ledger.db PYTHONDONTWRITEBYTECODE=1
-EnvironmentFile=/etc/ledger/%i.env
-EnvironmentFile=-/etc/ledger/proxy.env
+# Each instance's settings file comes from a drop-in (ops/ledger@prod.conf, ops/ledger@dev.conf), installed as
+# /etc/systemd/system/ledger@prod.service.d/config.conf: /etc/ledger/ledger.env for production, ledger-dev.env for development.
 WorkingDirectory=/opt/ledger/%i
 ExecStart=/usr/bin/python3 /opt/ledger/%i/server.py
 Restart=on-failure
