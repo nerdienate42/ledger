@@ -2,7 +2,10 @@
 
 Newest first. Every build is a git tag; "released" means it went to production.
 
-## v0.4.0 (build 38, in development)
+## v0.4.0-beta.1 (build 38), released 2026-11-28
+Covers builds 23 to 38, below. **Changes the database:** adds a passkeys table and an app lock setting per device. Going back to v0.3.4 means restoring the backup ledger-deploy makes just before upgrading.
+
+### Build 38
 - Fixed before release: a locked device could switch app lock off and so unlock itself. Only locking, unlocking and signing out are allowed while locked.
 - The `ledger` command, run as root by updates, now does everything in the data folder as Ledger's own user, so a file link planted there can't reach root's files. ledger-deploy doesn't follow links either.
 - App lock's record of recent activity forgets sessions idle for a day.
