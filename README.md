@@ -17,7 +17,7 @@ The development server runs two instances side by side, set up by hand rather th
 | | Production | Development |
 |---|---|---|
 | Address | http://HOST (port 80), and the domain through the owner's proxy | http://HOST:8082 |
-| Settings | /etc/ledger/prod.env, /etc/ledger/proxy.env | /etc/ledger/dev.env |
+| Settings | /etc/ledger/ledger.env | /etc/ledger/ledger-dev.env |
 | Code | /opt/ledger/prod -> releases/<tag> | /opt/ledger/dev (git) |
 | Data | /var/lib/ledger-prod | /var/lib/ledger-dev |
 | Service / user | ledger@prod / ledger-prod | ledger@dev / ledger-dev |
@@ -63,7 +63,7 @@ Optional, per device, in Settings > General. They use Web Push, so the page must
 Ledger backs itself up every day, checks each copy, and keeps 30 days in a `backups` folder beside the database (/var/lib/ledger-prod/backups). It also makes a copy before upgrading the database or restoring. Settings shows the status, and warns the administrator if backups stop.
 
 - `ledger-restore prod` lists backups; `ledger-restore prod FILE` restores one, after saving the current data. Everyone is signed out, and passwords and memberships return to how they were.
-- LEDGER_BACKUP_DIR moves them, for example to a mounted NAS; LEDGER_BACKUP_DAYS changes how long they're kept (0 turns them off). Set these in /etc/ledger/prod.env.
+- LEDGER_BACKUP_DIR moves them, for example to a mounted NAS; LEDGER_BACKUP_DAYS changes how long they're kept (0 turns them off). Set these in /etc/ledger/ledger.env.
 - Backups on the same disk don't survive losing the disk, so keep a copy elsewhere.
 - Deleted transactions, recurring items and shared budgets can be restored in the app for 30 days, then are erased.
 - Data from deleted accounts stays in backups until they expire. Unencrypted accounts can be read from a backup.
@@ -88,7 +88,7 @@ Ledger writes to the system journal: `journalctl -u ledger@prod` here, or `journ
 - LEDGER_LOG=slow keeps only slow requests and errors; LEDGER_LOG=off turns this log off.
 
 ## Behind your own domain
-To reach Ledger at your own domain through Caddy, nginx or Cloudflare, see [docs/reverse-proxy.md](docs/reverse-proxy.md). In short: point the proxy at port 80, put the domain and the proxy's address in /etc/ledger/proxy.env, and restart.
+To reach Ledger at your own domain through Caddy, nginx or Cloudflare, see [docs/reverse-proxy.md](docs/reverse-proxy.md). In short: point the proxy at port 80, put the domain and the proxy's address in /etc/ledger/ledger.env, and restart.
 
 ## License
 AGPL-3.0-only, see LICENSE. Anyone who runs a modified version for others must offer them its source; Settings links to /source.tar.gz, which is built from the running code.
