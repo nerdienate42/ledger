@@ -328,3 +328,5 @@ h1,h2,p,summary,.sub,label{overflow-wrap:anywhere}
 .code.backups{font-size:17px;line-height:1.9;columns:2;text-align:left}
 h1.h2{font-size:21px}
 .panel .setrow{flex-wrap:wrap}
+
+.receiptview{border-top:1px solid var(--line);padding-top:4px}.receiptview .setrow{align-items:flex-start;padding:6px 0}.receiptview .num{white-space:nowrap}.receiptview.totals .strong{font-size:1.1em;border-top:1px solid var(--line);margin-top:4px;padding-top:10px}

@@ -834,7 +834,32 @@ async function openReceipt(id) {
     $('#byhand').onclick = () => reviewReceipt({...blankReceipt(), status: 'failed', images: x.images, account_id: x.account_id, ...(x.kind === 'pump' ? {kind: 'pump', date: x.taken, items: [{k: -1, name: 'Fuel', amount_cents: 0, category_id: null}]} : {})}, id, b0, photos, del);
     return;
   }
+  if (x.status === 'saved') return viewReceipt(x, id, b0, photos, del);
   reviewReceipt(x, id, b0, photos, del);
+}
+// A saved receipt, to look at. Edit opens it in the editor.
+function viewReceipt(x, id, b0, photos, del) {
+  const pump = x.kind === 'pump', fuel = x.fuel;
+  const sub = x.items.reduce((t, i) => t + i.amount_cents, 0);
+  const part = 'tax_cents' in x ? [['Tax', x.tax_cents], ['Tips and fees', x.fees_cents], ['Discounts', -(x.discount_cents || 0)]] : [['Tax, tips and discounts', x.extra_cents]];
+  const gift = x.credit_cents && x.count_credit === false ? x.credit_cents : 0, total = sub + (x.extra_cents || 0);
+  const row = (label, cents, cls = '') => `<div class="setrow ${cls}"><span>${label}</span><span class="num">${exact(cents)}</span></div>`;
+  const items = x.items.map(i => { const c = catName(i.category_id);
+    return `<div class="setrow"><span>${esc(i.name)}<br><span class="sub">${esc(c.icon)} ${esc(c.name)}</span></span><span class="num">${exact(i.amount_cents)}</span></div>`; }).join('');
+  const about = [dayName(x.date), acctName(x.account_id), bid && x.by_id ? byName(x) : ''].filter(Boolean).map(esc).join(' · ');
+  sheet(esc(x.merchant || (pump ? 'Gas' : 'Receipt')), `
+    <p class="sub">${about}</p>
+    ${fuel ? `<p class="num">${[fuel.quantity && `${fuel.quantity.toFixed(3)} ${fuel.unit || 'units'}`, fuel.price && `$${fuel.price.toFixed(3)} each`, esc(fuel.grade)].filter(Boolean).join(' · ')}</p>` : ''}
+    <div class="receiptview">${items}</div>
+    <div class="receiptview totals">${pump && !x.extra_cents ? '' : row('Subtotal', sub) + part.filter(([, v]) => v).map(([l, v]) => row(l, v)).join('')}
+      ${gift ? `${row('Paid with a gift card, not counted', -gift)}` : ''}
+      ${row('<b>Total</b>', total - gift, 'strong')}</div>
+    ${x.credit_cents && !gift ? `<p class="sub">${exact(x.credit_cents)} of this was paid with a gift card, store credit or points, and counts as spending.</p>` : ''}
+    ${x.images ? `<details><summary>Show photo</summary><div class="photos">${photos(x.images)}</div></details>` : ''}
+    <button type="button" class="btn" id="editreceipt">Edit</button>`,
+    {del, delLabel: pump ? 'Delete' : 'Delete receipt', doneDel: 'Deleted', undo: `restore/receipts/${id}`});
+  $('#sheet').classList.add('wide');
+  $('#editreceipt').onclick = () => reviewReceipt(x, id, b0, photos, del);
 }
 const blankReceipt = () => ({status: 'new', merchant: '', date: today(), date_sure: true, extra_cents: 0, images: 0, items: [{k: -1, name: '', amount_cents: 0, category_id: null}]});
 const manualReceipt = () => reviewReceipt(blankReceipt(), null, bid, () => '', null);
