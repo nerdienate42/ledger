@@ -2107,3 +2107,36 @@ class ProxyTrust(unittest.TestCase):
             s.connect(("192.0.2.1", 9))
             me = s.getsockname()[0]
         self.assertTrue(self.via(me)[1])
+
+
+class Logs(unittest.TestCase):
+    def test_request_log_keeps_searches_out(self):
+        with tempfile.TemporaryDirectory() as d:
+            with socket.socket() as s:
+                s.bind(("127.0.0.1", 0))
+                port = s.getsockname()[1]
+            out = open(d + "/log", "w")
+            p = subprocess.Popen([sys.executable, str(ROOT / "server.py")], stdout=out, stderr=subprocess.STDOUT,
+                                 env={**os.environ, "LEDGER_ENV": "dev", "LEDGER_PORT": str(port), "LEDGER_DB": d + "/t.db", "LEDGER_BACKUP_DAYS": "0", "PYTHONDONTWRITEBYTECODE": "1"})
+            try:
+                for _ in range(100):
+                    try:
+                        socket.create_connection(("127.0.0.1", port), 1).close()
+                        break
+                    except OSError:
+                        time.sleep(.1)
+                u = Client(port)
+                u("POST", "register", {"username": "lou", "name": "Lou", "password": "lou-password-1"})
+                u("GET", "search?q=secret+words+here")
+                u("GET", "health")
+                u.raw("GET", "/api/month?m=" + "9" * 9)  # a bad month: a 400, logged
+            finally:
+                p.terminate()
+                p.wait()
+                out.close()
+            log = open(d + "/log").read()
+            self.assertIn("GET /api/search 200", log)
+            self.assertNotIn("secret", log)
+            self.assertNotIn("/api/health", log)  # only when slow or failing
+            self.assertRegex(log, r"POST /api/register 200 \d+ms [\d.]+KB 127\.0\.0\.1")
+            self.assertNotIn("lou-password", log)
