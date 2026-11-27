@@ -2,7 +2,10 @@
 
 Newest first. Every build is a git tag; "released" means it went to production.
 
-## v0.4.0 (build 28, in development)
+## v0.4.0 (build 29, in development)
+- Passkeys: sign in with Face ID, Touch ID or another device's screen lock instead of the password, set up in Settings > General. They count as two-factor sign-in. For encrypted accounts, the passkey unlocks the data too (iOS 18 or later on iPhones). They need Ledger's web address with HTTPS, so they can be tried on production once it's there.
+
+## v0.4.0 (build 28)
 - Fixed: a quantity line such as "3 @ 7.99" could be read as an extra item, and then hidden as a discount so the receipt still seemed to add up. Quantity lines are never items now, and a total is never balanced by inventing a discount when an item could explain the difference.
 - Store numbers such as "#112" are left out of store names.
 - Saving a receipt dated in another month, such as an online order from weeks ago, says which month it went to, with a button to show it.

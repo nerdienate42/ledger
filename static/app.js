@@ -123,6 +123,71 @@ async function pushOff() {
 }
 async function pushTest() { try { await api('POST', 'push/test'); toast('Sent. It should arrive in a few seconds.'); } catch (e) { toast(e.message); } }
 const alertsBox = () => `<label class="check"><input type="checkbox" name="signin_alerts" ${S.user.settings.signin_alerts !== false ? 'checked' : ''}><span>Security alerts<span class="sub hint">When a new device signs in to your account, or your password changes. Sent to every device with notifications on.</span></span></label>`;
+/* ---------- passkeys: Face ID, Touch ID, or another device's screen lock ---------- */
+const PK = {
+  // Browsers only offer passkeys on a web address with HTTPS (or localhost), never on a bare IP address.
+  ok: () => !!window.PublicKeyCredential && isSecureContext && !/^[\d.]+$|:/.test(location.hostname),
+  apple: () => /iPhone|iPad|Macintosh/.test(navigator.userAgent),
+  how: () => PK.apple() ? 'Face ID or Touch ID' : 'a passkey',
+  buf: s => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - s.length % 4) % 4)), c => c.charCodeAt(0)).buffer,
+  b64: b => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''),
+  prf: o => ({prf: {eval: {first: PK.buf(o.extensions.prf.eval.first)}}}),
+  quiet: e => ['NotAllowedError', 'AbortError'].includes(e.name),  // cancelled, or Face ID didn't match: nothing to say
+};
+let passkeyList = null;
+async function passkeySignIn(f) {
+  $('.err', f).textContent = '';
+  try {
+    const {options: o} = await api('POST', 'passkeys/signin/start');
+    const cred = await navigator.credentials.get({publicKey: {...o, challenge: PK.buf(o.challenge), extensions: PK.prf(o)}});
+    const r = cred.response, prf = cred.getClientExtensionResults().prf?.results?.first;
+    await api('POST', 'passkeys/signin', {id: cred.id, authenticator: PK.b64(r.authenticatorData), client: PK.b64(r.clientDataJSON), signature: PK.b64(r.signature), prf: prf && PK.b64(prf)});
+    if (!/^#(join|receipt)=/.test(location.hash)) history.replaceState(null, '', location.pathname);
+    tab = 'overview'; month = thisMonth(); boot();
+  } catch (e) { if (!PK.quiet(e)) $('.err', f).textContent = e.message; }
+}
+function passkeysCard() {
+  const list = passkeyList || [], day = t => new Date(t * 1000).toLocaleDateString('en-US', {month: 'short', day: 'numeric', year: 'numeric'});
+  return `<section class="card pad"><div><h2>${PK.apple() ? 'Face ID and passkeys' : 'Passkeys'}</h2><p class="sub">Sign in with ${PK.how()} instead of typing your password. A passkey is two factors on its own, so no authenticator code is asked for.</p></div>
+    ${list.map(p => `<div class="setrow"><span>${esc(p.name)}<br><span class="sub">Added ${day(p.created)}${p.used ? ` · last used ${day(p.used)}` : ''}</span></span><button class="mini danger" data-passkey="${esc(p.id)}">Remove</button></div>`).join('')}
+    ${PK.ok() ? `<button class="${list.length ? 'ghost' : 'btn'}" data-act="addpasskey">Add a passkey</button>` : `<p class="sub">To add one, open Ledger at its web address with HTTPS, such as https://ledger.example.com. Passkeys don't work at an IP address.</p>`}</section>`;
+}
+function addPasskeySheet() {
+  sheet(PK.apple() ? 'Turn on Face ID or Touch ID' : 'Add a passkey', `<p>${PK.apple() ? "Ledger will save a passkey in your iCloud Keychain, so your other Apple devices can use it too." : "Your device or password manager will save a passkey for Ledger."} You can still sign in with your password.</p>${cur}`, {
+    label: 'Continue', done: 'Passkey added',
+    save: async fd => {
+      const {options: o} = await api('POST', 'passkeys/new', {current: fd.get('current')});
+      if (S.user.encrypted && (await PublicKeyCredential.getClientCapabilities?.().catch(() => null))?.['extension:prf'] === false)
+        throw Error("This browser can't use a passkey to unlock encrypted data. On an iPhone or iPad, that needs iOS 18 or later.");
+      let cred;
+      try {
+        cred = await navigator.credentials.create({publicKey: {...o, challenge: PK.buf(o.challenge), user: {...o.user, id: PK.buf(o.user.id)},
+          excludeCredentials: o.excludeCredentials.map(x => ({...x, id: PK.buf(x.id)})), extensions: {credProps: true, ...PK.prf(o)}}});
+      } catch (e) { throw Error(e.name === 'InvalidStateError' ? 'This device already has a passkey for your account.' : PK.quiet(e) ? 'Cancelled.' : e.message); }
+      const made = cred.getClientExtensionResults().prf;
+      let secret = made?.results?.first;
+      if (!secret && made?.enabled) {  // some devices only give the unlocking secret when the passkey is used, so use it once now
+        try {
+          const g = await navigator.credentials.get({publicKey: {challenge: crypto.getRandomValues(new Uint8Array(32)), rpId: o.rp.id, userVerification: 'required',
+            allowCredentials: [{type: 'public-key', id: cred.rawId}], extensions: PK.prf(o)}});
+          secret = g.getClientExtensionResults().prf?.results?.first;
+        } catch (e) { if (!PK.quiet(e)) throw e; }
+      }
+      try {
+        passkeyList = (await api('POST', 'passkeys', {attestation: PK.b64(cred.response.attestationObject), client: PK.b64(cred.response.clientDataJSON), prf: secret && PK.b64(secret)})).passkeys;
+      } catch (e) {  // not kept: tell the device's password manager to forget it, where it can
+        PublicKeyCredential.signalUnknownCredential?.({rpId: o.rp.id, credentialId: PK.b64(cred.rawId)}).catch(() => {});
+        throw e;
+      }
+    }});
+}
+function removePasskeySheet(id) {
+  const p = (passkeyList || []).find(x => x.id === id);
+  if (!p) return;
+  sheet('Remove this passkey?', `<p><b>${esc(p.name)}</b> won't be able to sign in to Ledger any more. To stop your device offering it, also delete it from your passwords (on an iPhone: Settings, Passwords).</p>`, {
+    label: 'Remove', done: 'Passkey removed', save: async () => { passkeyList = (await api('DELETE', 'passkeys/' + id)).passkeys; }});
+}
+const loadPasskeys = () => api('GET', 'passkeys').then(r => { passkeyList = r.passkeys; if (tab === 'settings' && setTab === 'general') render(); }, () => {});
 function twoFactorCard() {
   const on = S.user.totp_on;
   return `<section class="card pad"><div><h2>Two-factor sign-in</h2><p class="sub">Ask for a code from an authenticator app, as well as your password.${S.require_2fa ? ' Required by your administrator.' : ''}</p></div>
@@ -201,7 +266,7 @@ function authView(mode, invite) {
   const enc = `<label class="check"><input type="checkbox" name="encrypt"><span>Encrypt my data<span class="sub hint">If off, anyone with the database file can read your data, and the administrator can reset your password. If on, you'll get a recovery code, and without it a forgotten password can't be reset.</span></span></label>`;
   const tls = S.first_run ? `<label class="check"><input type="checkbox" name="require_https" ${S.https && location.hash === '#https' ? 'checked' : ''}><span>Require HTTPS<span class="sub hint">Uses Ledger's own certificate. Leave off if a reverse proxy handles HTTPS.${S.https ? '' : ' Ticking this reopens the page over HTTPS first.'}</span></span></label>` : '';
   const V = {
-    login: ['Sign in', '', F.user + F.pass() + F.go('Sign in') + '<button type="button" class="link" data-m="recover">Forgot your password?</button>'],
+    login: ['Sign in', '', F.user + F.pass() + F.go('Sign in') + (PK.ok() ? `<button type="button" class="ghost" id="pksignin">Sign in with ${PK.how()}</button>` : '') + '<button type="button" class="link" data-m="recover">Forgot your password?</button>'],
     register: [S.first_run ? 'Welcome to Ledger' : 'Create your account',
       S.first_run ? 'Create the first account. It will be the administrator and can invite others.' : "You've been invited. Your budget is private to you.",
       F.name + F.user.replace('Username', 'Username, for signing in') + F.pass(1) + F.again + '<p class="sub">At least 10 characters. A few unrelated words works well.</p>' + enc + tls + F.go('Create account') + (S.first_run ? '' : '<button type="button" class="link" data-m="login">Sign in instead</button>')],
@@ -210,6 +275,7 @@ function authView(mode, invite) {
   }[mode];
   panel(`<div><h1>${V[0]}</h1>${V[1] ? `<p class="lead">${V[1]}</p>` : ''}</div><form>${V[2]}</form>`);
   $$('[data-m]').forEach(b => b.onclick = () => authView(b.dataset.m));
+  if ($('#pksignin')) $('#pksignin').onclick = () => passkeySignIn($('form'));
   const tb = $('[name=require_https]');
   if (tb) tb.onchange = () => { if (tb.checked && !S.https) location.href = httpsUrl('#https'); };
   wire($('form'), async fd => {
@@ -1016,6 +1082,7 @@ function setGeneral() {
       <button class="ghost" data-act="encryption">Turn ${S.user.encrypted ? 'off' : 'on'} encryption</button><button class="ghost" data-act="password">Change password</button>${S.user.encrypted ? '<button class="ghost" data-act="recovery">New recovery code</button>' : ''}<button class="ghost" data-act="signout">Sign out</button></section>
   </div><div class="stack">
     ${twoFactorCard()}
+    ${passkeysCard()}
     ${pushCard()}
     <section class="card pad"><h2>Appearance</h2><div class="seg" role="radiogroup" aria-label="Theme">${['light', 'dark', 'system'].map(t => `<label><input type="radio" name="theme" value="${t}" ${t === th ? 'checked' : ''}><span>${t[0].toUpperCase() + t.slice(1)}</span></label>`).join('')}</div></section>
     <section class="card pad"><div class="setrow"><div><h2>Recently deleted</h2><p class="sub">${trash ? (trashCount() ? `${trashCount()} item${trashCount() === 1 ? '' : 's'} you can restore` : 'Nothing to restore') : ''}</p></div><button class="ghost" data-act="trash" ${trashCount() ? '' : 'disabled'}>View</button></div></section>
@@ -1261,7 +1328,7 @@ function httpsSheet() {
 }
 function encryptionSheet() {
   const on = S.user.encrypted;
-  sheet(`Turn ${on ? 'off' : 'on'} encryption?`, `<p>${on ? 'Anyone who gets the database file or a backup will be able to read your budgets, including any you share. The administrator will be able to reset your password.' : "You'll get a recovery code. If you lose it and your password, your data can't be recovered. Backups made while encryption was off stay readable until they expire."}</p>${cur}`, {
+  sheet(`Turn ${on ? 'off' : 'on'} encryption?`, `<p>${on ? 'Anyone who gets the database file or a backup will be able to read your budgets, including any you share. The administrator will be able to reset your password.' : "You'll get a recovery code. If you lose it and your password, your data can't be recovered. Backups made while encryption was off stay readable until they expire."}</p>${!on && passkeyList?.some(p => !p.unlocks) ? `<p class="warn">⚠ Passkeys made on devices that can't unlock encrypted data will be removed. You can add them again on a newer device.</p>` : ''}${cur}`, {
     label: `Turn ${on ? 'off' : 'on'}`,
     save: async fd => {
       const r = await api('PUT', 'encryption', {encrypted: !on, current: fd.get('current')});
@@ -1287,6 +1354,7 @@ function opened() {
   if (tab === 'trends') loadStats();
   if (tab !== 'settings') return;
   loadTrash();
+  if (setTab === 'general') loadPasskeys();
   if (S.user.is_admin && setTab === 'admin') {
     loadPeople();
     api('GET', 'backup').then(b => { S.backup = b; if (tab === 'settings') render(); }, () => {});
@@ -1310,11 +1378,12 @@ $('#app').addEventListener('click', async e => {
   else if (D.manage) manageShared(D.manage);
   else if (D.reset) resetPerson(D.reset);
   else if (D.off2fa) remove2faSheet(D.off2fa);
+  else if (D.passkey) removePasskeySheet(D.passkey);
   else if (D.person) removePerson(D.person);
   else if (D.invite) { try { await api('DELETE', 'invites/' + D.invite); loadPeople(); } catch (x) { toast(x.message); } }
   else if (D.act) ({add: () => data && txSheet(), scan: () => scanSheet(), memory: memorySheet, scanning: scanningSheet, newaccount: () => accountSheet(), on2fa: () => setup2fa(false), off2fa: off2faSheet, backupcodes: backupCodesSheet, require2fa: require2faSheet, pushon: pushOn, pushtest: pushTest, pushoff: async () => { await pushOff(); toast('Notifications are off'); render(); }, newrule: () => txSheet(null, null, 'monthly'), trash: () => trash && trashSheet(),
     filters: () => { filtersOpen = !filtersOpen; $('.filters').hidden = !filtersOpen; b.setAttribute('aria-expanded', filtersOpen); },
-    clearfilters: () => { F = {...NOFILTER}; render(); }, newcat: () => catSheet(), retry: load, signout: signOut, password: passwordSheet, backup: backupNow, name: nameSheet, recovery: recoverySheet, invite, newshared: newShared, join: joinShared, https: httpsSheet, encryption: encryptionSheet, update: updateSheet, checkupdates: () => askUpdates('check'), channel: channelSheet,
+    clearfilters: () => { F = {...NOFILTER}; render(); }, newcat: () => catSheet(), retry: load, signout: signOut, password: passwordSheet, backup: backupNow, name: nameSheet, recovery: recoverySheet, invite, newshared: newShared, join: joinShared, https: httpsSheet, encryption: encryptionSheet, addpasskey: addPasskeySheet, update: updateSheet, checkupdates: () => askUpdates('check'), channel: channelSheet,
     theme: () => { setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'); render(); }})[D.act]?.();
 });
 $('#app').addEventListener('change', e => {

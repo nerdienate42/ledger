@@ -53,7 +53,7 @@ class Client:
 
     def raw(self, method, path, body=None, headers=None):
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=20)
-        h = {"X-Ledger": "1", "Cookie": self.cookie, **({"X-Forwarded-Proto": "https"} if self.https else {}), **(headers or {})}
+        h = {"X-Ledger": "1", "Cookie": self.cookie, **({"X-Forwarded-Proto": "https"} if self.https else {}), **self.headers, **(headers or {})}
         c.request(method, path, body, h)
         r = c.getresponse()
         data = r.read()

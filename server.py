@@ -34,6 +34,7 @@ from urllib.parse import parse_qsl
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+import passkeys
 import push
 import receipts
 import twofactor
@@ -48,7 +49,7 @@ PROXY_IP = os.environ.get("LEDGER_PROXY_IP", "")  # an outer reverse proxy, if a
 BIND = os.environ.get("LEDGER_BIND", "127.0.0.1")  # 0.0.0.0 when another machine's proxy connects directly
 UPDATES = Path(os.environ.get("LEDGER_UPDATES") or Path(DB).resolve().parent / "update.json")  # written by the `ledger` command
 HOSTS |= {h for h in re.split(r"[ ,]+", os.environ.get("LEDGER_DOMAIN", "").lower()) if h}
-VERSION, BUILD = "0.4.0", 28  # VERSION: the release being worked towards; BUILD: up by one for every build handed over
+VERSION, BUILD = "0.4.0", 29  # VERSION: the release being worked towards; BUILD: up by one for every build handed over
 SESSION_DAYS = 30  # at most, however often it's used
 IDLE_DAYS = 14  # a device unused this long signs in again
 TRUST_DAYS = 30  # "don't ask for a code on this device"
@@ -173,8 +174,15 @@ def m10(c):
     c.execute("CREATE TABLE throttle(key BLOB PRIMARY KEY, fails INTEGER NOT NULL, last INTEGER NOT NULL)")
 
 
+def m11(c):
+    # Passkeys. key is the public key; wrapped is the account's data key sealed with what the passkey gives
+    # back (PRF), so it can unlock an encrypted account. Without PRF, it can only sign in to an unencrypted one.
+    c.execute("""CREATE TABLE passkeys(id BLOB PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                 key BLOB NOT NULL, count INTEGER NOT NULL, wrapped BLOB, name TEXT NOT NULL, created INTEGER NOT NULL, used INTEGER)""")
+
+
 # Append new migrations; never edit one that has been deployed.
-MIGRATIONS = [m1, m2, m3, m4, m5, m6, m7, m8, m9, m10]
+MIGRATIONS = [m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11]
 
 
 def init_db():
@@ -668,6 +676,154 @@ def login_code(h, c, b):
     return {"ok": True}
 
 
+# ---------- passkeys ----------
+CHALLENGES, CHALLENGE_LOCK = {}, threading.Lock()  # challenge -> what it's for, until it's used or expires
+
+
+def passkey_site(h):
+    """(site, origin) for this request. Passkeys belong to a name, never an IP address, and need HTTPS or localhost."""
+    host = h.headers.get("Host", "").strip().lower()
+    name = re.sub(r":\d+$", "", host).strip("[]")
+    try:
+        ipaddress.ip_address(name)
+        is_ip = True
+    except ValueError:
+        is_ip = False
+    if is_ip or not name:
+        raise Bad("Passkeys need Ledger's web address, such as ledger.example.com, not an IP address.")
+    if not h.https() and name != "localhost":
+        raise Bad("Passkeys need a secure connection (HTTPS).")
+    return name, ("https://" if h.https() else "http://") + host
+
+
+def new_challenge(what):
+    raw = passkeys.b64u(os.urandom(32))
+    with CHALLENGE_LOCK:
+        now = time.time()
+        for k in [k for k, v in CHALLENGES.items() if v["until"] < now]:
+            CHALLENGES.pop(k)
+        if len(CHALLENGES) > 1000:
+            raise Bad("Too many sign-ins at once. Try again in a minute.", 429)
+        CHALLENGES[raw] = {**what, "until": now + 300}
+    return raw
+
+
+def take_challenge(client_json, kind, **match):
+    """The challenge the browser signed, used once."""
+    try:
+        got = json.loads(client_json).get("challenge")
+    except (ValueError, AttributeError):
+        got = None
+    with CHALLENGE_LOCK:
+        x = CHALLENGES.pop(got, None) if isinstance(got, str) else None
+    if not x or x["until"] < time.time() or x["kind"] != kind or any(x.get(k) != v for k, v in match.items()):
+        raise Bad("That took too long, or was already used. Try again.", 410)
+    return got, x
+
+
+def prf_key(b):
+    raw = passkeys.unb64u(b["prf"]) if isinstance(b.get("prf"), str) else None
+    return hashlib.sha256(b"Ledger passkey key" + raw).digest() if raw and len(raw) == 32 else None
+
+
+def passkey_list(c, uid):
+    return [{"id": passkeys.b64u(r["id"]), "name": r["name"], "created": r["created"], "used": r["used"], "unlocks": r["wrapped"] is not None}
+            for r in c.execute("SELECT * FROM passkeys WHERE user_id=? ORDER BY created", (uid,))]
+
+
+def route_passkeys(h, c, u, method, path, b):
+    uid = u["id"]
+    if (method, path) == ("GET", "/api/passkeys"):
+        return {"passkeys": passkey_list(c, uid)}
+    if (method, path) == ("POST", "/api/passkeys/new"):
+        recheck(h, c, u, secret(b, "current"))
+        site, origin = passkey_site(h)
+        have = [passkeys.b64u(r[0]) for r in c.execute("SELECT id FROM passkeys WHERE user_id=?", (uid,))]
+        if len(have) >= 20:
+            raise Bad("That's the most passkeys an account can have. Remove one first.")
+        return {"options": {
+            "challenge": new_challenge({"kind": "create", "uid": uid, "site": site, "origin": origin}),
+            "rp": {"id": site, "name": "Ledger"},
+            "user": {"id": passkeys.b64u(uid.encode()), "name": u["username"], "displayName": u["name"]},
+            "pubKeyCredParams": [{"type": "public-key", "alg": a} for a in passkeys.ALGORITHMS],
+            "authenticatorSelection": {"residentKey": "required", "requireResidentKey": True, "userVerification": "required"},
+            "attestation": "none", "timeout": 120000,
+            "excludeCredentials": [{"type": "public-key", "id": x} for x in have],
+            "extensions": {"credProps": True, "prf": {"eval": {"first": passkeys.b64u(passkeys.PRF_INPUT)}}}}}
+    if (method, path) == ("POST", "/api/passkeys"):
+        if not isinstance(b.get("attestation"), str) or not isinstance(b.get("client"), str):
+            raise Bad("Invalid request.")
+        client = passkeys.unb64u(b["client"])
+        _, x = take_challenge(client, "create", uid=uid)
+        try:
+            got = passkeys.check_created(passkeys.unb64u(b["attestation"], 16384), client, json.loads(client)["challenge"], x["origin"], x["site"])
+        except (passkeys.Invalid, ValueError, KeyError):
+            raise Bad("That passkey couldn't be added. Try again.")
+        key = prf_key(b)
+        if u["encrypted"] and not key:
+            raise Bad("This device can't use a passkey to unlock encrypted data. On an iPhone or iPad, that needs iOS 18 or later; "
+                      "elsewhere, try Safari, Chrome or a password manager such as iCloud Keychain.")
+        name = got["provider"] or device_name(self_agent(h))
+        with writing(c):
+            if c.execute("SELECT 1 FROM passkeys WHERE id=?", (got["id"],)).fetchone():
+                raise Bad("That passkey is already added.")
+            c.execute("INSERT INTO passkeys(id,user_id,key,count,wrapped,name,created) VALUES(?,?,?,?,?,?,?)",
+                      (got["id"], uid, got["key"], got["count"], key and seal(key, u["dek"], f"passkey:{uid}:{passkeys.b64u(got['id'])}"), name, int(time.time())))
+        if u["settings"].get("signin_alerts", True):
+            alert(uid, "A passkey was added to Ledger", f"{name} can now sign in to your account, added on {device_name(self_agent(h))}.")
+        return {"passkeys": passkey_list(c, uid)}
+    m = re.fullmatch(r"/api/passkeys/([A-Za-z0-9_-]{16,1400})", path)
+    if m and method == "DELETE":
+        with writing(c):
+            if not c.execute("DELETE FROM passkeys WHERE id=? AND user_id=?", (passkeys.unb64u(m[1]), uid)).rowcount:
+                raise Bad("Not found.", 404)
+        return {"passkeys": passkey_list(c, uid)}
+    raise Bad("Not found.", 404)
+
+
+def passkey_start(h):
+    site, origin = passkey_site(h)
+    return {"options": {"challenge": new_challenge({"kind": "get", "site": site, "origin": origin}), "rpId": site,
+                        "userVerification": "required", "timeout": 120000, "allowCredentials": [],
+                        "extensions": {"prf": {"eval": {"first": passkeys.b64u(passkeys.PRF_INPUT)}}}}}
+
+
+def passkey_signin(h, c, b):
+    keys = limit_keys(h.ip(), "passkey")
+    LIMIT.attempt(*keys)
+    if not all(isinstance(b.get(k), str) for k in ("id", "authenticator", "client", "signature")):
+        raise Bad("Invalid request.")
+    client = passkeys.unb64u(b["client"])
+    challenge, x = take_challenge(client, "get")
+    r = c.execute("SELECT p.*, u.username, u.open_key FROM passkeys p JOIN users u ON u.id=p.user_id WHERE p.id=?", (passkeys.unb64u(b["id"]),)).fetchone()
+    if not r:
+        raise Bad("This passkey isn't on this Ledger any more. Sign in with your password, then add it again.", 403)
+    try:
+        count = passkeys.check_used(r["key"], passkeys.unb64u(b["authenticator"]), client, passkeys.unb64u(b["signature"]), challenge, x["origin"], x["site"])
+    except passkeys.Invalid:
+        raise Bad("That passkey couldn't be checked. Try again.", 403)
+    if count and r["count"] and count <= r["count"]:  # a copied security key; synced passkeys always say 0
+        raise Bad("That passkey looks like a copy, so it can't be used. Sign in with your password.", 403)
+    key, dek = prf_key(b), None
+    if key and r["wrapped"]:
+        try:
+            dek = unseal(key, r["wrapped"], f"passkey:{r['user_id']}:{b['id']}")
+        except InvalidTag:
+            dek = None
+    dek = dek or r["open_key"]
+    if not dek:
+        raise Bad("This passkey can't unlock your encrypted data on this device. Sign in with your password.", 403)
+    account_check(c, r["username"])
+    LIMIT.clear(*keys)
+    with writing(c):
+        c.execute("UPDATE passkeys SET count=?,used=? WHERE id=?", (count, int(time.time()), r["id"]))
+        if key and not r["wrapped"] and r["open_key"]:  # learned to unlock, for if encryption is turned on later
+            c.execute("UPDATE passkeys SET wrapped=? WHERE id=?", (seal(key, dek, f"passkey:{r['user_id']}:{b['id']}"), r["id"]))
+        h.set_token = start_session(h, c, r["user_id"], dek)
+        check_device(h, c, r["user_id"], dek)
+    return {"ok": True}
+
+
 def require_2fa(c):
     r = c.execute("SELECT value FROM config WHERE key='require_2fa'").fetchone()
     return bool(r and r["value"] == "1")
@@ -804,6 +960,7 @@ def set_encryption(h, c, u, b):
     rsalt, rwrapped = wrap(norm_recovery(code), u["id"], "recovery", dek)
     with writing(c):
         c.execute("UPDATE users SET open_key=NULL,rsalt=?,rwrapped=? WHERE id=?", (rsalt, rwrapped, u["id"]))
+        c.execute("DELETE FROM passkeys WHERE user_id=? AND wrapped IS NULL", (u["id"],))  # they couldn't unlock the data
     c.execute("PRAGMA wal_checkpoint(TRUNCATE)")  # don't leave the key in the write-ahead log
     return {"recovery": code}
 
@@ -1929,6 +2086,13 @@ def route(h, c, method, path, q, b):
         return login_code(h, c, b)
     if key == ("POST", "/api/recover"):
         return recover(h, c, b)
+    if key == ("POST", "/api/passkeys/signin/start"):
+        return passkey_start(h)
+    if key == ("POST", "/api/passkeys/signin"):
+        try:
+            return passkey_signin(h, c, b)
+        except passkeys.Invalid:
+            raise Bad("Invalid request.")
 
     u = session_user(h, c)
     if key == ("GET", "/api/state"):
@@ -1948,6 +2112,11 @@ def route(h, c, method, path, q, b):
         raise Bad("Set up two-factor sign-in first.", 428)
     if path.startswith("/api/2fa/"):
         return route_2fa(h, c, u, method, path, b)
+    if path == "/api/passkeys" or path.startswith("/api/passkeys/"):
+        try:
+            return route_passkeys(h, c, u, method, path, b)
+        except passkeys.Invalid:
+            raise Bad("Invalid request.")
 
     if key == ("POST", "/api/logout"):
         with writing(c):

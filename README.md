@@ -49,6 +49,14 @@ A sign-in lasts 30 days at most, and ends sooner if the device isn't used for 14
 ## Two-factor sign-in
 Optional per person (Settings > General), or required for everyone (Settings > Admin). The secret and backup codes are sealed with the account's data key. A recovery code also turns it off; the administrator can turn it off for someone, but still can't sign in as them. After 10 failed sign-ins in a day, an account makes each further try wait, doubling from a minute up to an hour, wherever it comes from. The QR code is drawn by qrcode-generator 1.4.4 (MIT).
 
+## Passkeys (Face ID and Touch ID)
+Optional per person, in Settings > General. A passkey signs in without the password: Face ID, Touch ID, Windows Hello, an Android screen lock or a security key confirms it's you, so it counts as two factors and no authenticator code is asked for. They're saved in the device's password manager (iCloud Keychain on Apple devices), so they reach a person's other devices too.
+
+- Passkeys belong to a web address, so Ledger must be opened at its domain name with HTTPS, such as https://ledger.example.com. They don't work at an IP address, and one made at one address doesn't work at another.
+- For accounts with encryption on, the passkey also unlocks the data, using the WebAuthn PRF extension: the passkey gives Ledger a secret, which seals a copy of the account's data key. That needs iOS or iPadOS 18, a current Mac, or a recent Chrome or password manager; elsewhere Ledger says it can't, and the password still works. Turning encryption on removes passkeys that can't unlock.
+- Only the public key is stored, and the sealed data key for encrypted accounts. No attestation is checked, so any passkey provider works.
+- Adding one needs the current password, and sends a security alert. Removing one in Ledger doesn't delete it from the device's passwords.
+
 ## Notifications
 Optional, per device, in Settings > General. They use Web Push, so the page must be HTTPS with a certificate the device trusts (your own domain, or Ledger's certificate installed on the device), and this server needs to reach the internet. On iPhones and iPads, Ledger must be added to the home screen. Messages are encrypted for the device; Apple, Google, Mozilla or Microsoft carry them without being able to read them, but can see that a message was sent and from which internet address.
 
