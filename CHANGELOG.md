@@ -2,7 +2,11 @@
 
 Newest first. Every build is a git tag; "released" means it went to production.
 
-## v0.4.0 (build 35, in development)
+## v0.4.0 (build 36, in development)
+- Income now shows what's left over: the Overview's Income card says how much was saved this month (or how much more was spent than came in), and Stats can chart Saved (income − spending) by month, with months below zero in red.
+- Optional: the spending budget can be this month's income instead of a fixed amount (Budget page). It grows as income is recorded; the fixed amount is kept for switching back. Off by default.
+
+## v0.4.0 (build 35)
 - A receipt split across categories is one row in Activity and Recent, with its full total and its categories ("Groceries + Home"). Budgets still count each category's share. Filtered to a category, it shows that share, and what the whole receipt came to. Search counts it once.
 
 ## v0.4.0 (build 34)

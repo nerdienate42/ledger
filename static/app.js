@@ -467,9 +467,13 @@ const ofLimit = (s, l) => `<span class="amt">${money(s)}${l ? `<span class="sub"
 function overview() {
   const cats = tree(), ex = data.transactions.filter(t => t.kind === 'expense');
   const income = sum(data.transactions.filter(t => t.kind === 'income')), spent = sum(ex);
-  const budget = data.settings.budget_cents || assigned(), left = budget - spent;
-  const hero = budget
-    ? `<span class="sub">${left < 0 ? '⚠ Over budget by' : 'Left to spend'}</span><strong>${money(Math.abs(left))}</strong><div>${meter(spent, budget)}<p class="sub" style="margin-top:8px">${money(spent)} of ${money(budget)} spent</p></div>`
+  const fromIncome = !!data.settings.from_income;  // the budget is whatever income has come in this month
+  const budget = fromIncome ? income : data.settings.budget_cents || assigned(), left = budget - spent;
+  const saved = income ? `<span class="sub">${income >= spent ? `${money(income - spent)} saved` : `${money(spent - income)} more than came in`}</span>` : '';
+  const hero = fromIncome && !income
+    ? `<span class="sub">Spent this month</span><strong>${money(spent)}</strong><p class="sub">Your budget is this month's income, and none is recorded yet.</p>`
+    : budget
+    ? `<span class="sub">${left < 0 ? '⚠ Over budget by' : 'Left to spend'}</span><strong>${money(Math.abs(left))}</strong><div>${meter(spent, budget)}<p class="sub" style="margin-top:8px">${money(spent)} of ${money(budget)}${fromIncome ? ' income' : ''} spent</p></div>`
     : `<span class="sub">Spent this month</span><strong>${money(spent)}</strong><button class="link" data-tab="budget">Set a spending budget</button>`;
   const rows = cats.map(c => {
     const l = c.limit - c.spent, state = c.archived ? 'Removed category' : !c.limit ? 'No budget set' : l < 0 ? `⚠ ${money(-l)} over` : `${money(l)} left`;
@@ -478,7 +482,7 @@ function overview() {
   }).join('');
   const recent = purchases(data.transactions).slice(0, 7);
   const warn = (backupBad(S.backup) ? '<div class="card pad notice"><span>⚠ Backups aren\'t working.</span><button class="link" data-tab="settings" data-set="admin">See details</button></div>' : '') + (S.updates?.available && !updBusy(S.updates) ? `<div class="card pad notice info"><span>Ledger ${esc(S.updates.latest)} is available.</span><button class="link" data-tab="settings" data-set="admin">Update</button></div>` : '');
-  return `${warn}${receiptCard()}<section class="stats"><div class="card hero">${hero}</div><div class="card"><span class="sub">Income</span><strong>${money(income)}</strong></div><div class="card"><span class="sub">Spent</span><strong>${money(spent)}</strong></div></section>
+  return `${warn}${receiptCard()}<section class="stats"><div class="card hero">${hero}</div><div class="card"><span class="sub">Income</span><strong>${money(income)}</strong>${saved}</div><div class="card"><span class="sub">Spent</span><strong>${money(spent)}</strong></div></section>
   <div class="cols"><section class="card list"><div class="chead"><h2>Categories</h2><button class="link" data-tab="budget">Edit</button></div>${rows || '<div class="empty"><p>No categories yet.</p><button class="ghost" data-tab="budget">Add categories</button></div>'}</section>
   <div class="stack"><section class="card list"><div class="chead"><h2>Recent</h2>${recent.length ? '<button class="link" data-tab="activity">View all</button>' : ''}</div>${recent.map(t => txRow(t, true)).join('') || '<div class="empty"><p>No transactions this month.</p><button class="ghost" data-act="add">Add one</button></div>'}</section>${upcoming()}</div></div>`;
 }
@@ -669,21 +673,21 @@ function trendView() {
   if (!trend) return '<p class="empty">Loading…</p>';
   const all = t => Object.values(t.by).reduce((a, b) => a + b, 0);
   const inCat = id => { const ids = [id, ...data.categories.filter(c => c.parent === id).map(c => c.id)]; return t => ids.reduce((a, i) => a + (t.by[i] || 0), 0); };
-  const val = trendCat === '' ? all : trendCat === 'income' ? t => t.income : inCat(trendCat);
+  const val = trendCat === '' ? all : trendCat === 'income' ? t => t.income : trendCat === 'saved' ? t => t.income - all(t) : inCat(trendCat);
   const firstIdx = trend.findIndex(t => t.income || all(t));
   if (firstIdx < 0) return '<div class="card empty"><p>Trends appear once you have some transactions.</p><button class="ghost" data-act="add">Add one</button></div>';
   // Averages use complete months only, from the first month with any activity.
   const done = trend.slice(firstIdx, -1), avg = f => done.length ? Math.round(done.reduce((a, t) => a + f(t), 0) / done.length) : null;
-  const vals = trend.map(val), max = Math.max(...vals, 1), now = vals.at(-1), top = done.length ? done.reduce((a, t) => val(t) > val(a) ? t : a) : null;
+  const vals = trend.map(val), max = Math.max(...vals.map(Math.abs), 1), now = vals.at(-1), top = done.length ? done.reduce((a, t) => val(t) > val(a) ? t : a) : null;
   const tops = data.categories.filter(c => !c.parent).map(c => ({...c, f: inCat(c.id)})).map(c => ({...c, total: trend.reduce((a, t) => a + c.f(t), 0)})).filter(c => c.total).sort((a, b) => b.total - a.total);
-  const name = trendCat === '' ? 'Spending' : trendCat === 'income' ? 'Income' : data.categories.find(c => c.id === trendCat)?.name ?? '';
+  const name = trendCat === '' ? 'Spending' : trendCat === 'income' ? 'Income' : trendCat === 'saved' ? 'Saved' : data.categories.find(c => c.id === trendCat)?.name ?? '';
   const bars = trend.map((t, i) => {
     const cur = i === trend.length - 1, label = `${mName(t.m, true)}${cur ? ' so far' : ''}: ${money(vals[i])}`;
-    return `<button class="bar ${cur ? 'cur' : ''}" data-bar="${i}" aria-label="${esc(label)}"><span class="tip">${esc(label)}</span><i style="height:${vals[i] ? Math.max(1.5, vals[i] / max * 100) : 0}%"></i><em>${mName(t.m)}</em></button>`;
+    return `<button class="bar ${cur ? 'cur' : ''}" data-bar="${i}" aria-label="${esc(label)}"><span class="tip">${esc(label)}</span><i class="${vals[i] < 0 ? 'neg' : ''}" style="height:${vals[i] ? Math.max(1.5, Math.abs(vals[i]) / max * 100) : 0}%"></i><em>${mName(t.m)}</em></button>`;
   }).join('');
   const spark = f => { const v = trend.map(f), m = Math.max(...v, 1); return `<span class="spark" aria-hidden="true">${v.map((x, i) => `<i class="${i === v.length - 1 ? 'cur' : ''}" style="height:${x ? Math.max(6, x / m * 100) : 0}%"></i>`).join('')}</span>`; };
   const a = avg(val);
-  return `<div class="trendbar"><select name="trendcat" aria-label="Show"><option value="">All spending</option><option value="income" ${trendCat === 'income' ? 'selected' : ''}>Income</option>${catOptions(trendCat, () => true)}</select>
+  return `<div class="trendbar"><select name="trendcat" aria-label="Show"><option value="">All spending</option><option value="income" ${trendCat === 'income' ? 'selected' : ''}>Income</option><option value="saved" ${trendCat === 'saved' ? 'selected' : ''}>Saved (income − spending)</option>${catOptions(trendCat, () => true)}</select>
       <div class="seg" role="radiogroup" aria-label="Period">${[6, 12, 24].map(n => `<label><input type="radio" name="trendn" value="${n}" ${n === trendN ? 'checked' : ''}><span>${n} mo</span></label>`).join('')}</div></div>
     <section class="stats tri"><div class="card"><span class="sub">Monthly average</span><strong>${a === null ? '–' : money(Math.round(a / 100) * 100)}</strong></div><div class="card"><span class="sub">Highest month</span><strong>${top && val(top) ? money(val(top)) : '–'}</strong><span class="sub">${top && val(top) ? mName(top.m, true) : ''}</span></div><div class="card"><span class="sub">This month so far</span><strong>${money(now)}</strong></div></section>
     <section class="card pad"><div class="line"><h2>${esc(name)} by month</h2><span class="sub">up to ${money(max === 1 ? 0 : max)}</span></div><div class="chart" data-n="${trend.length}">${bars}</div>
@@ -1099,12 +1103,15 @@ async function backupNow() {
 const monthWord = n => { const d = new Date(); return new Date(d.getFullYear(), d.getMonth() + n, 1).toLocaleDateString('en-US', {month: 'long'}); };
 const whenField = () => `<label>Applies<select name="when"><option value="now">From ${monthWord(0)} on</option><option value="next">From ${monthWord(1)} on</option><option value="all">All months, including past ones</option></select></label>`;
 function budget() {
-  const b = data.settings.budget_now, a = assignedNow(), live = data.categories.filter(c => !c.archived);
+  const fromIncome = !!data.settings.from_income, income = sum(data.transactions.filter(t => t.kind === 'income'));
+  const b = fromIncome ? income : data.settings.budget_now, a = assignedNow(), live = data.categories.filter(c => !c.archived);
   const catRow = (c, kid) => `<div class="setcat ${kid ? 'kid' : ''}"><button class="row" data-cat="${c.id}">${kid ? "" : `<span class="ico">${esc(c.icon || "•")}</span>`}<span class="grow"><span class="line"><span class="name">${esc(c.name)}</span><span class="amt sub">${c.limit_now ? money(c.limit_now) : 'No budget'}${c.limit_next !== c.limit_now ? ` → ${c.limit_next ? money(c.limit_next) : 'none'}` : ''}</span></span></span></button>${kid ? '' : `<button class="mini" data-sub="${c.id}" aria-label="Add sub-category to ${esc(c.name)}">+ Sub</button>`}</div>`;
   const status = !b ? `${money(a)} assigned to categories` : a > b ? `⚠ Categories add up to ${money(a)}, which is ${money(a - b)} over your budget` : `${money(a)} assigned to categories, ${money(b - a)} unassigned`;
   return `<div class="settings"><div class="stack">
     <section class="card pad"><div><h2>Spending budget${bid ? ': ' + esc(cur_budget().name) : ''}</h2><p class="sub">The most you want to spend each month.${bid ? ' Shared with everyone in this budget.' : ''}</p></div>
-      <form data-form="budget"><div class="inline"><input name="budget" inputmode="decimal" placeholder="$0" autocomplete="off" aria-label="Monthly spending budget" value="${plain(b)}"><button type="submit" class="btn">Save</button></div>${whenField()}${data.settings.budget_next !== b ? `<p class="sub">Changes to ${money(data.settings.budget_next)} next month.</p>` : ''}<p class="err" role="alert"></p></form>
+      <div class="seg" role="radiogroup" aria-label="Budget is"><label><input type="radio" name="budgetmode" value="fixed" ${fromIncome ? '' : 'checked'}><span>A fixed amount</span></label><label><input type="radio" name="budgetmode" value="income" ${fromIncome ? 'checked' : ''}><span>This month's income</span></label></div>
+      ${fromIncome ? `<p class="sub">Each month, you can spend what's come in that month: ${money(income)} so far in ${mName(month, true)}. It grows as you record income, so it starts small until payday.</p>` : ''}
+      <form data-form="budget" ${fromIncome ? 'hidden' : ''}><div class="inline"><input name="budget" inputmode="decimal" placeholder="$0" autocomplete="off" aria-label="Monthly spending budget" value="${plain(b)}"><button type="submit" class="btn">Save</button></div>${whenField()}${data.settings.budget_next !== b ? `<p class="sub">Changes to ${money(data.settings.budget_next)} next month.</p>` : ''}<p class="err" role="alert"></p></form>
       ${b ? meter(a, b).replace(' near', '') : ''}<p class="sub">${status}</p></section>
     <section class="card list"><div class="chead"><h2>Categories</h2><button class="link" data-act="newcat">Add category</button></div>
       ${live.filter(c => !c.parent).map(c => catRow(c) + live.filter(k => k.parent === c.id).map(k => catRow(k, true)).join('')).join('') || '<p class="empty">No categories yet.</p>'}</section>
@@ -1437,6 +1444,7 @@ $('#app').addEventListener('change', e => {
   if (e.target.name === 'signin_alerts') api('PUT', 'alerts', {on: e.target.checked}).then(() => { S.user.settings.signin_alerts = e.target.checked; toast(e.target.checked ? 'Security alerts on' : 'Security alerts off'); }, x => { e.target.checked = !e.target.checked; toast(x.message); });
   if (e.target.matches('.switch')) openBudget(e.target.value);
   if (e.target.name === 'trendcat') { trendCat = e.target.value; render(); }
+  if (e.target.name === 'budgetmode') api('PUT', 'settings', {from_income: e.target.value === 'income'}).then(load, x => toast(x.message));
   if (e.target.dataset.sf) { SF[e.target.dataset.sf] = e.target.value; $$('.sfcustom').forEach(x => x.hidden = SF.period !== 'custom'); loadStats(); }
   if (e.target.name === 'trendn') { trendN = +e.target.value; loadTrends(); }
 });

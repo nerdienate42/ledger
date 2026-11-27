@@ -298,6 +298,18 @@ class History(Base):
     def all(self, u, cat):
         return [self.see(u, m, cat) for m in (self.past, self.this, self.next, self.later)]
 
+    def test_budget_from_income(self):
+        u = self.register("inca")
+        self.status(u("PUT", "settings", {"budget_cents": 2000}), 200)
+        self.assertNotIn("from_income", u.month()[1]["settings"])
+        self.status(u("PUT", "settings", {"from_income": True}), 200)
+        x = u.month()[1]["settings"]
+        self.assertEqual((x["from_income"], x["budget_cents"]), (True, 2000))  # the fixed amount is kept, for switching back
+        for bad in ("yes", 1, None):
+            self.status(u("PUT", "settings", {"from_income": bad}), 400)
+        self.status(u("PUT", "settings", {"from_income": False}), 200)
+        self.assertIs(u.month()[1]["settings"]["from_income"], False)
+
     def test_past_months_keep_their_budget(self):
         u, cat = self.start("una")
         self.assertEqual(self.all(u, cat), [(1000, 400)] * 4)
