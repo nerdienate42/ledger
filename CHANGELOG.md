@@ -2,7 +2,10 @@
 
 Newest first. Every build is a git tag; "released" means it went to production.
 
-## v0.4.0 (build 34, in development)
+## v0.4.0 (build 35, in development)
+- A receipt split across categories is one row in Activity and Recent, with its full total and its categories ("Groceries + Home"). Budgets still count each category's share. Filtered to a category, it shows that share, and what the whole receipt came to. Search counts it once.
+
+## v0.4.0 (build 34)
 - Tapping a saved receipt shows it to read: store, date, account, each item with its category, tax, tips and discounts, any gift card left out, the total and the photo. Edit opens the editor; Delete can be undone.
 
 ## v0.4.0 (build 33)
