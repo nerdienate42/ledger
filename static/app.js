@@ -802,6 +802,12 @@ function reviewReceipt(x, id, b0, photos, del) {
       if (Number.isNaN(extra)) throw Error('Enter tax, tips and discounts as a number, like 3.91 or -2.00.');
       await api(id ? 'PUT' : 'POST', 'receipts/' + (id || 'manual'), {merchant: fd.get('merchant'), date: fd.get('date'), extra_cents: extra, ...(x.credit_cents ? {credit_cents: x.credit_cents, count_credit: fd.get('countcredit') === 'on'} : {}), account_id: fd.get('account') || null, items: items.map(({k, name, amount_cents, category_id}) => ({k, name, amount_cents, category_id}))}, b0);
       if (x.credit_cents) S.user.settings.count_gift_cards = fd.get('countcredit') === 'on';
+      const m = String(fd.get('date')).slice(0, 7);
+      if (m !== month) {  // filed under another month, such as an online order from weeks ago: say where it went
+        $('#sheet').close(); await load();
+        toast(`Saved in ${mName(m, true)}`, () => { month = m; return load(); }, 'Show');
+        return true;
+      }
     }});
   $('#sheet').classList.add('wide');
   const signed = v => { v = String(v ?? '').trim(); const neg = /^[-−]/.test(v), c = toCents(v.replace(/^[-−]/, '')); return neg ? -c : c; };
