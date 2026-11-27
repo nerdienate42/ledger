@@ -2,7 +2,12 @@
 
 Newest first. Every build is a git tag; "released" means it went to production.
 
-## v0.4.0 (build 37, in development)
+## v0.4.0 (build 38, in development)
+- Fixed before release: a locked device could switch app lock off and so unlock itself. Only locking, unlocking and signing out are allowed while locked.
+- The `ledger` command, run as root by updates, now does everything in the data folder as Ledger's own user, so a file link planted there can't reach root's files. ledger-deploy doesn't follow links either.
+- App lock's record of recent activity forgets sessions idle for a day.
+
+## v0.4.0 (build 37)
 - App lock (optional, per device): Face ID, Touch ID or the password every time Ledger opens, or after 1, 5 or 15 minutes away. Enforced by the server, which gives a locked device nothing until it unlocks. Settings > General.
 
 ## v0.4.0 (build 36)

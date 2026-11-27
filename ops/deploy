@@ -36,9 +36,9 @@ old=$(readlink "$B/prod" || true); bak=""
 systemctl stop ledger@prod
 if [ -f $db ]; then
   bak=/var/backups/ledger/$(date +%Y%m%d-%H%M%S)-pre-$tag.db
-  python3 -I -c 'import sqlite3,sys;a=sqlite3.connect(sys.argv[1]);b=sqlite3.connect(sys.argv[2]);a.backup(b);b.close();a.close()' $db "$bak" || { chown ledger-prod:ledger-prod $db*; systemctl start ledger@prod; echo "Backup FAILED; nothing was released"; exit 1; }
+  python3 -I -c 'import sqlite3,sys;a=sqlite3.connect(sys.argv[1]);b=sqlite3.connect(sys.argv[2]);a.backup(b);b.close();a.close()' $db "$bak" || { chown -h ledger-prod:ledger-prod $db*; systemctl start ledger@prod; echo "Backup FAILED; nothing was released"; exit 1; }
   chmod 600 "$bak"
-  chown ledger-prod:ledger-prod $db*
+  chown -h ledger-prod:ledger-prod $db*
 fi
 ln -sfn "$rel" "$B/prod"; systemctl start ledger@prod || true
 for _ in {1..20}; do
@@ -52,7 +52,7 @@ echo "Health check FAILED"
 systemctl stop ledger@prod
 if [ -n "$old" ]; then
   ln -sfn "$old" "$B/prod"
-  if [ -n "$bak" ]; then rm -f $db-wal $db-shm; cp "$bak" $db; chown ledger-prod:ledger-prod $db; fi
+  if [ -n "$bak" ]; then rm -f $db-wal $db-shm; cp --remove-destination "$bak" $db; chown -h ledger-prod:ledger-prod $db; fi
   systemctl start ledger@prod; echo "Rolled back to $(basename "$old")"
 fi
 exit 1

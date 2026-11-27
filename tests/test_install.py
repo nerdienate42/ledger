@@ -218,3 +218,40 @@ class Install(unittest.TestCase):
                                env={**os.environ, "LEDGER_PREFIX": self.prefix, "LEDGER_INSTALL_TEST": "1"})
             self.assertNotEqual(r.returncode, 0, args)
         self.assertFalse(Path(self.prefix).exists())  # refused before changing anything
+
+
+class RootSafety(unittest.TestCase):
+    """As root, `ledger` works in the data folder only as the app's user, so a link planted there can't reach root's files."""
+
+    def setUp(self):
+        if os.geteuid() != 0:
+            self.skipTest("needs root")
+        import pwd
+        self.nobody = pwd.getpwnam("nobody")
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.data = Path(self.tmp, "data")
+        self.data.mkdir()
+        os.chown(self.data, self.nobody.pw_uid, self.nobody.pw_gid)
+        self.m = load_cli()
+        self.m.C.update({"LEDGER_APP": self.tmp, "LEDGER_DB": str(self.data / "ledger.db"), "LEDGER_USER": "nobody", "LEDGER_CHANNEL": "main",
+                         "LEDGER_AUTO_UPDATE": "0", "LEDGER_SYSTEMCTL": "none"})
+
+    def test_runs_as_the_app_user(self):
+        self.assertEqual(self.m.as_user(os.geteuid), self.nobody.pw_uid)
+        with self.assertRaises(RuntimeError):
+            self.m.as_user(lambda: 1 / 0)
+
+    def test_a_planted_link_reaches_nothing(self):
+        victim = Path(self.tmp, "root-only")
+        victim.write_text("root's file\\n")
+        os.chmod(victim, 0o600)
+        (self.data / "update.json.tmp").symlink_to(victim)
+        (self.data / "update.json").symlink_to(victim)
+        os.lchown(self.data / "update.json.tmp", self.nobody.pw_uid, self.nobody.pw_gid)
+        try:
+            self.m.save_state(status="idle")
+        except RuntimeError:
+            pass  # nobody can't read the target: fine either way
+        self.assertEqual(victim.read_text(), "root's file\\n")
+        self.assertEqual(victim.stat().st_uid, 0)

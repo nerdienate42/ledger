@@ -67,7 +67,7 @@ def check_proxy_settings():
         sys.exit("LEDGER_PROXY_ONLY needs LEDGER_PROXY_IP, the proxy's address. For a proxy on this machine, set LEDGER_BIND=127.0.0.1 instead.")
 UPDATES = Path(os.environ.get("LEDGER_UPDATES") or Path(DB).resolve().parent / "update.json")  # written by the `ledger` command
 HOSTS |= {h for h in re.split(r"[ ,]+", os.environ.get("LEDGER_DOMAIN", "").lower()) if h}
-VERSION, BUILD = "0.4.0", 37  # VERSION: the release being worked towards; BUILD: up by one for every build handed over
+VERSION, BUILD = "0.4.0", 38  # VERSION: the release being worked towards; BUILD: up by one for every build handed over
 SESSION_DAYS = 30  # at most, however often it's used
 IDLE_DAYS = 14  # a device unused this long signs in again
 TRUST_DAYS = 30  # "don't ask for a code on this device"
@@ -274,6 +274,10 @@ def empty_expired_trash(c):
 def trash_loop():
     while True:
         time.sleep(3600)
+        with LOCK_GUARD:  # app lock's last-active times: sessions idle for a day are locked anyway
+            for k in [k for k, v in SEEN.items() if v < time.time() - 86400]:
+                SEEN.pop(k)
+                LOCKED.discard(k)
         try:
             with closing(connect()) as c:
                 empty_expired_trash(c)
@@ -2256,7 +2260,8 @@ def route(h, c, method, path, q, b):
                 "first_run": False, "https": h.https(), "https_required": https_required(c),
                 "user": {"locked": True, "name": u["name"], "username": u["username"], "lock_after": u["lock_after"],
                          "passkeys": c.execute("SELECT count(*) FROM passkeys WHERE user_id=?", (u["id"],)).fetchone()[0]}}
-    if locked and path not in ("/api/unlock", "/api/unlock/start", "/api/unlock/passkey", "/api/logout", "/api/lock"):
+    # While locked, only locking, unlocking and signing out. Not changing the lock setting, which would get around it.
+    if locked and key not in (("POST", "/api/unlock"), ("POST", "/api/unlock/start"), ("POST", "/api/unlock/passkey"), ("POST", "/api/logout"), ("POST", "/api/lock")):
         raise Bad("Ledger is locked. Unlock it to carry on.", 423)
     if u and not locked:
         with LOCK_GUARD:
