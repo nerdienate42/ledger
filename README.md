@@ -70,6 +70,7 @@ Ledger backs itself up every day, checks each copy, and keeps 30 days in a `back
 
 ## Security
 - No proxy is bundled, and none is needed: Ledger serves plain HTTP itself. For HTTPS, put a reverse proxy in front (docs/reverse-proxy.md); Ledger only believes forwarded addresses and HTTPS from a proxy on the same machine or at LEDGER_PROXY_IP.
+- LEDGER_PROXY_ONLY=1 makes Ledger answer only its proxy (and its own machine), and LEDGER_PROXY_SECRET has the proxy prove itself with a header too (docs/reverse-proxy.md). Ledger won't start with settings that would lock everyone out.
 - Cookies ignore ports, so two instances at one address see each other's cookies; each only reads its own names (ledger-prod, ledger-dev). A separate domain name per instance keeps them fully apart.
 - Each account has a random AES-256-GCM data key, wrapped by password and recovery code (scrypt) and by session tokens. Amounts, dates, notes, categories, payment accounts, receipts and settings are encrypted; names, usernames and the month of each transaction are not.
 - No one can reset a password without the recovery code.

@@ -48,9 +48,26 @@ HOSTS = set(os.environ.get("LEDGER_HOSTS", "localhost,ledger,ledger.local,ledger
 HTTPS_PORT = os.environ.get("LEDGER_HTTPS_PORT", "443")
 PROXY_IP = os.environ.get("LEDGER_PROXY_IP", "")  # an outer reverse proxy, if any
 BIND = os.environ.get("LEDGER_BIND", "127.0.0.1")  # 0.0.0.0 when another machine's proxy connects directly
+# Only serve the proxy: anyone else reaching Ledger directly, by IP address, gets a page pointing to its web address.
+PROXY_ONLY = os.environ.get("LEDGER_PROXY_ONLY", "") == "1"
+# Optional: the proxy also sends this in X-Ledger-Proxy, so its address alone isn't enough to be believed.
+PROXY_SECRET = os.environ.get("LEDGER_PROXY_SECRET", "")
+
+
+def check_proxy_settings():
+    """Settings that would lock everyone out, or trust no one they meant to, stop Ledger from starting."""
+    if PROXY_IP:
+        try:
+            ipaddress.ip_address(PROXY_IP)
+        except ValueError:
+            sys.exit(f"LEDGER_PROXY_IP should be the proxy's IP address, like 192.168.1.10, not {PROXY_IP!r}.")
+    if PROXY_SECRET and len(PROXY_SECRET) < 16:
+        sys.exit("LEDGER_PROXY_SECRET should be at least 16 characters; a random one: python3 -c 'import secrets; print(secrets.token_urlsafe(24))'")
+    if PROXY_ONLY and not PROXY_IP and BIND not in ("127.0.0.1", "::1", "localhost"):
+        sys.exit("LEDGER_PROXY_ONLY needs LEDGER_PROXY_IP, the proxy's address. For a proxy on this machine, set LEDGER_BIND=127.0.0.1 instead.")
 UPDATES = Path(os.environ.get("LEDGER_UPDATES") or Path(DB).resolve().parent / "update.json")  # written by the `ledger` command
 HOSTS |= {h for h in re.split(r"[ ,]+", os.environ.get("LEDGER_DOMAIN", "").lower()) if h}
-VERSION, BUILD = "0.4.0", 31  # VERSION: the release being worked towards; BUILD: up by one for every build handed over
+VERSION, BUILD = "0.4.0", 32  # VERSION: the release being worked towards; BUILD: up by one for every build handed over
 SESSION_DAYS = 30  # at most, however often it's used
 IDLE_DAYS = 14  # a device unused this long signs in again
 TRUST_DAYS = 30  # "don't ask for a code on this device"
@@ -2458,9 +2475,27 @@ class Handler(BaseHTTPRequestHandler):
 
     def via_proxy(self):
         """Whether the connection is from a proxy we trust to report the visitor: a proxy on this machine, or
-        LEDGER_PROXY_IP when that proxy connects directly. Anyone else could make those headers up."""
+        LEDGER_PROXY_IP when that proxy connects directly (with LEDGER_PROXY_SECRET, if set). Anyone else could
+        make those headers up."""
         peer = self.client_address[0].removeprefix("::ffff:")
-        return peer in ("127.0.0.1", "::1") or (bool(PROXY_IP) and peer == PROXY_IP)
+        if peer in ("127.0.0.1", "::1"):
+            return True
+        if not PROXY_IP or peer != PROXY_IP:
+            return False
+        return not PROXY_SECRET or hmac.compare_digest(self.headers.get("X-Ledger-Proxy", "").encode(), PROXY_SECRET.encode())
+
+    def turned_away(self):
+        """With LEDGER_PROXY_ONLY, a visit that didn't come through the proxy: point it to the web address."""
+        if not PROXY_ONLY or self.via_proxy():
+            return False
+        domain = next((h for h in re.split(r"[ ,]+", os.environ.get("LEDGER_DOMAIN", "")) if h), "")
+        where = f'<a href="https://{domain}/">https://{domain}</a>' if domain else "its web address"
+        page = (f'<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Ledger</title>'
+                f'<body style="font:17px/1.5 system-ui,sans-serif;max-width:32em;margin:15vh auto;padding:0 20px">'
+                f'<h1 style="font-size:1.4em">Open Ledger at its web address</h1><p>This server only answers through its secure address: {where}.</p>').encode()
+        self.close_connection = True  # the body, if any, isn't read
+        self.send(403, page, "text/html")
+        return True
 
     def ip(self):
         if not self.via_proxy():
@@ -2540,7 +2575,8 @@ class Handler(BaseHTTPRequestHandler):
         with ACTIVE_LOCK:
             ACTIVE[me] = {"start": start, "method": self.command, "path": path[:200], "ip": peer, "reported": False}
         try:
-            self.handle_request(path, qs, read)
+            if not self.turned_away():
+                self.handle_request(path, qs, read)
         finally:
             with ACTIVE_LOCK:
                 slow = ACTIVE.pop(me, {}).get("reported")
@@ -2618,10 +2654,12 @@ if __name__ == "__main__":
         else:
             restore(sys.argv[2])
         sys.exit()
+    check_proxy_settings()
     init_db()
     threading.Thread(target=trash_loop, daemon=True).start()
     if BACKUP_DAYS:
         threading.Thread(target=backup_loop, daemon=True).start()
     threading.Thread(target=watchdog, daemon=True, name="watchdog").start()
-    print(f"Ledger [{ENV}] {version()} on {BIND}:{PORT}, db {DB}, log {LOG}", flush=True)
+    print(f"Ledger [{ENV}] {version()} on {BIND}:{PORT}, db {DB}, log {LOG}"
+          + (f", proxy {PROXY_IP or 'on this machine'}{' only' if PROXY_ONLY else ''}{' with secret' if PROXY_SECRET else ''}" if PROXY_IP or PROXY_ONLY else ""), flush=True)
     ThreadingHTTPServer((BIND, PORT), Handler).serve_forever()
