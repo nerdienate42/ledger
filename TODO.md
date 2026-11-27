@@ -13,7 +13,7 @@
 ## Before GitHub
 - [ ] Release only builds that have been tried in production first (see README); add a publish script that enforces it
 - [ ] Check daily backups are running in production before trials
-- [ ] Move this server's address out of ops/*.caddy, ops/Caddyfile and README.md
+- [ ] Move this server's address out of README.md
 - [ ] Install instructions for other people
 - [ ] Check the whole history for secrets; decide whether to publish it or start fresh
 - [ ] Decide on author details and co-author credits in commits

@@ -53,7 +53,7 @@ class Client:
 
     def raw(self, method, path, body=None, headers=None):
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=20)
-        h = {"X-Ledger": "1", "Cookie": self.cookie, **({"X-Forwarded-Proto": "https"} if self.https else {}), **(headers or {})}
+        h = {"X-Ledger": "1", "Cookie": self.cookie, **({"X-Forwarded-Proto": "https"} if self.https else {}), **self.headers, **(headers or {})}
         c.request(method, path, body, h)
         r = c.getresponse()
         data = r.read()
@@ -297,6 +297,18 @@ class History(Base):
 
     def all(self, u, cat):
         return [self.see(u, m, cat) for m in (self.past, self.this, self.next, self.later)]
+
+    def test_budget_from_income(self):
+        u = self.register("inca")
+        self.status(u("PUT", "settings", {"budget_cents": 2000}), 200)
+        self.assertNotIn("from_income", u.month()[1]["settings"])
+        self.status(u("PUT", "settings", {"from_income": True}), 200)
+        x = u.month()[1]["settings"]
+        self.assertEqual((x["from_income"], x["budget_cents"]), (True, 2000))  # the fixed amount is kept, for switching back
+        for bad in ("yes", 1, None):
+            self.status(u("PUT", "settings", {"from_income": bad}), 400)
+        self.status(u("PUT", "settings", {"from_income": False}), 200)
+        self.assertIs(u.month()[1]["settings"]["from_income"], False)
 
     def test_past_months_keep_their_budget(self):
         u, cat = self.start("una")
@@ -866,7 +878,7 @@ class Receipts(Base):
     def test_scan_review_save_and_split(self):
         u = self.user("bo")
         id_, x = self.scan(u)
-        self.assertEqual((x["status"], x["merchant"], x["date_sure"], x["extra_cents"]), ("review", "Corner Mart #1234", False, 75))
+        self.assertEqual((x["status"], x["merchant"], x["date_sure"], x["extra_cents"]), ("review", "Corner Mart", False, 75))
         self.assertEqual([(i["category_id"], i["guess"]) for i in x["items"]], [(u.food, None), (None, u.home), (None, None)])
         self.assertEqual([b["model"] for b in FakeOllama.seen], ["eyes:7b", "words:3b"])
         self.assertEqual(u.month()[1]["transactions"], [])  # nothing until confirmed
@@ -1043,7 +1055,7 @@ class Receipts(Base):
             p.wait()
             c = sqlite3.connect(d + "/x.db")
             self.assertEqual(c.execute("SELECT count(*) FROM receipt_images").fetchone()[0], 3)
-            c.execute("UPDATE receipts SET created=created-15*86400")
+            c.execute("UPDATE receipts SET created=created-61*86400")
             c.commit()
             c.close()
             p, u.port = start(d + "/x.db")
@@ -1080,6 +1092,146 @@ class Receipts(Base):
             finally:
                 p.terminate()
                 p.wait()
+
+    def test_online_orders(self):
+        u = self.user("ord")
+        # an order paid partly with a gift card: counted at full price, with the gift card noted
+        FakeOllama.reply["read"] = lambda b: {**self.RECEIPT, "kind": "online order", "merchant": "Amazon", "gift_cards_and_credits": 5, "total": 15.75}
+        id_, x = self.scan(u, images=[self.JPEG] * 6)  # a long screenshot, in pieces
+        self.assertEqual((x["status"], x["online"], x["credit_cents"], x["total_cents"]), ("review", True, 500, 1575))
+        self.assertEqual(len(FakeOllama.seen[-2]["messages"][0]["images"]), 6)
+        self.assertIn("online order", FakeOllama.seen[-2]["messages"][0]["content"])
+        self.assertEqual(self.status(u("POST", "receipts", {"images": [self.JPEG] * 7}), 400)["error"], "Add between 1 and 6 photos, or fewer long screenshots.")
+        # an order history: one order at a time
+        FakeOllama.reply["read"] = lambda b: {**self.RECEIPT, "kind": "several orders", "items": []}
+        x = self.scan(u)[1]
+        self.assertEqual((x["status"], x["error"]), ("failed", "This shows several orders. Open one order, then scan a screenshot of its details."))
+        FakeOllama.reply["read"] = lambda b: {**self.RECEIPT, "kind": "not a purchase", "items": []}
+        self.assertEqual(self.scan(u)[1]["error"], "This doesn't look like a receipt or an order.")
+        # the items agree with the printed subtotal: the rest is worked out exactly, whatever the fee lines said
+        FakeOllama.reply["read"] = lambda b: {**self.RECEIPT, "kind": "online order", "subtotal": 15, "tax": .75, "tip_and_fees": 6.99, "discounts": 1.5, "total": 15.75}
+        x = self.scan(u)[1]
+        self.assertEqual((x["extra_cents"], x["total_cents"]), (75, 1575))
+        # the grand total after a gift card, given as the total: the gift card goes back on, and nothing is invented
+        FakeOllama.reply["read"] = lambda b: {**self.RECEIPT, "subtotal": 15, "gift_cards_and_credits": 5, "total": 10.75}
+        x = self.scan(u)[1]
+        self.assertEqual((x["extra_cents"], x["total_cents"], x["credit_cents"]), (75, 1575, 500))
+        FakeOllama.reply["read"] = lambda b: {**self.RECEIPT, "subtotal": 15, "total": 10.75}  # misread, and it shows
+        x = self.scan(u)[1]
+        self.assertEqual((x["extra_cents"], x["total_cents"]), (75, 1075))
+        # a missed quantity: short of the subtotal by exactly one more of a single item
+        FakeOllama.reply["read"] = lambda b: {**self.RECEIPT, "subtotal": 21, "total": 21.75}
+        x = self.scan(u)[1]
+        self.assertEqual(([i["amount_cents"] for i in x["items"]], x["extra_cents"]), ([400, 1200, 500], 75))
+        self.assertEqual(x["checks"], ["PAPER TWL was counted 2 times, to match the order's subtotal. Check the quantity."])
+        FakeOllama.reply["read"] = lambda b: {**self.RECEIPT, "subtotal": 27, "total": 27.75}  # 12 short: three more at 4 or two more at 6, so no guess
+        x = self.scan(u)[1]
+        self.assertEqual(([i["amount_cents"] for i in x["items"]], x.get("checks")), ([400, 600, 500], None))
+        # a refund for an item that was already left out isn't taken off again
+        FakeOllama.reply["read"] = lambda b: {**self.RECEIPT, "items": self.RECEIPT["items"] + [{"name": "Eggs refunded", "amount": -3.99}]}
+        x = self.scan(u)[1]
+        self.assertEqual([i["amount_cents"] for i in x["items"]], [400, 600, 500])
+        FakeOllama.reply["read"] = lambda b: {**self.RECEIPT, "tax": .65, "items": self.RECEIPT["items"] + [{"name": "Eggs refunded", "amount": -3.99}]}  # tax misread too
+        self.assertEqual([i["amount_cents"] for i in self.scan(u)[1]["items"]], [400, 600, 500])
+        # a subtotal that still includes a refunded item: the items already add up, so no quantity is guessed
+        FakeOllama.reply["read"] = lambda b: {**self.RECEIPT, "subtotal": 21, "total": 15.75}
+        x = self.scan(u)[1]
+        self.assertEqual(([i["amount_cents"] for i in x["items"]], x.get("checks")), ([400, 600, 500], None))
+        # the subtotal includes the refunded item, and a fee is a cent off: the subtotal still settles it
+        FakeOllama.reply["read"] = lambda b: {**self.RECEIPT, "subtotal": 18.99, "tax": .74, "items": self.RECEIPT["items"] + [{"name": "Eggs refunded", "amount": -3.99}]}
+        x = self.scan(u)[1]
+        self.assertEqual(([i["amount_cents"] for i in x["items"]], x["extra_cents"]), ([400, 600, 500], 75))
+        # a date without a year: the latest one that isn't in the future, whatever year the model guessed
+        today = dt.date.today()
+        for back, guess in ((0, 2001), (1, today.year)):
+            day = today - dt.timedelta(days=back * 3)
+            FakeOllama.reply["read"] = lambda b: {**self.RECEIPT, "date": day.replace(year=guess).isoformat() if not (day.month == 2 and day.day == 29) else "", "year_shown": False}
+            self.assertEqual(self.scan(u)[1]["date"], day.isoformat())
+        FakeOllama.reply["read"] = lambda b: {**self.RECEIPT, "date": (today + dt.timedelta(days=5)).replace(year=today.year).isoformat(), "year_shown": False}
+        self.assertEqual(self.scan(u)[1]["date"], (today + dt.timedelta(days=5)).replace(year=today.year - 1).isoformat())
+        # a coupon inside the subtotal that wasn't counted: items over both the subtotal and the total by the same amount
+        FakeOllama.reply["read"] = lambda b: {**self.RECEIPT, "subtotal": 13.50, "total": 14.25}
+        x = self.scan(u)[1]
+        self.assertEqual((x["extra_cents"], x["total_cents"]), (-75, 1425))
+        # a refund for a left-out item given as a discount: the subtotal shows what it really is
+        FakeOllama.reply["read"] = lambda b: {**self.RECEIPT, "subtotal": 18.99, "discounts": 3.99, "tax": .74, "total": 15.75}
+        x = self.scan(u)[1]
+        self.assertEqual((x["extra_cents"], x["total_cents"]), (75, 1575))
+        # a real return on a store receipt stays
+        FakeOllama.reply["read"] = lambda b: {**self.RECEIPT, "items": self.RECEIPT["items"] + [{"name": "RETURN LAMP", "amount": -3.99}], "total": 11.76}
+        x = self.scan(u)[1]
+        self.assertEqual([i["amount_cents"] for i in x["items"]], [400, 600, 500, -399])
+        # older answers without the new fields still work
+        FakeOllama.reply["read"] = lambda b: self.RECEIPT
+        x = self.scan(u)[1]
+        self.assertEqual((x["status"], x["online"], x["credit_cents"]), ("review", False, 0))
+
+    def test_costco_quantity_line(self):
+        """A real receipt that went wrong: "3 @ 7.99" listed as an item beside ORG STACY28Z, and hidden as a discount."""
+        u = self.user("costco")
+        names = [("SPORTSRESORT", 54.99), ("ORG AVOCADO", 13.99), ("QBR LENTILS", 12.99), ("BRN RICE RMN", 9.39), ("PIZZA KIT", 9.59),
+                 ("CF ORG BLBRY", 14.29), ("DAVE'S WHITE", 9.69), ("3 @ 7.99", 23.97), ("ORG STACY28Z", 23.97), ("JIF CRUNCHY", 11.99), ("ORANGE JUICE", 14.99)]
+        answer = {"kind": "receipt", "merchant": "Riverside Market #112", "date": "2026-11-10", "year_shown": True, "discounts": 0, "tax": 10.55, "tip_and_fees": 0,
+                  "gift_cards_and_credits": 0, "subtotal": 175.88, "total": 186.43, "card_last4": "4242", "items": [{"name": n, "amount": a} for n, a in names]}
+        FakeOllama.reply["read"] = lambda b: answer
+        x = self.scan(u)[1]
+        self.assertEqual((x["merchant"], x["extra_cents"], x["total_cents"], len(x["items"])), ("Riverside Market", 1055, 18643, 10))
+        self.assertNotIn("3 @ 7.99", [i["name"] for i in x["items"]])
+        # the same mistake with a name that isn't a quantity line: it shows as not adding up, never as a discount
+        answer["items"][7]["name"] = "ORG STACY 3PK"
+        x = self.scan(u)[1]
+        self.assertEqual((x["extra_cents"], sum(i["amount_cents"] for i in x["items"]) + x["extra_cents"] - x["total_cents"]), (1055, 2397))
+
+    def test_tax_fees_and_discounts_apart(self):
+        u = self.user("parts")
+        # Amazon's free shipping, read as a $6.99 fee: the subtotal settles it, and the fee is what gives way, not the tax
+        FakeOllama.reply["read"] = lambda b: {**self.RECEIPT, "kind": "online order", "subtotal": 15, "tax": .75, "tip_and_fees": 6.99, "discounts": 1, "total": 14.75}
+        id_, x = self.scan(u)
+        self.assertEqual((x["tax_cents"], x["fees_cents"], x["discount_cents"], x["extra_cents"]), (75, 0, 100, -25))
+        # a "you saved" note read as a discount: the discount goes
+        FakeOllama.reply["read"] = lambda b: {**self.RECEIPT, "subtotal": 15, "tax": .75, "discounts": 15, "total": 15.75}
+        x = self.scan(u)[1]
+        self.assertEqual((x["tax_cents"], x["fees_cents"], x["discount_cents"]), (75, 0, 0))
+        # saved as three amounts, shared out between categories, and shown again as three
+        body = {k: v for k, v in self.body(x, u.food, u.home, u.food).items() if k != "extra_cents"}
+        self.status(u("PUT", "receipts/" + x["id"], {**body, "tax_cents": 120, "fees_cents": 500, "discount_cents": 200}), 200)
+        self.assertEqual(sum(t["amount_cents"] for t in u.month()[1]["transactions"]), 1500 + 120 + 500 - 200)
+        y = u("GET", "receipts/" + x["id"])[1]
+        self.assertEqual((y["tax_cents"], y["fees_cents"], y["discount_cents"], y["extra_cents"]), (120, 500, 200, 420))
+        for bad in ({"fees_cents": -1}, {"discount_cents": -5}, {"tax_cents": "1"}, {"tax_cents": 10**12}):
+            self.status(u("PUT", "receipts/" + x["id"], {**body, "tax_cents": 0, **bad}), 400)
+        # a negative tax, on a return
+        self.status(u("PUT", "receipts/" + x["id"], {**body, "tax_cents": -50}), 200)
+        self.assertEqual(sum(t["amount_cents"] for t in u.month()[1]["transactions"]), 1450)
+        # one combined amount, as sent before, still works
+        self.status(u("PUT", "receipts/" + x["id"], {**body, "extra_cents": 75}), 200)
+        y = u("GET", "receipts/" + x["id"])[1]
+        self.assertEqual((y["extra_cents"], "tax_cents" in y), (75, False))
+
+    def test_gift_card_choice(self):
+        u = self.user("gift")
+        FakeOllama.reply["read"] = lambda b: {**self.RECEIPT, "kind": "online order", "gift_cards_and_credits": 5}
+        id_, x = self.scan(u)
+        self.assertEqual(x["credit_cents"], 500)
+        spent = lambda: sum(t["amount_cents"] for t in u.month()[1]["transactions"])
+        body = self.body(x, u.food, u.home, u.food)
+        # only what was charged: the gift card part is shared out between the categories
+        self.status(u("PUT", "receipts/" + id_, {**body, "credit_cents": 500, "count_credit": False}), 200)
+        self.assertEqual(spent(), 1075)
+        x = u("GET", "receipts/" + id_)[1]
+        self.assertEqual((x["credit_cents"], x["count_credit"], x["extra_cents"]), (500, False, 75))
+        self.assertIs(u("GET", "state")[1]["user"]["settings"]["count_gift_cards"], False)  # the next one starts the same way
+        # changed later: the full price; a body without the choice keeps what was saved
+        self.status(u("PUT", "receipts/" + id_, {**body, "credit_cents": 500, "count_credit": True}), 200)
+        self.assertEqual(spent(), 1575)
+        self.status(u("PUT", "receipts/" + id_, body), 200)
+        self.assertEqual(spent(), 1575)
+        self.assertIs(u("GET", "state")[1]["user"]["settings"]["count_gift_cards"], True)
+        for bad in ({"credit_cents": -1}, {"credit_cents": "5"}, {"count_credit": "no"}):
+            self.status(u("PUT", "receipts/" + id_, {**body, **bad}), 400)
+        self.assertEqual(self.status(u("PUT", "receipts/" + id_, {**body, "credit_cents": 2000, "count_credit": False}), 400)["error"],
+                         "Without the gift card part, each category must still add up to more than zero.")
+        self.assertEqual(spent(), 1575)
 
     def test_failed_scan_can_be_entered_by_hand(self):
         u = self.user("jo")
@@ -1232,7 +1384,7 @@ class Receipts(Base):
 
     def test_uploads(self):
         u = self.user("ed")
-        for bad in ([], ["!!"], [base64.b64encode(b"<svg>").decode()], [self.JPEG] * 5, "x"):
+        for bad in ([], ["!!"], [base64.b64encode(b"<svg>").decode()], [self.JPEG] * 7, "x"):
             self.status(u("POST", "receipts", {"images": bad}), 400)
         big = json.dumps({"images": ["A" * 100_000]})
         self.assertEqual(Client(self.port).raw("POST", "/api/receipts", big)[0].status, 403)  # signed out: refused unread
@@ -1476,7 +1628,7 @@ class Notifications(Receipts):
         id_, x = self.scan(u)
         path, head, body = self.arrived("/nat")[0]
         m = self.read(key, auth, body)
-        self.assertEqual((m["title"], m["body"], m["receipt"], m["b"]), ("Receipt ready: Corner Mart #1234", "3 items to check.", id_, ""))
+        self.assertEqual((m["title"], m["body"], m["receipt"], m["b"]), ("Receipt ready: Corner Mart", "3 items to check.", id_, ""))
         self.assertNotIn(b"Corner", body)
         self.assertEqual((head["content-encoding"], head["ttl"]), ("aes128gcm", "86400"))
         # the signature proves it's from the key the browser subscribed with
@@ -1936,3 +2088,189 @@ class Upgrades(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ProxyTrust(unittest.TestCase):
+    """Forwarded headers count only from this machine or LEDGER_PROXY_IP; LEDGER_BIND opens Ledger to the network."""
+
+    def via(self, proxy_ip):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("192.0.2.1", 9))  # no packets are sent; this finds the machine's own network address
+            me = s.getsockname()[0]
+        if me.startswith("127."):
+            self.skipTest("needs a network address")
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        p, port = start(tmp.name + "/t.db", LEDGER_BIND="0.0.0.0", LEDGER_PROXY_IP=proxy_ip)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.terminate)
+        c = http.client.HTTPConnection(me, port, timeout=10)
+        c.request("GET", "/api/state", headers={"X-Ledger": "1", "Host": "localhost", "X-Forwarded-Proto": "https"})
+        r = c.getresponse()
+        body = json.loads(r.read())
+        c.close()
+        return me, body["https"]
+
+    def test_stranger_is_not_trusted(self):
+        self.assertFalse(self.via("")[1])
+
+    def test_named_proxy_is_trusted(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("192.0.2.1", 9))
+            me = s.getsockname()[0]
+        self.assertTrue(self.via(me)[1])
+
+
+class Logs(unittest.TestCase):
+    def test_request_log_keeps_searches_out(self):
+        with tempfile.TemporaryDirectory() as d:
+            with socket.socket() as s:
+                s.bind(("127.0.0.1", 0))
+                port = s.getsockname()[1]
+            out = open(d + "/log", "w")
+            p = subprocess.Popen([sys.executable, str(ROOT / "server.py")], stdout=out, stderr=subprocess.STDOUT,
+                                 env={**os.environ, "LEDGER_ENV": "dev", "LEDGER_PORT": str(port), "LEDGER_DB": d + "/t.db", "LEDGER_BACKUP_DAYS": "0", "PYTHONDONTWRITEBYTECODE": "1"})
+            try:
+                for _ in range(100):
+                    try:
+                        socket.create_connection(("127.0.0.1", port), 1).close()
+                        break
+                    except OSError:
+                        time.sleep(.1)
+                u = Client(port)
+                u("POST", "register", {"username": "lou", "name": "Lou", "password": "lou-password-1"})
+                u("GET", "search?q=secret+words+here")
+                u("GET", "health")
+                u.raw("GET", "/api/month?m=" + "9" * 9)  # a bad month: a 400, logged
+            finally:
+                p.terminate()
+                p.wait()
+                out.close()
+            log = open(d + "/log").read()
+            self.assertIn("GET /api/search 200", log)
+            self.assertNotIn("secret", log)
+            self.assertNotIn("/api/health", log)  # only when slow or failing
+            self.assertRegex(log, r"POST /api/register 200 \d+ms [\d.]+KB 127\.0\.0\.1")
+            self.assertNotIn("lou-password", log)
+
+
+class ProxyOnly(unittest.TestCase):
+    """LEDGER_PROXY_ONLY and LEDGER_PROXY_SECRET. This machine's network address stands in for a stranger, or the proxy."""
+
+    def setUp(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("192.0.2.1", 9))  # no packets are sent; this finds the machine's own network address
+            self.me = s.getsockname()[0]
+        if self.me.startswith("127."):
+            self.skipTest("needs a network address")
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def serve(self, **env):
+        p, port = start(self.tmp.name + f"/{len(env)}{id(env)}.db", **{"LEDGER_BIND": "0.0.0.0", **env})
+        self.addCleanup(p.wait)
+        self.addCleanup(p.terminate)
+        return port
+
+    def get(self, host, port, path="/api/state", **headers):
+        c = http.client.HTTPConnection(host, port, timeout=10)
+        c.request("GET", path, headers={"X-Ledger": "1", "Host": "localhost", **headers})
+        r = c.getresponse()
+        body = r.read().decode()
+        c.close()
+        return r.status, body
+
+    def test_strangers_are_sent_to_the_web_address(self):
+        port = self.serve(LEDGER_PROXY_ONLY="1", LEDGER_PROXY_IP="192.0.2.50", LEDGER_DOMAIN="budget.example.com")
+        st, body = self.get(self.me, port, "/")
+        self.assertEqual(st, 403)
+        self.assertIn("Open Ledger at its web address", body)
+        self.assertIn('href="https://budget.example.com/"', body)
+        self.assertEqual(self.get(self.me, port, "/api/health")[0], 403)
+        self.assertEqual(self.get("127.0.0.1", port, "/api/health")[0], 200)  # health checks run on the server itself
+
+    def test_the_proxy_gets_through(self):
+        port = self.serve(LEDGER_PROXY_ONLY="1", LEDGER_PROXY_IP=self.me)
+        st, body = self.get(self.me, port, **{"X-Forwarded-Proto": "https"})
+        self.assertEqual((st, json.loads(body)["https"]), (200, True))
+
+    def test_shared_secret(self):
+        secret = "s3cret-for-the-proxy-1234"
+        port = self.serve(LEDGER_PROXY_ONLY="1", LEDGER_PROXY_IP=self.me, LEDGER_PROXY_SECRET=secret)
+        self.assertEqual(self.get(self.me, port)[0], 403)
+        self.assertEqual(self.get(self.me, port, **{"X-Ledger-Proxy": secret[:-1] + "x"})[0], 403)
+        st, body = self.get(self.me, port, **{"X-Ledger-Proxy": secret, "X-Forwarded-Proto": "https"})
+        self.assertEqual((st, json.loads(body)["https"]), (200, True))
+        # without proxy-only, a wrong secret is served, but its forwarded headers aren't believed
+        port = self.serve(LEDGER_PROXY_IP=self.me, LEDGER_PROXY_SECRET=secret)
+        st, body = self.get(self.me, port, **{"X-Ledger-Proxy": "wrong-wrong-wrong-wrong", "X-Forwarded-Proto": "https"})
+        self.assertEqual((st, json.loads(body)["https"]), (200, False))
+
+    def test_settings_that_would_lock_everyone_out_stop_it_starting(self):
+        for env, words in (({"LEDGER_PROXY_ONLY": "1", "LEDGER_BIND": "0.0.0.0"}, "needs LEDGER_PROXY_IP"),
+                           ({"LEDGER_PROXY_IP": "proxy.lan"}, "should be the proxy's IP address"),
+                           ({"LEDGER_PROXY_SECRET": "short"}, "at least 16 characters")):
+            r = subprocess.run([sys.executable, str(ROOT / "server.py")], capture_output=True, text=True, timeout=30,
+                               env={**os.environ, "LEDGER_ENV": "dev", "LEDGER_PORT": "1", "LEDGER_DB": self.tmp.name + "/x.db", "LEDGER_PROXY_IP": "", **env})
+            self.assertNotEqual(r.returncode, 0, env)
+            self.assertIn(words, r.stderr)
+        # a proxy on this machine needs no address
+        port = self.serve(LEDGER_PROXY_ONLY="1", LEDGER_BIND="127.0.0.1")
+        self.assertEqual(self.get("127.0.0.1", port)[0], 200)
+
+
+class AppLock(Base):
+    def test_lock_and_unlock_with_password(self):
+        u = self.register("lola")
+        for bad in ("60", 61, -1, True):
+            self.status(u("PUT", "lock", {"after": bad}), 400)
+        self.status(u("POST", "lock"), 200)  # off: nothing happens
+        self.status(u("GET", "month?m=2026-11"), 200)
+        self.status(u("PUT", "lock", {"after": 0}), 200)
+        self.assertEqual(u("GET", "state")[1]["user"]["lock_after"], 0)
+        self.status(u("GET", "month?m=2026-11"), 200)  # just turned on: unlocked
+        self.status(u("POST", "lock"), 200)
+        self.assertEqual(self.status(u("GET", "month?m=2026-11"), 423)["error"], "Ledger is locked. Unlock it to carry on.")
+        self.status(u("PUT", "settings", {"budget_cents": 1}), 423)
+        self.status(u("PUT", "lock", {"after": None}), 423)  # the setting can't be turned off from a locked device
+        me = u("GET", "state")[1]["user"]
+        self.assertEqual((me["locked"], me["name"], me["passkeys"]), (True, "Lola", 0))
+        self.assertNotIn("settings", me)  # nothing of the budget
+        self.status(u("POST", "unlock", {"password": "wrong-password-1"}), 403)
+        self.status(u("POST", "unlock", {"password": "lola-password-1"}), 200)
+        self.status(u("GET", "month?m=2026-11"), 200)
+        # another device of the same person has its own setting
+        other = Client(self.port)
+        self.status(other("POST", "login", {"username": "lola", "password": "lola-password-1"}), 200)
+        self.status(other("POST", "lock"), 200)
+        self.status(other("GET", "month?m=2026-11"), 200)
+        # off again
+        self.status(u("PUT", "lock", {"after": None}), 200)
+        self.status(u("POST", "lock"), 200)
+        self.status(u("GET", "month?m=2026-11"), 200)
+        self.status(u("POST", "logout"), 200)
+
+    def test_locked_after_a_restart(self):
+        with tempfile.TemporaryDirectory() as d:
+            p, port = start(d + "/x.db")
+            u = Client(port)
+            u("POST", "register", {"username": "rex", "name": "Rex", "password": "rex-password-1"})
+            self.status(u("PUT", "lock", {"after": 300}), 200)
+            self.status(u("GET", "month?m=2026-11"), 200)
+            p.terminate()
+            p.wait()
+            p = subprocess.Popen([sys.executable, str(ROOT / "server.py")], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 env={**os.environ, "LEDGER_ENV": "dev", "LEDGER_PORT": str(port), "LEDGER_DB": d + "/x.db", "LEDGER_BACKUP_DAYS": "0", "PYTHONDONTWRITEBYTECODE": "1"})
+            try:
+                for _ in range(100):
+                    try:
+                        socket.create_connection(("127.0.0.1", port), 1).close()
+                        break
+                    except OSError:
+                        time.sleep(.1)
+                self.status(u("GET", "month?m=2026-11"), 423)
+                self.status(u("POST", "unlock", {"password": "rex-password-1"}), 200)
+                self.status(u("GET", "month?m=2026-11"), 200)
+            finally:
+                p.terminate()
+                p.wait()

@@ -52,6 +52,7 @@ async function api(method, path, body, b = bid) {
   catch { throw Error("Can't reach the server. Check your connection."); }
   const j = await r.json().catch(() => ({}));
   if (r.status === 428 && S?.user) { S.user.must_2fa = true; setup2fa(true); throw Error(j.error); }
+  if (r.status === 423 && S?.user && !S.user.locked) { lockView(); throw Object.assign(Error(j.error), {status: 423}); }
   if (r.status === 401) { data = people = null; if (S) S.user = null; if ($('#sheet').open) $('#sheet').close(); authView('login'); }
   if (!r.ok) throw Object.assign(Error(j.error || 'Something went wrong.'), {status: r.status});
   return j;
@@ -91,7 +92,6 @@ async function openBudget(id) {
 async function refresh() { S = await api('GET', 'state'); if (!S.user) return boot(); if (bid && !cur_budget()) { setBudget(''); await load(); } else render(); }
 const switcher = () => !S.shared.length ? '' : `<select class="switch" aria-label="Budget"><option value="">My budget</option>${S.shared.map(b => `<option value="${b.id}" ${b.id === bid ? 'selected' : ''}>${esc(b.name)}</option>`).join('')}</select>`;
 
-const httpsUrl = hash => `https://${location.hostname}${S.https_port === '443' ? '' : ':' + S.https_port}/${hash}`;
 
 /* ---------- notifications ---------- */
 const canPush = () => isSecureContext && 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
@@ -123,6 +123,115 @@ async function pushOff() {
 }
 async function pushTest() { try { await api('POST', 'push/test'); toast('Sent. It should arrive in a few seconds.'); } catch (e) { toast(e.message); } }
 const alertsBox = () => `<label class="check"><input type="checkbox" name="signin_alerts" ${S.user.settings.signin_alerts !== false ? 'checked' : ''}><span>Security alerts<span class="sub hint">When a new device signs in to your account, or your password changes. Sent to every device with notifications on.</span></span></label>`;
+/* ---------- passkeys: Face ID, Touch ID, or another device's screen lock ---------- */
+const PK = {
+  // Browsers only offer passkeys on a web address with HTTPS (or localhost), never on a bare IP address.
+  ok: () => !!window.PublicKeyCredential && isSecureContext && !/^[\d.]+$|:/.test(location.hostname),
+  apple: () => /iPhone|iPad|Macintosh/.test(navigator.userAgent),
+  how: () => PK.apple() ? 'Face ID or Touch ID' : 'a passkey',
+  buf: s => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - s.length % 4) % 4)), c => c.charCodeAt(0)).buffer,
+  b64: b => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''),
+  prf: o => ({prf: {eval: {first: PK.buf(o.extensions.prf.eval.first)}}}),
+  quiet: e => ['NotAllowedError', 'AbortError'].includes(e.name),  // cancelled, or Face ID didn't match: nothing to say
+};
+let passkeyList = null;
+async function passkeySignIn(f) {
+  $('.err', f).textContent = '';
+  try {
+    const {options: o} = await api('POST', 'passkeys/signin/start');
+    const cred = await navigator.credentials.get({publicKey: {...o, challenge: PK.buf(o.challenge), extensions: PK.prf(o)}});
+    const r = cred.response, prf = cred.getClientExtensionResults().prf?.results?.first;
+    await api('POST', 'passkeys/signin', {id: cred.id, authenticator: PK.b64(r.authenticatorData), client: PK.b64(r.clientDataJSON), signature: PK.b64(r.signature), prf: prf && PK.b64(prf)});
+    if (!/^#(join|receipt)=/.test(location.hash)) history.replaceState(null, '', location.pathname);
+    tab = 'overview'; month = thisMonth(); boot();
+  } catch (e) { if (!PK.quiet(e)) $('.err', f).textContent = e.message; }
+}
+function passkeysCard() {
+  const list = passkeyList || [], day = t => new Date(t * 1000).toLocaleDateString('en-US', {month: 'short', day: 'numeric', year: 'numeric'});
+  return `<section class="card pad"><div><h2>${PK.apple() ? 'Face ID and passkeys' : 'Passkeys'}</h2><p class="sub">Sign in with ${PK.how()} instead of typing your password. A passkey is two factors on its own, so no authenticator code is asked for.</p></div>
+    ${list.map(p => `<div class="setrow"><span>${esc(p.name)}<br><span class="sub">Added ${day(p.created)}${p.used ? ` · last used ${day(p.used)}` : ''}</span></span><button class="mini danger" data-passkey="${esc(p.id)}">Remove</button></div>`).join('')}
+    ${PK.ok() ? `<button class="${list.length ? 'ghost' : 'btn'}" data-act="addpasskey">Add a passkey</button>` : `<p class="sub">To add one, open Ledger at its web address with HTTPS, such as https://ledger.example.com. Passkeys don't work at an IP address.</p>`}</section>`;
+}
+function addPasskeySheet() {
+  sheet(PK.apple() ? 'Turn on Face ID or Touch ID' : 'Add a passkey', `<p>${PK.apple() ? "Ledger will save a passkey in your iCloud Keychain, so your other Apple devices can use it too." : "Your device or password manager will save a passkey for Ledger."} You can still sign in with your password.</p>${cur}`, {
+    label: 'Continue', done: 'Passkey added',
+    save: async fd => {
+      const {options: o} = await api('POST', 'passkeys/new', {current: fd.get('current')});
+      if (S.user.encrypted && (await PublicKeyCredential.getClientCapabilities?.().catch(() => null))?.['extension:prf'] === false)
+        throw Error("This browser can't use a passkey to unlock encrypted data. On an iPhone or iPad, that needs iOS 18 or later.");
+      let cred;
+      try {
+        cred = await navigator.credentials.create({publicKey: {...o, challenge: PK.buf(o.challenge), user: {...o.user, id: PK.buf(o.user.id)},
+          excludeCredentials: o.excludeCredentials.map(x => ({...x, id: PK.buf(x.id)})), extensions: {credProps: true, ...PK.prf(o)}}});
+      } catch (e) { throw Error(e.name === 'InvalidStateError' ? 'This device already has a passkey for your account.' : PK.quiet(e) ? 'Cancelled.' : e.message); }
+      const made = cred.getClientExtensionResults().prf;
+      let secret = made?.results?.first;
+      if (!secret && made?.enabled) {  // some devices only give the unlocking secret when the passkey is used, so use it once now
+        try {
+          const g = await navigator.credentials.get({publicKey: {challenge: crypto.getRandomValues(new Uint8Array(32)), rpId: o.rp.id, userVerification: 'required',
+            allowCredentials: [{type: 'public-key', id: cred.rawId}], extensions: PK.prf(o)}});
+          secret = g.getClientExtensionResults().prf?.results?.first;
+        } catch (e) { if (!PK.quiet(e)) throw e; }
+      }
+      try {
+        passkeyList = (await api('POST', 'passkeys', {attestation: PK.b64(cred.response.attestationObject), client: PK.b64(cred.response.clientDataJSON), prf: secret && PK.b64(secret)})).passkeys;
+        S.user.passkeys = passkeyList.length;
+      } catch (e) {  // not kept: tell the device's password manager to forget it, where it can
+        PublicKeyCredential.signalUnknownCredential?.({rpId: o.rp.id, credentialId: PK.b64(cred.rawId)}).catch(() => {});
+        throw e;
+      }
+    }});
+}
+function removePasskeySheet(id) {
+  const p = (passkeyList || []).find(x => x.id === id);
+  if (!p) return;
+  sheet('Remove this passkey?', `<p><b>${esc(p.name)}</b> won't be able to sign in to Ledger any more. To stop your device offering it, also delete it from your passwords (on an iPhone: Settings, Passwords).</p>`, {
+    label: 'Remove', done: 'Passkey removed', save: async () => { passkeyList = (await api('DELETE', 'passkeys/' + id)).passkeys; S.user.passkeys = passkeyList.length; }});
+}
+const loadPasskeys = () => api('GET', 'passkeys').then(r => { passkeyList = r.passkeys; S.user.passkeys = r.passkeys.length; if (tab === 'settings' && setTab === 'general') render(); }, () => {});
+/* ---------- app lock: Face ID or the password when Ledger is opened, set per device and enforced by the server ---------- */
+const LOCKS = [[null, 'Off'], [0, 'Every time Ledger opens'], [60, 'After 1 minute away'], [300, 'After 5 minutes away'], [900, 'After 15 minutes away']];
+let hiddenAt = 0;
+function lockView() {
+  if (!S?.user) return boot();
+  S.user.locked = true;
+  data = people = trash = stats = null;  // nothing of the budget stays in the page
+  if ($('#sheet').open) $('#sheet').close();
+  const pk = S.user.passkeys > 0 && PK.ok();
+  panel(`<div><h1>Ledger is locked</h1><p class="lead">${esc(S.user.name)}, ${pk ? `use ${PK.how()} or your password to carry on.` : 'enter your password to carry on.'}</p></div>
+    ${pk ? `<button type="button" class="btn" id="pkunlock">Unlock with ${PK.how()}</button>` : ''}
+    <form><label>Password<input name="password" type="password" autocomplete="current-password" required maxlength="200"></label><p class="err" role="alert"></p>
+    <button type="submit" class="${pk ? 'ghost' : 'btn'}">Unlock</button><button type="button" class="link" id="lockout">Sign out</button></form>`);
+  const f = $('form');
+  wire(f, async fd => { await api('POST', 'unlock', {password: fd.get('password')}); boot(); });
+  $('#lockout').onclick = signOut;
+  if ($('#pkunlock')) $('#pkunlock').onclick = async () => {
+    $('.err', f).textContent = '';
+    try {
+      const {options: o} = await api('POST', 'unlock/start');
+      const cred = await navigator.credentials.get({publicKey: {...o, challenge: PK.buf(o.challenge), allowCredentials: o.allowCredentials.map(x => ({...x, id: PK.buf(x.id)}))}});
+      const r = cred.response;
+      await api('POST', 'unlock/passkey', {id: cred.id, authenticator: PK.b64(r.authenticatorData), client: PK.b64(r.clientDataJSON), signature: PK.b64(r.signature)});
+      boot();
+    } catch (e) { if (!PK.quiet(e)) $('.err', f).textContent = e.message; }
+  };
+}
+document.addEventListener('visibilitychange', () => {
+  const after = S?.user?.lock_after;
+  if (after == null || after === undefined || S.user.locked) return;
+  if (document.hidden) {
+    hiddenAt = Date.now();
+    if (after === 0) {  // lock now, and cover the page before the phone takes its app-switcher picture
+      fetch('/api/lock', {method: 'POST', keepalive: true, headers: {'X-Ledger': '1'}, body: '{}'}).catch(() => {});
+      lockView();
+    }
+  } else if (hiddenAt && Date.now() - hiddenAt > after * 1000) lockView();
+});
+function appLockCard() {
+  const v = S.user.lock_after ?? null, pk = S.user.passkeys > 0 && PK.ok();
+  return `<section class="card pad"><div><h2>App lock</h2><p class="sub">Ask for ${pk ? `${PK.how()}, or your password,` : 'your password'} when Ledger is opened on this device. Each device has its own setting.${!pk && PK.ok() ? ' Add a passkey above to use Face ID or Touch ID instead.' : ''}</p></div>
+    <label>Lock<select name="applock">${LOCKS.map(([k, label]) => `<option value="${k ?? ''}" ${k === v ? 'selected' : ''}>${label}</option>`).join('')}</select></label></section>`;
+}
 function twoFactorCard() {
   const on = S.user.totp_on;
   return `<section class="card pad"><div><h2>Two-factor sign-in</h2><p class="sub">Ask for a code from an authenticator app, as well as your password.${S.require_2fa ? ' Required by your administrator.' : ''}</p></div>
@@ -173,6 +282,13 @@ async function boot() {
   try { S = await api('GET', 'state'); }
   catch (e) { panel(`<p>${esc(e.message)}</p><button class="btn" id="retry">Try again</button>`); $('#retry').onclick = boot; return; }
   document.title = S.env === 'dev' ? 'Ledger (dev)' : 'Ledger';
+  const opening = !boot.done;
+  boot.done = true;
+  if (S.user?.locked) return lockView();
+  if (opening && S.user?.lock_after === 0) {  // "every time Ledger opens"
+    try { await api('POST', 'lock'); } catch {}
+    return lockView();
+  }
   const invite = /^#invite=([\w-]+)$/.exec(location.hash)?.[1];
   if (!S.user) return authView(S.first_run || invite ? 'register' : 'login', invite);
   if (S.user.must_2fa) return setup2fa(true);
@@ -199,9 +315,9 @@ function authView(mode, invite) {
     go: t => `<p class="err" role="alert"></p><button type="submit" class="btn">${t}</button>`
   };
   const enc = `<label class="check"><input type="checkbox" name="encrypt"><span>Encrypt my data<span class="sub hint">If off, anyone with the database file can read your data, and the administrator can reset your password. If on, you'll get a recovery code, and without it a forgotten password can't be reset.</span></span></label>`;
-  const tls = S.first_run ? `<label class="check"><input type="checkbox" name="require_https" ${S.https && location.hash === '#https' ? 'checked' : ''}><span>Require HTTPS<span class="sub hint">Uses Ledger's own certificate. Leave off if a reverse proxy handles HTTPS.${S.https ? '' : ' Ticking this reopens the page over HTTPS first.'}</span></span></label>` : '';
+  const tls = S.first_run && S.https ? `<label class="check"><input type="checkbox" name="require_https"><span>Require HTTPS<span class="sub hint">Plain-HTTP visits are sent to this HTTPS address, and can't sign in.</span></span></label>` : '';
   const V = {
-    login: ['Sign in', '', F.user + F.pass() + F.go('Sign in') + '<button type="button" class="link" data-m="recover">Forgot your password?</button>'],
+    login: ['Sign in', '', F.user + F.pass() + F.go('Sign in') + (PK.ok() ? `<button type="button" class="ghost" id="pksignin">Sign in with ${PK.how()}</button>` : '') + '<button type="button" class="link" data-m="recover">Forgot your password?</button>'],
     register: [S.first_run ? 'Welcome to Ledger' : 'Create your account',
       S.first_run ? 'Create the first account. It will be the administrator and can invite others.' : "You've been invited. Your budget is private to you.",
       F.name + F.user.replace('Username', 'Username, for signing in') + F.pass(1) + F.again + '<p class="sub">At least 10 characters. A few unrelated words works well.</p>' + enc + tls + F.go('Create account') + (S.first_run ? '' : '<button type="button" class="link" data-m="login">Sign in instead</button>')],
@@ -210,8 +326,7 @@ function authView(mode, invite) {
   }[mode];
   panel(`<div><h1>${V[0]}</h1>${V[1] ? `<p class="lead">${V[1]}</p>` : ''}</div><form>${V[2]}</form>`);
   $$('[data-m]').forEach(b => b.onclick = () => authView(b.dataset.m));
-  const tb = $('[name=require_https]');
-  if (tb) tb.onchange = () => { if (tb.checked && !S.https) location.href = httpsUrl('#https'); };
+  if ($('#pksignin')) $('#pksignin').onclick = () => passkeySignIn($('form'));
   wire($('form'), async fd => {
     const b = Object.fromEntries(fd);
     if (mode === 'register') { b.encrypt = 'encrypt' in b; b.require_https = 'require_https' in b; }
@@ -404,18 +519,22 @@ const ofLimit = (s, l) => `<span class="amt">${money(s)}${l ? `<span class="sub"
 function overview() {
   const cats = tree(), ex = data.transactions.filter(t => t.kind === 'expense');
   const income = sum(data.transactions.filter(t => t.kind === 'income')), spent = sum(ex);
-  const budget = data.settings.budget_cents || assigned(), left = budget - spent;
-  const hero = budget
-    ? `<span class="sub">${left < 0 ? '⚠ Over budget by' : 'Left to spend'}</span><strong>${money(Math.abs(left))}</strong><div>${meter(spent, budget)}<p class="sub" style="margin-top:8px">${money(spent)} of ${money(budget)} spent</p></div>`
+  const fromIncome = !!data.settings.from_income;  // the budget is whatever income has come in this month
+  const budget = fromIncome ? income : data.settings.budget_cents || assigned(), left = budget - spent;
+  const saved = income ? `<span class="sub">${income >= spent ? `${money(income - spent)} saved` : `${money(spent - income)} more than came in`}</span>` : '';
+  const hero = fromIncome && !income
+    ? `<span class="sub">Spent this month</span><strong>${money(spent)}</strong><p class="sub">Your budget is this month's income, and none is recorded yet.</p>`
+    : budget
+    ? `<span class="sub">${left < 0 ? '⚠ Over budget by' : 'Left to spend'}</span><strong>${money(Math.abs(left))}</strong><div>${meter(spent, budget)}<p class="sub" style="margin-top:8px">${money(spent)} of ${money(budget)}${fromIncome ? ' income' : ''} spent</p></div>`
     : `<span class="sub">Spent this month</span><strong>${money(spent)}</strong><button class="link" data-tab="budget">Set a spending budget</button>`;
   const rows = cats.map(c => {
     const l = c.limit - c.spent, state = c.archived ? 'Removed category' : !c.limit ? 'No budget set' : l < 0 ? `⚠ ${money(-l)} over` : `${money(l)} left`;
     return `<div class="row"><span class="ico">${esc(c.icon || '•')}</span><span class="grow"><span class="line"><span class="name">${esc(c.name)}</span>${ofLimit(c.spent, c.limit)}</span>${c.limit ? meter(c.spent, c.limit) : ''}<span class="sub">${state}</span></span></div>` +
       c.kids.map(k => `<div class="row child"><span class="grow"><span class="line"><span class="name">${esc(k.name)}${k.limit_cents && k.spent > k.limit_cents ? ' ⚠' : ''}</span>${ofLimit(k.spent, k.limit_cents)}</span>${k.limit_cents ? meter(k.spent, k.limit_cents) : ''}</span></div>`).join('');
   }).join('');
-  const recent = data.transactions.slice(0, 7);
-  const warn = backupBad(S.backup) ? '<div class="card pad notice"><span>⚠ Backups aren\'t working.</span><button class="link" data-tab="settings" data-set="admin">See details</button></div>' : '';
-  return `${warn}${receiptCard()}<section class="stats"><div class="card hero">${hero}</div><div class="card"><span class="sub">Income</span><strong>${money(income)}</strong></div><div class="card"><span class="sub">Spent</span><strong>${money(spent)}</strong></div></section>
+  const recent = purchases(data.transactions).slice(0, 7);
+  const warn = (backupBad(S.backup) ? '<div class="card pad notice"><span>⚠ Backups aren\'t working.</span><button class="link" data-tab="settings" data-set="admin">See details</button></div>' : '') + (S.updates?.available && !updBusy(S.updates) ? `<div class="card pad notice info"><span>Ledger ${esc(S.updates.latest)} is available.</span><button class="link" data-tab="settings" data-set="admin">Update</button></div>` : '');
+  return `${warn}${receiptCard()}<section class="stats"><div class="card hero">${hero}</div><div class="card"><span class="sub">Income</span><strong>${money(income)}</strong>${saved}</div><div class="card"><span class="sub">Spent</span><strong>${money(spent)}</strong></div></section>
   <div class="cols"><section class="card list"><div class="chead"><h2>Categories</h2><button class="link" data-tab="budget">Edit</button></div>${rows || '<div class="empty"><p>No categories yet.</p><button class="ghost" data-tab="budget">Add categories</button></div>'}</section>
   <div class="stack"><section class="card list"><div class="chead"><h2>Recent</h2>${recent.length ? '<button class="link" data-tab="activity">View all</button>' : ''}</div>${recent.map(t => txRow(t, true)).join('') || '<div class="empty"><p>No transactions this month.</p><button class="ghost" data-act="add">Add one</button></div>'}</section>${upcoming()}</div></div>`;
 }
@@ -425,9 +544,27 @@ function catName(id) {
 }
 // Members show their current name; someone who has left keeps the name saved with the entry.
 const byName = t => cur_budget()?.members.find(m => m.id === t.by_id)?.name ?? t.by;
+// A receipt is one purchase, though each category's share is its own transaction for the budget: show it as one row.
+// A list filtered to some categories shows only the matching share, and says what the whole receipt came to.
+function purchases(list) {
+  const out = [], seen = {};
+  for (const t of list) {
+    if (!t.receipt) { out.push(t); continue; }
+    const g = seen[t.receipt];
+    if (g) { g.parts.push(t); g.amount_cents += t.amount_cents; g.items = [...g.items, ...(t.items || [])]; continue; }
+    out.push(seen[t.receipt] = {...t, parts: [t], items: [...(t.items || [])]});
+  }
+  for (const g of out.filter(g => g.parts)) {
+    const all = (data?.transactions || []).filter(x => x.receipt === g.receipt);
+    if (all.length > g.parts.length) g.whole = all.reduce((n, x) => n + x.amount_cents, 0);
+    if (g.parts.length > 1) g.category_id = [...g.parts].sort((a, b) => b.amount_cents - a.amount_cents)[0].category_id;  // the icon of its biggest share
+  }
+  return out;
+}
 function txRow(t, withDate) {
   const inc = t.kind === 'income', c = inc ? {icon: '💰', name: 'Income'} : catName(t.category_id);
-  const meta = [t.note ? c.name : '', t.account_id ? acct(t.account_id)?.name ?? '' : '', bid ? byName(t) : '', t.recurring ? 'Repeats' : '', t.fuel?.quantity ? `${t.fuel.quantity.toFixed(1)} ${t.fuel.unit === 'liters' ? 'L' : 'gal'}` : t.receipt ? `Receipt, ${t.items.length} item${t.items.length === 1 ? '' : 's'}` : '', withDate ? dayName(t.date) : ''].filter(Boolean).join(' · ');
+  if (t.parts?.length > 1) c.name = t.parts.length > 2 ? `${t.parts.length} categories` : t.parts.map(x => catName(x.category_id).name.split(' › ').pop()).join(' + ');
+  const meta = [t.note ? c.name : '', t.whole ? `part of a ${exact(t.whole)} receipt` : '', t.account_id ? acct(t.account_id)?.name ?? '' : '', bid ? byName(t) : '', t.recurring ? 'Repeats' : '', t.fuel?.quantity ? `${t.fuel.quantity.toFixed(1)} ${t.fuel.unit === 'liters' ? 'L' : 'gal'}` : t.receipt ? `Receipt, ${t.items.length} item${t.items.length === 1 ? '' : 's'}` : '', withDate ? dayName(t.date) : ''].filter(Boolean).join(' · ');
   return `<button class="row" ${t.receipt ? `data-receipt="${t.receipt}"` : `data-tx="${t.id}"`}><span class="ico">${esc(c.icon)}</span><span class="grow"><span class="line"><span class="name">${esc(t.note || c.name)}</span><span class="amt">${inc ? '+' : ''}${exact(t.amount_cents)}</span></span>${meta ? `<span class="sub">${esc(meta)}</span>` : ''}</span></button>`;
 }
 function dayName(d) {
@@ -437,7 +574,7 @@ function dayName(d) {
 function dayGroups(list) {
   const days = {};
   list.forEach(t => (days[t.date] ||= []).push(t));
-  return Object.entries(days).map(([d, ts]) => `<h3>${dayName(d)}</h3><div class="card list">${ts.map(t => txRow(t)).join('')}</div>`).join('');
+  return Object.entries(days).map(([d, ts]) => `<h3>${dayName(d)}</h3><div class="card list">${purchases(ts).map(t => txRow(t)).join('')}</div>`).join('');
 }
 const catOptions = (sel, ok = c => !c.archived) => {
   const opt = (c, kid) => `<option value="${c.id}" ${c.id === sel ? 'selected' : ''}>${kid ? '   – ' : esc(c.icon) + ' '}${esc(c.name)}</option>`;
@@ -483,7 +620,8 @@ async function runSearch() {
     if (n !== runSearch.n || b0 !== bid || tab !== 'activity' || !filtering()) return;
     found = d.transactions;
     const totals = [d.expense && `${exact(d.expense)} spent`, d.income && `${exact(d.income)} income`].filter(Boolean).join(', ');
-    $('#results').innerHTML = `<p class="sub found">${d.count ? `${d.count} transaction${d.count === 1 ? '' : 's'}${totals ? ' · ' + totals : ''}${d.count > found.length ? ` · showing the newest ${found.length}` : ''}` : ''}</p>` +
+    const shown = d.count > found.length ? d.count : purchases(found).length;  // a receipt's shares are one purchase
+    $('#results').innerHTML = `<p class="sub found">${d.count ? `${shown} transaction${shown === 1 ? '' : 's'}${totals ? ' · ' + totals : ''}${d.count > found.length ? ` · showing the newest ${found.length}` : ''}` : ''}</p>` +
       (d.count ? dayGroups(found) : '<div class="card empty"><p>Nothing matches.</p><button class="ghost" data-act="clearfilters">Clear search</button></div>');
   } catch (e) { if (n === runSearch.n && $('#results')) $('#results').innerHTML = `<p class="err">${esc(e.message)}</p>`; }
 }
@@ -587,21 +725,21 @@ function trendView() {
   if (!trend) return '<p class="empty">Loading…</p>';
   const all = t => Object.values(t.by).reduce((a, b) => a + b, 0);
   const inCat = id => { const ids = [id, ...data.categories.filter(c => c.parent === id).map(c => c.id)]; return t => ids.reduce((a, i) => a + (t.by[i] || 0), 0); };
-  const val = trendCat === '' ? all : trendCat === 'income' ? t => t.income : inCat(trendCat);
+  const val = trendCat === '' ? all : trendCat === 'income' ? t => t.income : trendCat === 'saved' ? t => t.income - all(t) : inCat(trendCat);
   const firstIdx = trend.findIndex(t => t.income || all(t));
   if (firstIdx < 0) return '<div class="card empty"><p>Trends appear once you have some transactions.</p><button class="ghost" data-act="add">Add one</button></div>';
   // Averages use complete months only, from the first month with any activity.
   const done = trend.slice(firstIdx, -1), avg = f => done.length ? Math.round(done.reduce((a, t) => a + f(t), 0) / done.length) : null;
-  const vals = trend.map(val), max = Math.max(...vals, 1), now = vals.at(-1), top = done.length ? done.reduce((a, t) => val(t) > val(a) ? t : a) : null;
+  const vals = trend.map(val), max = Math.max(...vals.map(Math.abs), 1), now = vals.at(-1), top = done.length ? done.reduce((a, t) => val(t) > val(a) ? t : a) : null;
   const tops = data.categories.filter(c => !c.parent).map(c => ({...c, f: inCat(c.id)})).map(c => ({...c, total: trend.reduce((a, t) => a + c.f(t), 0)})).filter(c => c.total).sort((a, b) => b.total - a.total);
-  const name = trendCat === '' ? 'Spending' : trendCat === 'income' ? 'Income' : data.categories.find(c => c.id === trendCat)?.name ?? '';
+  const name = trendCat === '' ? 'Spending' : trendCat === 'income' ? 'Income' : trendCat === 'saved' ? 'Saved' : data.categories.find(c => c.id === trendCat)?.name ?? '';
   const bars = trend.map((t, i) => {
     const cur = i === trend.length - 1, label = `${mName(t.m, true)}${cur ? ' so far' : ''}: ${money(vals[i])}`;
-    return `<button class="bar ${cur ? 'cur' : ''}" data-bar="${i}" aria-label="${esc(label)}"><span class="tip">${esc(label)}</span><i style="height:${vals[i] ? Math.max(1.5, vals[i] / max * 100) : 0}%"></i><em>${mName(t.m)}</em></button>`;
+    return `<button class="bar ${cur ? 'cur' : ''}" data-bar="${i}" aria-label="${esc(label)}"><span class="tip">${esc(label)}</span><i class="${vals[i] < 0 ? 'neg' : ''}" style="height:${vals[i] ? Math.max(1.5, Math.abs(vals[i]) / max * 100) : 0}%"></i><em>${mName(t.m)}</em></button>`;
   }).join('');
   const spark = f => { const v = trend.map(f), m = Math.max(...v, 1); return `<span class="spark" aria-hidden="true">${v.map((x, i) => `<i class="${i === v.length - 1 ? 'cur' : ''}" style="height:${x ? Math.max(6, x / m * 100) : 0}%"></i>`).join('')}</span>`; };
   const a = avg(val);
-  return `<div class="trendbar"><select name="trendcat" aria-label="Show"><option value="">All spending</option><option value="income" ${trendCat === 'income' ? 'selected' : ''}>Income</option>${catOptions(trendCat, () => true)}</select>
+  return `<div class="trendbar"><select name="trendcat" aria-label="Show"><option value="">All spending</option><option value="income" ${trendCat === 'income' ? 'selected' : ''}>Income</option><option value="saved" ${trendCat === 'saved' ? 'selected' : ''}>Saved (income − spending)</option>${catOptions(trendCat, () => true)}</select>
       <div class="seg" role="radiogroup" aria-label="Period">${[6, 12, 24].map(n => `<label><input type="radio" name="trendn" value="${n}" ${n === trendN ? 'checked' : ''}><span>${n} mo</span></label>`).join('')}</div></div>
     <section class="stats tri"><div class="card"><span class="sub">Monthly average</span><strong>${a === null ? '–' : money(Math.round(a / 100) * 100)}</strong></div><div class="card"><span class="sub">Highest month</span><strong>${top && val(top) ? money(val(top)) : '–'}</strong><span class="sub">${top && val(top) ? mName(top.m, true) : ''}</span></div><div class="card"><span class="sub">This month so far</span><strong>${money(now)}</strong></div></section>
     <section class="card pad"><div class="line"><h2>${esc(name)} by month</h2><span class="sub">up to ${money(max === 1 ? 0 : max)}</span></div><div class="chart" data-n="${trend.length}">${bars}</div>
@@ -642,16 +780,30 @@ const recurringCard = () => `<section class="card list"><div class="chead"><h2>R
   ruleRow(x, `${FREQS[x.freq]} · ${x.paused ? 'Paused' : x.next ? 'next ' + dayName(x.next) : 'Ended'}`)).join('') || '<p class="empty">Rent, paychecks and subscriptions can add themselves.</p>'}</section>`;
 
 /* ---------- receipts ---------- */
-const MAX_PHOTOS = 4;
+const MAX_PHOTOS = 4, MAX_PIECES = 6;
 async function shrink(file) {
   // Re-encoding keeps uploads small and drops location data from the photo.
   let img;
   try { img = await createImageBitmap(file); } catch { throw Error(/heic|heif/i.test(file.type + file.name) ? "This browser can't read HEIC photos. Use Safari, or save it as a JPEG first." : "That file isn't an image this browser can read."); }
-  const k = Math.min(1, 1100 / Math.min(img.width, img.height), 3600 / Math.max(img.width, img.height));
+  // A long screenshot keeps its text size, and is cut into pieces when it's sent (pieces()).
+  const tall = img.height / img.width > 1.8;
+  const k = Math.min(1, 1100 / Math.min(img.width, img.height), (tall ? 14000 : 3600) / Math.max(img.width, img.height));
   const c = document.createElement('canvas');
   c.width = Math.round(img.width * k); c.height = Math.round(img.height * k);
   const g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height); g.drawImage(img, 0, 0, c.width, c.height);
   return c;
+}
+// Vision models read a very tall image poorly, or not at all, so long screenshots go as overlapping pieces of a
+// normal shape, like photos of a long receipt taken top to bottom.
+function pieces(c) {
+  const h = Math.round(c.width * 1.5);
+  if (c.height <= h * 1.2) return [c];
+  const n = Math.ceil((c.height - h) / (h * .88)) + 1, step = (c.height - h) / (n - 1);
+  return Array.from({length: n}, (_, i) => {
+    const t = document.createElement('canvas'); t.width = c.width; t.height = h;
+    t.getContext('2d').drawImage(c, 0, Math.round(i * step), c.width, h, 0, 0, c.width, h);
+    return t;
+  });
 }
 function scanSheet(kind = '') {
   if (!S.scanning) {
@@ -662,14 +814,16 @@ function scanSheet(kind = '') {
   }
   let taken = '';
   const shots = [], pump = kind === 'pump', most = pump ? 1 : MAX_PHOTOS, touch = matchMedia('(pointer:coarse)').matches;
-  const f = sheet(pump ? 'Scan a gas pump' : 'Scan a receipt', `<p class="sub">${pump ? 'After fueling, fill the photo with the sale, gallons and price. Tilt to avoid glare.' : 'Lay it flat in good light and get the whole receipt in. For a long one, add photos from top to bottom.'}</p>
+  const f = sheet(pump ? 'Scan a gas pump' : 'Scan a receipt', `<p class="sub">${pump ? 'After fueling, fill the photo with the sale, gallons and price. Tilt to avoid glare.' : 'Lay it flat in good light and get the whole receipt in. For a long one, add photos from top to bottom. Screenshots of online orders work too.'}</p>
     <div class="shots"></div>${touch ? '' : '<p class="sub">You can also drag an image here or paste one.</p>'}
     ${data.accounts.some(a => !a.archived) ? `<label>Account<select name="account"><option value="">${pump ? 'Use the default' : 'Work it out from the receipt'}</option>${acctOptions()}</select></label>` : ''}
     <div class="pick">${touch ? `<label class="ghost">${icon('camera')} Take photo<input type="file" accept="image/*" capture="environment" hidden></label>` : ''}<label class="ghost">${icon('upload')} Upload image<input type="file" accept="image/*" ${pump ? '' : 'multiple'} hidden></label></div>`, {
     label: 'Scan',
     save: async fd => {
       if (!shots.length) throw Error('Add a photo first.');
-      const b0 = bid, r = await api('POST', 'receipts', {images: shots.map(c => c.toDataURL('image/jpeg', .85).split(',')[1]), account_id: fd.get('account') || null, ...(pump ? {kind, taken} : {})});
+      const sent = shots.flatMap(pieces);
+      if (sent.length > MAX_PIECES) throw Error('These screenshots are too long to read together. Remove one, or scan one order at a time.');
+      const b0 = bid, r = await api('POST', 'receipts', {images: sent.map(c => c.toDataURL('image/jpeg', .85).split(',')[1]), account_id: fd.get('account') || null, ...(pump ? {kind, taken} : {})});
       $('#sheet').close(); await load();
       if (b0 === bid) toast(pump ? 'Reading the pump' : 'Reading your receipt');
       return true;
@@ -755,7 +909,32 @@ async function openReceipt(id) {
     $('#byhand').onclick = () => reviewReceipt({...blankReceipt(), status: 'failed', images: x.images, account_id: x.account_id, ...(x.kind === 'pump' ? {kind: 'pump', date: x.taken, items: [{k: -1, name: 'Fuel', amount_cents: 0, category_id: null}]} : {})}, id, b0, photos, del);
     return;
   }
+  if (x.status === 'saved') return viewReceipt(x, id, b0, photos, del);
   reviewReceipt(x, id, b0, photos, del);
+}
+// A saved receipt, to look at. Edit opens it in the editor.
+function viewReceipt(x, id, b0, photos, del) {
+  const pump = x.kind === 'pump', fuel = x.fuel;
+  const sub = x.items.reduce((t, i) => t + i.amount_cents, 0);
+  const part = 'tax_cents' in x ? [['Tax', x.tax_cents], ['Tips and fees', x.fees_cents], ['Discounts', -(x.discount_cents || 0)]] : [['Tax, tips and discounts', x.extra_cents]];
+  const gift = x.credit_cents && x.count_credit === false ? x.credit_cents : 0, total = sub + (x.extra_cents || 0);
+  const row = (label, cents, cls = '') => `<div class="setrow ${cls}"><span>${label}</span><span class="num">${exact(cents)}</span></div>`;
+  const items = x.items.map(i => { const c = catName(i.category_id);
+    return `<div class="setrow"><span>${esc(i.name)}<br><span class="sub">${esc(c.icon)} ${esc(c.name)}</span></span><span class="num">${exact(i.amount_cents)}</span></div>`; }).join('');
+  const about = [dayName(x.date), acctName(x.account_id), bid && x.by_id ? byName(x) : ''].filter(Boolean).map(esc).join(' · ');
+  sheet(esc(x.merchant || (pump ? 'Gas' : 'Receipt')), `
+    <p class="sub">${about}</p>
+    ${fuel ? `<p class="num">${[fuel.quantity && `${fuel.quantity.toFixed(3)} ${fuel.unit || 'units'}`, fuel.price && `$${fuel.price.toFixed(3)} each`, esc(fuel.grade)].filter(Boolean).join(' · ')}</p>` : ''}
+    <div class="receiptview">${items}</div>
+    <div class="receiptview totals">${pump && !x.extra_cents ? '' : row('Subtotal', sub) + part.filter(([, v]) => v).map(([l, v]) => row(l, v)).join('')}
+      ${gift ? `${row('Paid with a gift card, not counted', -gift)}` : ''}
+      ${row('<b>Total</b>', total - gift, 'strong')}</div>
+    ${x.credit_cents && !gift ? `<p class="sub">${exact(x.credit_cents)} of this was paid with a gift card, store credit or points, and counts as spending.</p>` : ''}
+    ${x.images ? `<details><summary>Show photo</summary><div class="photos">${photos(x.images)}</div></details>` : ''}
+    <button type="button" class="btn" id="editreceipt">Edit</button>`,
+    {del, delLabel: pump ? 'Delete' : 'Delete receipt', doneDel: 'Deleted', undo: `restore/receipts/${id}`});
+  $('#sheet').classList.add('wide');
+  $('#editreceipt').onclick = () => reviewReceipt(x, id, b0, photos, del);
 }
 const blankReceipt = () => ({status: 'new', merchant: '', date: today(), date_sure: true, extra_cents: 0, images: 0, items: [{k: -1, name: '', amount_cents: 0, category_id: null}]});
 const manualReceipt = () => reviewReceipt(blankReceipt(), null, bid, () => '', null);
@@ -765,36 +944,50 @@ function reviewReceipt(x, id, b0, photos, del) {
   // Show what deserves a look: new items and inconsistencies. Familiar ones are tucked away.
   const focus = x.status === 'review' && !pump;
   let items = x.items.map(i => ({...i, known: focus && i.by === 'memory'})), showKnown = false;
+  // Receipts saved before these were separate have one amount: shown as tax if it added, as a discount if it took off.
+  const part = 'tax_cents' in x ? {tax: x.tax_cents, fees: x.fees_cents || 0, discount: x.discount_cents || 0}
+    : {tax: Math.max(x.extra_cents || 0, 0), fees: 0, discount: Math.max(-(x.extra_cents || 0), 0)};
   const f = sheet(pump ? (saved ? 'Gas' : 'Review gas') : saved ? 'Receipt' : x.status === 'review' ? 'Review receipt' : 'Enter a receipt', `
-    ${x.duplicate && !saved ? '<p class="warn">⚠ You already saved one with this store, date and total. Discard this if it\'s the same.</p>' : ''}${x.note ? `<p class="err">${esc(x.note)}</p>` : ''}
+    ${x.duplicate && !saved ? '<p class="warn">⚠ You already saved one with this store, date and total. Discard this if it\'s the same.</p>' : ''}${x.note ? `<p class="err">${esc(x.note)}</p>` : ''}${!saved ? (x.checks || []).map(c => `<p class="warn">⚠ ${esc(c)}</p>`).join('') : ''}
     ${x.images ? `<details><summary>Show photo</summary><div class="photos">${photos(x.images)}</div></details>` : ''}
     ${fuel ? `<p class="num">${[fuel.quantity && `${fuel.quantity.toFixed(3)} ${fuel.unit || 'units'}`, fuel.price && `$${fuel.price.toFixed(3)} each`, esc(fuel.grade)].filter(Boolean).join(' · ')}</p>${saved ? '' : fuel.checked === true ? '<p class="sub">✓ The numbers on the pump agree with each other.</p>' : `<p class="warn">⚠ ${fuel.checked === false ? "The sale, quantity and price don't agree. Check the amount against the photo." : fuel.total_read ? "The amount couldn't be confirmed from the other numbers, so check it." : "The sale amount couldn't be read, so this was worked out. Check it."}</p>`}` : ''}
     <div class="half"><label>${pump ? 'Station (optional)' : 'Store'}<input name="merchant" maxlength="60" autocomplete="off" value="${esc(x.merchant)}"></label><label><span>Date${!saved && !x.date_sure ? ' <b class="warn">check</b>' : ''}</span><input type="date" name="date" value="${x.date}"></label></div>
     ${acctField(x.account_id ?? (x.status === 'saved' ? null : x.status === 'review' ? x.account_id : defaultAcct()))}${!saved && x.last4 && !x.account_id ? `<p class="sub">The receipt shows a card ending in ${esc(x.last4)}.</p>` : ''}
     <p id="unsure" aria-live="polite"></p><p id="allgood" class="sub"></p><div id="lines"></div>
     <button type="button" class="link" id="addline" ${pump ? 'hidden' : ''}>Add an item</button>
-    <label class="extra" ${pump && !x.extra_cents ? 'hidden' : ''}><span>Tax, tips and discounts</span><input name="extra" inputmode="decimal" autocomplete="off" value="${x.extra_cents ? (x.extra_cents / 100).toFixed(2) : ''}" placeholder="0.00"></label>
-    <p id="sumline" class="num"></p><p class="sub">${pump ? '' : 'Each category becomes one transaction, with tax and discounts shared between them. '}Ledger learns each item when you save.${x.images ? ' The photo is erased 14 days after scanning; the items stay.' : ''}</p>`, {
+    <div class="thirds" ${pump && !x.extra_cents ? 'hidden' : ''}>${[['tax', 'Tax', part.tax], ['fees', 'Tips and fees', part.fees], ['discount', 'Discounts', part.discount]].map(([n, label, v]) =>
+      `<label>${label}<input name="${n}" inputmode="decimal" autocomplete="off" value="${v ? (v / 100).toFixed(2) : ''}" placeholder="0.00"></label>`).join('')}</div>
+    ${x.credit_cents ? `<label class="check"><input type="checkbox" name="countcredit" ${(saved ? x.count_credit !== false : S.user.settings.count_gift_cards !== false) ? 'checked' : ''}><span>Count the ${exact(x.credit_cents)} paid with a gift card as spending<span class="sub hint">Gift cards, store credit and points all count here. Leave this off to count only what was charged.</span></span></label>` : ''}
+    <p id="sumline" class="num"></p><p class="sub">${pump ? '' : 'Each category becomes one transaction, with tax, tips and discounts shared between them. '}Ledger learns each item when you save.${x.images ? ' The photo is erased 60 days after scanning; the items stay.' : ''}</p>`, {
     label: saved ? 'Save changes' : 'Save', del, delLabel: saved ? (pump ? 'Delete' : 'Delete receipt') : 'Discard', doneDel: 'Deleted', undo: id && `restore/receipts/${id}`,
     save: async fd => {
       if (!items.length) throw Error('Add at least one item.');
       if (items.some(i => !i.category_id)) { $('.line.ask', f)?.scrollIntoView({block: 'center'}); throw Error('Choose a category for every item.'); }
       if (items.some(i => !i.name.trim())) { if ($('#known')) $('#known').open = true; throw Error('Every item needs a name.'); }
       if (items.some(i => !i.amount_cents)) { if ($('#known')) $('#known').open = true; } if (items.some(i => !i.amount_cents)) throw Error('Every item needs an amount, like 12.50.');
-      const extra = signed(fd.get('extra'));
-      if (Number.isNaN(extra)) throw Error('Enter tax, tips and discounts as a number, like 3.91 or -2.00.');
-      await api(id ? 'PUT' : 'POST', 'receipts/' + (id || 'manual'), {merchant: fd.get('merchant'), date: fd.get('date'), extra_cents: extra, account_id: fd.get('account') || null, items: items.map(({k, name, amount_cents, category_id}) => ({k, name, amount_cents, category_id}))}, b0);
+      const [tax, fees, discount] = ['tax', 'fees', 'discount'].map(n => signed(fd.get(n)));
+      if ([tax, fees, discount].some(Number.isNaN)) throw Error('Enter tax, tips and discounts as amounts, like 3.91.');
+      await api(id ? 'PUT' : 'POST', 'receipts/' + (id || 'manual'), {merchant: fd.get('merchant'), date: fd.get('date'), tax_cents: tax, fees_cents: Math.abs(fees), discount_cents: Math.abs(discount), ...(x.credit_cents ? {credit_cents: x.credit_cents, count_credit: fd.get('countcredit') === 'on'} : {}), account_id: fd.get('account') || null, items: items.map(({k, name, amount_cents, category_id}) => ({k, name, amount_cents, category_id}))}, b0);
+      if (x.credit_cents) S.user.settings.count_gift_cards = fd.get('countcredit') === 'on';
+      const m = String(fd.get('date')).slice(0, 7);
+      if (m !== month) {  // filed under another month, such as an online order from weeks ago: say where it went
+        $('#sheet').close(); await load();
+        toast(`Saved in ${mName(m, true)}`, () => { month = m; return load(); }, 'Show');
+        return true;
+      }
     }});
   $('#sheet').classList.add('wide');
   const signed = v => { v = String(v ?? '').trim(); const neg = /^[-−]/.test(v), c = toCents(v.replace(/^[-−]/, '')); return neg ? -c : c; };
   const ok = c => !c.archived || used.includes(c.id);
   const totals = () => {
-    const left = items.filter(i => !i.category_id).length, add = items.reduce((t, i) => t + (i.amount_cents || 0), 0) + (signed(f.elements.extra.value) || 0);
+    const v = n => signed(f.elements[n].value) || 0;
+    const left = items.filter(i => !i.category_id).length, add = items.reduce((t, i) => t + (i.amount_cents || 0), 0) + v('tax') + Math.abs(v('fees')) - Math.abs(v('discount'));
     const fresh = focus ? items.filter(i => !i.known).length : 0;
     $('#unsure').textContent = left ? `${left} item${left === 1 ? ' needs' : 's need'} a category` : '';
     $('#allgood').textContent = !focus || left ? '' : fresh ? `${fresh} item${fresh === 1 ? '' : 's'} to check` : x.duplicate ? '' : '✓ Nothing new here. Check the date and total, then save.';
     const off = x.total_cents ? add - x.total_cents : 0;
-    $('#sumline').innerHTML = `<b>Total ${exact(add)}</b>${off ? ` <span class="warn">⚠ The receipt says ${exact(x.total_cents)}. Check for a missed or misread item.</span>` : ''}`;
+    const gift = x.credit_cents && !f.elements.countcredit.checked ? x.credit_cents : 0;
+    $('#sumline').innerHTML = `<b>Total ${exact(add)}</b>${gift ? ` · ${exact(add - gift)} counts as spending` : ''}${off ? ` <span class="warn">⚠ The receipt says ${exact(x.total_cents)}. Check for a missed or misread item.</span>` : ''}`;
   };
   const draw = () => {
     const row = (i, n) => {
@@ -821,7 +1014,8 @@ function reviewReceipt(x, id, b0, photos, del) {
     const i = items[e.target.closest('[data-n]')?.dataset.n];
     if (e.target.name === 'n') i.name = e.target.value;
     if (e.target.name === 'a') i.amount_cents = signed(e.target.value) || 0;
-    if (['a', 'extra'].includes(e.target.name)) totals();
+    if (['a', 'tax', 'fees', 'discount'].includes(e.target.name)) totals();
+    if (e.target.name === 'countcredit') totals();
   };
   // Past choices fill in categories as you type names, with or without AI.
   f.addEventListener('change', async e => {
@@ -961,12 +1155,15 @@ async function backupNow() {
 const monthWord = n => { const d = new Date(); return new Date(d.getFullYear(), d.getMonth() + n, 1).toLocaleDateString('en-US', {month: 'long'}); };
 const whenField = () => `<label>Applies<select name="when"><option value="now">From ${monthWord(0)} on</option><option value="next">From ${monthWord(1)} on</option><option value="all">All months, including past ones</option></select></label>`;
 function budget() {
-  const b = data.settings.budget_now, a = assignedNow(), live = data.categories.filter(c => !c.archived);
+  const fromIncome = !!data.settings.from_income, income = sum(data.transactions.filter(t => t.kind === 'income'));
+  const b = fromIncome ? income : data.settings.budget_now, a = assignedNow(), live = data.categories.filter(c => !c.archived);
   const catRow = (c, kid) => `<div class="setcat ${kid ? 'kid' : ''}"><button class="row" data-cat="${c.id}">${kid ? "" : `<span class="ico">${esc(c.icon || "•")}</span>`}<span class="grow"><span class="line"><span class="name">${esc(c.name)}</span><span class="amt sub">${c.limit_now ? money(c.limit_now) : 'No budget'}${c.limit_next !== c.limit_now ? ` → ${c.limit_next ? money(c.limit_next) : 'none'}` : ''}</span></span></span></button>${kid ? '' : `<button class="mini" data-sub="${c.id}" aria-label="Add sub-category to ${esc(c.name)}">+ Sub</button>`}</div>`;
   const status = !b ? `${money(a)} assigned to categories` : a > b ? `⚠ Categories add up to ${money(a)}, which is ${money(a - b)} over your budget` : `${money(a)} assigned to categories, ${money(b - a)} unassigned`;
   return `<div class="settings"><div class="stack">
     <section class="card pad"><div><h2>Spending budget${bid ? ': ' + esc(cur_budget().name) : ''}</h2><p class="sub">The most you want to spend each month.${bid ? ' Shared with everyone in this budget.' : ''}</p></div>
-      <form data-form="budget"><div class="inline"><input name="budget" inputmode="decimal" placeholder="$0" autocomplete="off" aria-label="Monthly spending budget" value="${plain(b)}"><button type="submit" class="btn">Save</button></div>${whenField()}${data.settings.budget_next !== b ? `<p class="sub">Changes to ${money(data.settings.budget_next)} next month.</p>` : ''}<p class="err" role="alert"></p></form>
+      <div class="seg" role="radiogroup" aria-label="Budget is"><label><input type="radio" name="budgetmode" value="fixed" ${fromIncome ? '' : 'checked'}><span>A fixed amount</span></label><label><input type="radio" name="budgetmode" value="income" ${fromIncome ? 'checked' : ''}><span>This month's income</span></label></div>
+      ${fromIncome ? `<p class="sub">Each month, you can spend what's come in that month: ${money(income)} so far in ${mName(month, true)}. It grows as you record income, so it starts small until payday.</p>` : ''}
+      <form data-form="budget" ${fromIncome ? 'hidden' : ''}><div class="inline"><input name="budget" inputmode="decimal" placeholder="$0" autocomplete="off" aria-label="Monthly spending budget" value="${plain(b)}"><button type="submit" class="btn">Save</button></div>${whenField()}${data.settings.budget_next !== b ? `<p class="sub">Changes to ${money(data.settings.budget_next)} next month.</p>` : ''}<p class="err" role="alert"></p></form>
       ${b ? meter(a, b).replace(' near', '') : ''}<p class="sub">${status}</p></section>
     <section class="card list"><div class="chead"><h2>Categories</h2><button class="link" data-act="newcat">Add category</button></div>
       ${live.filter(c => !c.parent).map(c => catRow(c) + live.filter(k => k.parent === c.id).map(k => catRow(k, true)).join('')).join('') || '<p class="empty">No categories yet.</p>'}</section>
@@ -978,7 +1175,7 @@ function budget() {
 function settings() {
   const tabs = Object.keys(SETTABS).filter(t => t !== 'admin' || S.user.is_admin);
   if (!tabs.includes(setTab)) setTab = 'general';
-  const nav = `<div class="seg statnav settabs">${tabs.map(t => `<button type="button" data-set="${t}" ${t === setTab ? 'aria-current="true"' : ''}>${SETTABS[t]}${t === 'admin' && backupBad(S.backup) ? ' ⚠' : ''}</button>`).join('')}</div>`;
+  const nav = `<div class="seg statnav settabs">${tabs.map(t => `<button type="button" data-set="${t}" ${t === setTab ? 'aria-current="true"' : ''}>${SETTABS[t]}${t === 'admin' && backupBad(S.backup) ? ' ⚠' : t === 'admin' && S.updates?.available ? ' •' : ''}</button>`).join('')}</div>`;
   return nav + {general: setGeneral, sharing: setSharing, receipts: setReceipts, admin: setAdmin}[setTab]();
 }
 function setGeneral() {
@@ -990,6 +1187,8 @@ function setGeneral() {
       <button class="ghost" data-act="encryption">Turn ${S.user.encrypted ? 'off' : 'on'} encryption</button><button class="ghost" data-act="password">Change password</button>${S.user.encrypted ? '<button class="ghost" data-act="recovery">New recovery code</button>' : ''}<button class="ghost" data-act="signout">Sign out</button></section>
   </div><div class="stack">
     ${twoFactorCard()}
+    ${passkeysCard()}
+    ${appLockCard()}
     ${pushCard()}
     <section class="card pad"><h2>Appearance</h2><div class="seg" role="radiogroup" aria-label="Theme">${['light', 'dark', 'system'].map(t => `<label><input type="radio" name="theme" value="${t}" ${t === th ? 'checked' : ''}><span>${t[0].toUpperCase() + t.slice(1)}</span></label>`).join('')}</div></section>
     <section class="card pad"><div class="setrow"><div><h2>Recently deleted</h2><p class="sub">${trash ? (trashCount() ? `${trashCount()} item${trashCount() === 1 ? '' : 's'} you can restore` : 'Nothing to restore') : ''}</p></div><button class="ghost" data-act="trash" ${trashCount() ? '' : 'disabled'}>View</button></div></section>
@@ -1006,14 +1205,65 @@ const setReceipts = () => `<div class="settings even"><div class="stack">
   </div><div class="stack">
     <section class="card pad"><div><h2>Remembered items</h2><p class="sub">What Ledger has learned from receipts you've saved, used to sort the next ones.</p></div><button class="ghost" data-act="memory">View remembered items</button></section>
   </div></div>`;
+/* Updates, on servers set up with install.sh. S.updates is null where updates are managed another way. */
+let updWait = 0;
+const when = t => t ? new Date(t * 1000).toLocaleString('en-US', {month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit'}) : 'Never';
+const updBusy = u => u && (u.requested || u.status === 'updating');
+function updatesCard() {
+  const u = S.updates;
+  if (!u) return '';
+  const busy = updBusy(u) || updWait;
+  const note = busy ? `<p class="sub">${u.status === 'updating' || updWait === 2 ? 'Updating… Ledger restarts in a moment, and this page reloads when it’s back.' : updWait === 3 ? 'Changing channel…' : 'Checking…'}</p>`
+    : u.status === 'failed' ? `<p class="err">${esc(u.message || 'The last update failed.')}</p>`
+    : u.message && !u.available && !/^Updated to/.test(u.message) ? `<p class="sub">${esc(u.message)}</p>` : '';
+  return `<section class="card pad"><div><h2>Updates</h2><p class="sub">${u.available ? `Ledger ${esc(u.latest)} is available.` : 'Ledger is up to date.'}${u.auto ? ' New releases install themselves daily.' : ''}</p></div>
+    <div class="setrow"><span>This version</span><b>${esc(u.current || 'Unknown')}</b></div>
+    <div class="setrow"><span>Newest release</span><span>${esc(u.latest || '—')}</span></div>
+    <div class="setrow"><span>Channel</span><span>${u.channel === 'beta' ? 'Beta' : 'Main'}<button class="mini" data-act="channel" ${busy ? 'disabled' : ''}>Change</button></span></div>
+    <div class="setrow"><span>Last checked</span><span>${when(u.checked)}</span></div>${note}
+    ${u.available ? `<button class="btn" data-act="update" ${busy ? 'disabled' : ''}>Update to ${esc(u.latest)}</button>` : ''}<button class="ghost" data-act="checkupdates" ${busy ? 'disabled' : ''}>Check now</button></section>`;
+}
+async function askUpdates(action, channel) {
+  try { await api('POST', 'updates', {action, channel}); } catch (x) { updWait = 0; toast(x.message); render(); return; }
+  const from = S.updates.current, until = Date.now() + 10 * 60e3;
+  updWait = {update: 2, channel: 3}[action] || 1; render();
+  await new Promise(r => setTimeout(r, 2000));
+  while (Date.now() < until) {
+    let u = null;
+    try { u = await api('GET', 'updates'); } catch (x) { /* restarting */ }
+    if (u && !updBusy(u)) {
+      updWait = 0; S.updates = u;
+      if (u.current !== from) { toast(`Updated to ${u.current}`); setTimeout(() => location.reload(), 800); return; }
+      if (u.status === 'failed') toast('The update didn’t work. Nothing changed.');
+      else if (action === 'check') toast(u.available ? `${u.latest} is available` : 'Ledger is up to date');
+      else if (action === 'channel') toast(u.channel === channel ? `Following ${channel === 'beta' ? 'beta' : 'main'}${u.available ? `. ${u.latest} is available` : ''}` : (u.message || 'The channel didn’t change'));
+      if (tab === 'settings') render();
+      return;
+    }
+    await new Promise(r => setTimeout(r, 2500));
+  }
+  updWait = 0; toast('Still working. Check again in a few minutes.'); render();
+}
+function channelSheet() {
+  const u = S.updates, cur = u.channel === 'beta' ? 'beta' : 'main';
+  sheet('Update channel', `<p class="sub">Which releases this server is offered. Changing it installs nothing by itself.</p>
+    <label class="check"><input type="radio" name="channel" value="main" ${cur === 'main' ? 'checked' : ''}><span>Main<span class="sub hint">Releases that have already run as a beta. The steady choice.</span></span></label>
+    <label class="check"><input type="radio" name="channel" value="beta" ${cur === 'beta' ? 'checked' : ''}><span>Beta<span class="sub hint">New versions first, before they reach main. They’ve been tested, but may still have rough edges.</span></span></label>
+    ${cur === 'beta' && /-beta\./.test(u.current || '') ? `<p class="sub">Going back to main keeps ${esc(u.current)} until main has a newer release; then updates follow main.</p>` : ''}`, {
+    label: 'Use this channel', done: 'Changing channel…', save: f => { const ch = f.get('channel'); if (ch !== cur) askUpdates('channel', ch); }});
+}
+const updateSheet = () => sheet(`Update to ${esc(S.updates.latest)}?`, `<p>Ledger backs up all data first, then restarts with the new version. It’s unavailable for a few seconds, and everyone stays signed in.</p><p class="sub">If the new version doesn’t start, Ledger goes back to ${esc(S.updates.current || 'this version')} by itself, with the data as it was.</p>`,
+  {label: 'Update now', save: () => { askUpdates('update'); }});
+
 const setAdmin = () => `<div class="settings even"><div class="stack">
     <section class="card pad"><div><h2>People</h2><p class="sub">Everyone has their own private budget.</p></div>
       ${people ? people.people.map(p => `<div class="setrow"><span>${esc(p.name)} <span class="sub">${esc(p.username)}${p.is_admin ? ' · Admin' : ''}${p.totp_on ? ' · 2FA' : ''}</span></span>${p.id === S.user.id ? '' : `<span>${p.totp_on ? `<button class="mini" data-off2fa="${p.id}">Turn off 2FA</button>` : ''}${p.encrypted ? '' : `<button class="mini" data-reset="${p.id}">Reset password</button>`}<button class="mini danger" data-person="${p.id}">Remove</button></span>`}</div>`).join('') + people.invites.map(i => `<div class="setrow"><span class="sub">Invitation, expires ${new Date(i.expires * 1000).toLocaleDateString()}</span><button class="mini danger" data-invite="${i.id}">Cancel</button></div>`).join('') : '<p class="sub">Loading…</p>'}
       <button class="ghost" data-act="invite">Invite someone</button></section>
   </div><div class="stack">
     ${backupCard()}
+    ${updatesCard()}
     <section class="card pad"><div><h2>Security</h2><p class="sub">Applies to everyone on this server.</p></div>
-      <div class="setrow"><span>Require HTTPS</span><b>${S.https_required ? 'On' : 'Off'}</b></div><p class="sub">${S.https_required ? 'Plain HTTP redirects to HTTPS. Devices show a warning until they trust the Ledger certificate.' : 'Plain HTTP is allowed. Fine behind an HTTPS proxy; otherwise others on your network could read passwords and budgets.'}</p>
+      <div class="setrow"><span>Require HTTPS</span><b>${S.https_required ? 'On' : 'Off'}</b></div><p class="sub">${S.https_required ? 'Plain HTTP redirects to HTTPS, through your reverse proxy.' : 'Plain HTTP is allowed. Behind a reverse proxy that adds HTTPS, that\'s fine; otherwise others on your network could read passwords and budgets.'}</p>
       <div class="setrow"><span>Require two-factor sign-in</span><b>${S.require_2fa ? 'On' : 'Off'}</b></div><p class="sub">${S.require_2fa ? 'Everyone must use a code from an authenticator app to sign in.' : 'Each person decides for themselves.'}</p><button class="ghost" data-act="require2fa">${S.require_2fa ? 'Stop requiring it' : 'Require it for everyone'}</button>
       <button class="ghost" data-act="https">${S.https_required ? 'Make HTTPS optional' : 'Require HTTPS'}</button></section>
   </div></div>`;
@@ -1177,14 +1427,14 @@ function manageShared(id) {
 }
 function httpsSheet() {
   const off = S.https_required;
-  if (!off && !S.https) return sheet('Require HTTPS?', `<p>Sign in over HTTPS first, so we know it works on this device. Then come back to this setting.</p><a class="btn" href="${esc(httpsUrl(''))}">Open over HTTPS</a>`, {});
+  if (!off && !S.https) return sheet('Require HTTPS?', `<p>Ledger gets HTTPS from a reverse proxy in front of it, such as Caddy or nginx. Open Ledger at its HTTPS address through that proxy, so we know it works, then come back to this setting.</p>`, {});
   sheet(off ? 'Make HTTPS optional?' : 'Require HTTPS?', `<p>${off ? 'People can then use http:// with no certificate. Without a proxy that adds HTTPS, others on your network could read passwords and budgets.' : 'Plain HTTP will redirect to HTTPS, and anyone signed in over plain HTTP will be signed out.'}</p>${cur}`, {
     label: off ? 'Make optional' : 'Require HTTPS',
     save: async fd => { await api('PUT', 'https', {required: !off, current: fd.get('current')}); await refresh(); }});
 }
 function encryptionSheet() {
   const on = S.user.encrypted;
-  sheet(`Turn ${on ? 'off' : 'on'} encryption?`, `<p>${on ? 'Anyone who gets the database file or a backup will be able to read your budgets, including any you share. The administrator will be able to reset your password.' : "You'll get a recovery code. If you lose it and your password, your data can't be recovered. Backups made while encryption was off stay readable until they expire."}</p>${cur}`, {
+  sheet(`Turn ${on ? 'off' : 'on'} encryption?`, `<p>${on ? 'Anyone who gets the database file or a backup will be able to read your budgets, including any you share. The administrator will be able to reset your password.' : "You'll get a recovery code. If you lose it and your password, your data can't be recovered. Backups made while encryption was off stay readable until they expire."}</p>${!on && passkeyList?.some(p => !p.unlocks) ? `<p class="warn">⚠ Passkeys made on devices that can't unlock encrypted data will be removed. You can add them again on a newer device.</p>` : ''}${cur}`, {
     label: `Turn ${on ? 'off' : 'on'}`,
     save: async fd => {
       const r = await api('PUT', 'encryption', {encrypted: !on, current: fd.get('current')});
@@ -1210,6 +1460,7 @@ function opened() {
   if (tab === 'trends') loadStats();
   if (tab !== 'settings') return;
   loadTrash();
+  if (setTab === 'general') loadPasskeys();
   if (S.user.is_admin && setTab === 'admin') {
     loadPeople();
     api('GET', 'backup').then(b => { S.backup = b; if (tab === 'settings') render(); }, () => {});
@@ -1233,11 +1484,12 @@ $('#app').addEventListener('click', async e => {
   else if (D.manage) manageShared(D.manage);
   else if (D.reset) resetPerson(D.reset);
   else if (D.off2fa) remove2faSheet(D.off2fa);
+  else if (D.passkey) removePasskeySheet(D.passkey);
   else if (D.person) removePerson(D.person);
   else if (D.invite) { try { await api('DELETE', 'invites/' + D.invite); loadPeople(); } catch (x) { toast(x.message); } }
   else if (D.act) ({add: () => data && txSheet(), scan: () => scanSheet(), memory: memorySheet, scanning: scanningSheet, newaccount: () => accountSheet(), on2fa: () => setup2fa(false), off2fa: off2faSheet, backupcodes: backupCodesSheet, require2fa: require2faSheet, pushon: pushOn, pushtest: pushTest, pushoff: async () => { await pushOff(); toast('Notifications are off'); render(); }, newrule: () => txSheet(null, null, 'monthly'), trash: () => trash && trashSheet(),
     filters: () => { filtersOpen = !filtersOpen; $('.filters').hidden = !filtersOpen; b.setAttribute('aria-expanded', filtersOpen); },
-    clearfilters: () => { F = {...NOFILTER}; render(); }, newcat: () => catSheet(), retry: load, signout: signOut, password: passwordSheet, backup: backupNow, name: nameSheet, recovery: recoverySheet, invite, newshared: newShared, join: joinShared, https: httpsSheet, encryption: encryptionSheet,
+    clearfilters: () => { F = {...NOFILTER}; render(); }, newcat: () => catSheet(), retry: load, signout: signOut, password: passwordSheet, backup: backupNow, name: nameSheet, recovery: recoverySheet, invite, newshared: newShared, join: joinShared, https: httpsSheet, encryption: encryptionSheet, addpasskey: addPasskeySheet, update: updateSheet, checkupdates: () => askUpdates('check'), channel: channelSheet,
     theme: () => { setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'); render(); }})[D.act]?.();
 });
 $('#app').addEventListener('change', e => {
@@ -1245,6 +1497,11 @@ $('#app').addEventListener('change', e => {
   if (e.target.name === 'signin_alerts') api('PUT', 'alerts', {on: e.target.checked}).then(() => { S.user.settings.signin_alerts = e.target.checked; toast(e.target.checked ? 'Security alerts on' : 'Security alerts off'); }, x => { e.target.checked = !e.target.checked; toast(x.message); });
   if (e.target.matches('.switch')) openBudget(e.target.value);
   if (e.target.name === 'trendcat') { trendCat = e.target.value; render(); }
+  if (e.target.name === 'applock') {
+    const after = e.target.value === '' ? null : +e.target.value;
+    api('PUT', 'lock', {after}).then(() => { S.user.lock_after = after; toast(after === null ? 'App lock is off' : 'App lock is on for this device'); }, x => { toast(x.message); render(); });
+  }
+  if (e.target.name === 'budgetmode') api('PUT', 'settings', {from_income: e.target.value === 'income'}).then(load, x => toast(x.message));
   if (e.target.dataset.sf) { SF[e.target.dataset.sf] = e.target.value; $$('.sfcustom').forEach(x => x.hidden = SF.period !== 'custom'); loadStats(); }
   if (e.target.name === 'trendn') { trendN = +e.target.value; loadTrends(); }
 });

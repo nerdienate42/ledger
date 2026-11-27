@@ -1,0 +1,384 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 The Ledger authors
+"""The `ledger` command, for servers set up with install.sh.
+
+  ledger status                  what's running, and whether an update is available
+  ledger check                   look for a newer release now
+  ledger update [--yes] [TAG]    update to the newest release (or TAG), going back if it doesn't start
+  ledger channel [main|beta]     show or change which releases to follow
+  ledger restore [FILE]          list backups, or replace all data with one
+  ledger reset-password USER     a temporary password, for accounts with encryption off
+
+Releases are git tags: vX.Y.Z on the main channel, and also vX.Y.Z-beta.N on the beta channel.
+"""
+import fcntl
+import json
+import os
+import pwd
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+CONF = Path(os.environ.get("LEDGER_CONF", "/etc/ledger/ledger.env"))
+TAG = re.compile(r"v(\d+)\.(\d+)\.(\d+)(?:-beta\.(\d+))?")
+
+
+def config():
+    c = {"LEDGER_APP": "/opt/ledger/app", "LEDGER_DB": "/var/lib/ledger/ledger.db", "LEDGER_PORT": "8080", "LEDGER_CHANNEL": "main",
+         "LEDGER_SERVICE": "ledger", "LEDGER_USER": "ledger", "LEDGER_AUTO_UPDATE": "0", "LEDGER_SYSTEMCTL": "systemctl"}
+    try:
+        for line in CONF.read_text().splitlines():
+            k, sep, v = line.strip().partition("=")
+            if sep and not k.startswith("#"):
+                c[k.strip()] = v.strip().strip('"')
+    except OSError:
+        sys.exit(f"Ledger isn't installed here ({CONF} is missing). Use install.sh first.")
+    return c
+
+
+C = config() if __name__ == "__main__" else {}
+
+
+def say(*a):
+    print(*a, flush=True)
+
+
+def run(*cmd, check=True, **kw):
+    return subprocess.run(cmd, check=check, text=True, capture_output=True, **kw)
+
+
+def git(*a, check=True):
+    return run("git", "-C", C["LEDGER_APP"], *a, check=check).stdout.strip()
+
+
+def key(tag):
+    """Sort order: 0.4.0-beta.1 < 0.4.0-beta.2 < 0.4.0 < 0.4.1-beta.1."""
+    m = TAG.fullmatch(tag)
+    return (int(m[1]), int(m[2]), int(m[3]), int(m[4]) if m[4] else float("inf"))
+
+
+def releases(tags, channel):
+    ok = [t for t in tags if TAG.fullmatch(t) and (channel == "beta" or not TAG.fullmatch(t)[4])]
+    return sorted(ok, key=key)
+
+
+def current():
+    try:
+        return (Path(C["LEDGER_APP"]) / "VERSION").read_text().strip()
+    except OSError:
+        return ""
+
+
+def state_path():
+    return Path(C["LEDGER_DB"]).parent / "update.json"
+
+
+def as_user(fn, *args):
+    """Run fn as the app's own user, and return what it returns. The data folder is that user's, so anything in it
+    may be a link planted to point anywhere: root must never write, read or change ownership there itself."""
+    if os.geteuid() != 0 or C["LEDGER_USER"] == "root":
+        return fn(*args)
+    u = pwd.getpwnam(C["LEDGER_USER"])
+    r, w = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.close(r)
+        try:
+            os.setgroups([])
+            os.setgid(u.pw_gid)
+            os.setuid(u.pw_uid)
+            out = {"ok": fn(*args)}
+        except BaseException as e:
+            out = {"error": str(e) or repr(e)}
+        os.write(w, json.dumps(out, default=str).encode())
+        os._exit(0)
+    os.close(w)
+    with os.fdopen(r, "rb") as f:
+        raw = f.read()
+    os.waitpid(pid, 0)
+    got = json.loads(raw or b'{"error": "it stopped without saying why"}')
+    if "error" in got:
+        raise RuntimeError(got["error"])
+    return got["ok"]
+
+
+def save_state(**changes):
+    return as_user(_save_state, changes)
+
+
+def _save_state(changes):
+    p = state_path()
+    try:
+        s = json.loads(p.read_text())
+    except (OSError, ValueError):
+        s = {}
+    s.update(changes, current=current(), channel=C["LEDGER_CHANNEL"], auto=C["LEDGER_AUTO_UPDATE"] == "1")
+    s["newer"] = bool(s.get("latest") and current() and TAG.fullmatch(current()) and key(s["latest"]) > key(current()))
+    tmp = p.with_name("update.json.tmp")
+    tmp.unlink(missing_ok=True)
+    tmp.write_text(json.dumps(s))
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, p)
+    return s
+
+
+def fetch():
+    """Tags from GitHub (or wherever the app was installed from)."""
+    r = run("git", "-C", C["LEDGER_APP"], "fetch", "--quiet", "--force", "--tags", "--prune", "--prune-tags", "origin", check=False, timeout=120)
+    if r.returncode:
+        raise RuntimeError("Couldn't reach " + git("remote", "get-url", "origin") + ": " + (r.stderr.strip().splitlines() or ["no answer"])[-1])
+    return git("tag", "--list").split()
+
+
+def check(quiet=False):
+    try:
+        tags = releases(fetch(), C["LEDGER_CHANNEL"])
+    except (RuntimeError, subprocess.TimeoutExpired) as e:
+        save_state(checked=int(time.time()), message=str(e), status="idle")
+        raise
+    latest = tags[-1] if tags else None
+    s = save_state(latest=latest, checked=int(time.time()), message=None if latest else "No releases yet on this channel.", status="idle")
+    if not quiet:
+        if not latest:
+            say(f"No releases yet on the {C['LEDGER_CHANNEL']} channel.")
+        elif s["newer"]:
+            say(f"{latest} is available (you have {current() or 'an unknown version'}). Run: ledger update")
+        else:
+            say(f"Up to date: {current()}")
+    return s
+
+
+def systemctl(*a, check=True):
+    if C["LEDGER_SYSTEMCTL"] != "none":
+        run(C["LEDGER_SYSTEMCTL"], *a, check=check)
+
+
+def healthy(tag, seconds=30):
+    host = C.get("LEDGER_BIND", "127.0.0.1")
+    host = "127.0.0.1" if host in ("", "0.0.0.0", "::") else f"[{host}]" if ":" in host else host
+    url = f"http://{host}:{C['LEDGER_PORT']}/api/health"
+    for _ in range(seconds * 2):
+        try:
+            with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(url, timeout=3) as r:
+                if json.load(r).get("version") == tag:
+                    return True
+        except (OSError, ValueError):
+            pass
+        time.sleep(.5)
+    return False
+
+
+def backup(why):
+    return as_user(_backup, why)
+
+
+def _backup(why):
+    db = Path(C["LEDGER_DB"])
+    if not db.exists():
+        return None
+    folder = db.parent / "backups"
+    folder.mkdir(mode=0o700, exist_ok=True)
+    out = folder / time.strftime(f"ledger-%Y-%m-%d-%H%M%S-before-{why}.db")
+    with sqlite3.connect(db) as a, sqlite3.connect(out) as b:
+        a.backup(b)
+    os.chmod(out, 0o600)
+    return str(out)
+
+
+def _put_back(saved):
+    """The data as it was before an update that didn't start."""
+    db = Path(C["LEDGER_DB"])
+    for extra in (db.with_name(db.name + "-wal"), db.with_name(db.name + "-shm")):
+        extra.unlink(missing_ok=True)
+    tmp = db.with_name(db.name + ".restoring")
+    tmp.unlink(missing_ok=True)
+    shutil.copyfile(saved, tmp)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, db)
+
+
+def _take_request():
+    """What Settings > Admin asked for, read and removed."""
+    req = Path(C["LEDGER_DB"]).parent / "update-request"
+    try:
+        with open(req) as f:
+            what = f.read(100).strip()
+    except OSError:
+        return ""
+    req.unlink(missing_ok=True)
+    return what
+
+
+def switch_to(tag):
+    git("checkout", "--quiet", "--force", "--detach", tag)
+    (Path(C["LEDGER_APP"]) / "VERSION").write_text(tag + "\n")
+
+
+def update(target=None, yes=False):
+    # A lock file root owns; the data folder's would be the app user's to point elsewhere.
+    with open("/run/lock/ledger-update.lock" if os.geteuid() == 0 else state_path().with_name("update.lock"), "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            sys.exit("An update is already running.")
+        s = check(quiet=True)
+        target = target or s.get("latest")
+        old = current()
+        if not target:
+            sys.exit("Nothing to update to.")
+        if not TAG.fullmatch(target) or target not in git("tag", "--list").split():
+            sys.exit(f"No release called {target}.")
+        if target == old:
+            say(f"Already on {target}.")
+            return True
+        if old and TAG.fullmatch(old) and key(target) < key(old):
+            say(f"Note: {target} is older than {old}. Going back may need the backup made before {old}'s database changes.")
+        if not yes and sys.stdin.isatty() and input(f"Update Ledger from {old or 'this version'} to {target}? [y/N] ").strip().lower() not in ("y", "yes"):
+            return False
+        save_state(status="updating", message=f"Updating to {target}")
+        say(f"Backing up, then updating to {target}...")
+        saved = backup("upgrade")
+        systemctl("stop", C["LEDGER_SERVICE"])
+        try:
+            switch_to(target)
+            systemctl("start", C["LEDGER_SERVICE"])
+            ok = healthy(target)
+        except subprocess.CalledProcessError:
+            ok = False
+        if ok:
+            save_state(status="idle", message=f"Updated to {target}", updated=int(time.time()))
+            say(f"Ledger is now {target}. Backup from before the update: {saved}")
+            return True
+        say(f"{target} didn't start. Going back to {old}...")
+        systemctl("stop", C["LEDGER_SERVICE"], check=False)  # it may have stopped by itself
+        if old:
+            switch_to(old)
+        if saved:
+            as_user(_put_back, saved)
+        systemctl("start", C["LEDGER_SERVICE"], check=False)
+        save_state(status="failed", message=f"{target} didn't start, so Ledger went back to {old}.")
+        if old and healthy(old):
+            say(f"Back on {old}, with your data as it was.")
+        else:
+            say(f"Ledger is back on {old or 'the previous version'} with your data as it was, but it isn't answering yet. See: journalctl -u {C['LEDGER_SERVICE']}")
+        return False
+
+
+def set_channel(channel):
+    """Follow main or beta from now on. Nothing is installed: a newer release is offered as an update.
+    Going from beta to main keeps the beta until main has something newer."""
+    if channel not in ("main", "beta"):
+        raise RuntimeError("The channel is main or beta.")
+    lines = CONF.read_text().splitlines()
+    out, done = [], False
+    for line in lines:
+        if line.strip().partition("=")[0].strip() == "LEDGER_CHANNEL":
+            if not done:
+                out.append(f"LEDGER_CHANNEL={channel}")
+            done = True
+        else:
+            out.append(line)
+    if not done:
+        out.append(f"LEDGER_CHANNEL={channel}")
+    tmp = CONF.with_name(CONF.name + ".tmp")
+    tmp.write_text("\n".join(out) + "\n")
+    os.chmod(tmp, CONF.stat().st_mode & 0o777)
+    os.replace(tmp, CONF)
+    C["LEDGER_CHANNEL"] = channel
+    save_state(message=f"Now following the {channel} channel.")
+    try:
+        return check(quiet=True)
+    except (RuntimeError, subprocess.TimeoutExpired):
+        return save_state(message=f"Now following the {channel} channel, but couldn't check for releases yet.")
+
+
+def as_app(*args):
+    """Run server.py as the app's own user, with its settings."""
+    env = {"PATH": "/usr/bin:/bin", "PYTHONDONTWRITEBYTECODE": "1", **{k: v for k, v in C.items() if k.startswith("LEDGER_")}}
+    cmd = [sys.executable, str(Path(C["LEDGER_APP"]) / "server.py"), *args]
+    if os.geteuid() == 0 and C["LEDGER_USER"] != "root":
+        cmd = ["runuser", "-u", C["LEDGER_USER"], "--", *cmd]
+    return subprocess.run(cmd, env=env).returncode
+
+
+def main(argv):
+    cmd, rest = (argv[0] if argv else "status"), argv[1:]
+    if (cmd in ("update", "restore", "reset-password", "requested", "check", "switch") or cmd == "channel" and rest) and os.geteuid() != 0 and C["LEDGER_SYSTEMCTL"] == "systemctl":
+        sys.exit("Run this with sudo.")
+    if cmd == "status":
+        try:
+            s = json.loads(state_path().read_text())
+        except (OSError, ValueError):
+            s = {}
+        say(f"Ledger {current() or '(unknown version)'}, {C['LEDGER_CHANNEL']} channel")
+        if s.get("latest"):
+            say(f"Newest release: {s['latest']}" + (" (update available: ledger update)" if s.get("newer") else ""))
+        if s.get("message"):
+            say(s["message"])
+        return 0
+    if cmd == "check":
+        s = check(quiet="--auto" in rest)
+        if "--auto" in rest and C["LEDGER_AUTO_UPDATE"] == "1" and s.get("newer"):
+            return 0 if update(yes=True) else 1
+        return 0
+    if cmd == "channel":
+        if not rest:
+            say(f"Following the {C['LEDGER_CHANNEL']} channel.")
+            return 0
+        s = set_channel(rest[0])
+        say(f"Now following the {rest[0]} channel." + (f" {s['latest']} is available: ledger update" if s.get("newer") else ""))
+        return 0
+    if cmd == "update":
+        tags = [a for a in rest if not a.startswith("-")]
+        return 0 if update(tags[0] if tags else None, yes="--yes" in rest or "-y" in rest) else 1
+    if cmd == "switch":  # used by install.sh: put a release in place without starting it
+        tags = releases(fetch(), C["LEDGER_CHANNEL"])
+        target = rest[0] if rest else (tags[-1] if tags else None)
+        if not target or target not in git("tag", "--list").split():
+            sys.exit(f"No release found on the {C['LEDGER_CHANNEL']} channel" + (f" called {target}" if target else "") + ".")
+        switch_to(target)
+        say(target)
+        return 0
+    if cmd == "requested":  # from the app: Settings > Admin
+        what = as_user(_take_request)
+        if not what:
+            return 0
+        try:
+            if what == "check":
+                check(quiet=True)
+            elif what in ("channel main", "channel beta"):
+                set_channel(what.split()[1])
+            elif what == "update":
+                update(yes=True)
+        except Exception as e:
+            save_state(status="failed", message=f"Couldn't {what}: {e}")
+            raise
+        return 0
+    if cmd == "restore":
+        if not rest:
+            return as_app("restore")
+        if input(f"Replace ALL of Ledger's data with {rest[0]}? Type yes: ").strip() != "yes":
+            say("Nothing changed.")
+            return 1
+        systemctl("stop", C["LEDGER_SERVICE"])
+        try:
+            return as_app("restore", rest[0])
+        finally:
+            systemctl("start", C["LEDGER_SERVICE"])
+    if cmd == "reset-password" and rest:
+        return as_app("reset-password", rest[0])
+    say(__doc__.strip())
+    return 2
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except RuntimeError as e:
+        sys.exit(str(e))

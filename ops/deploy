@@ -1,13 +1,23 @@
 #!/bin/bash
-# ledger-deploy [--check] <tag>: release a tested, tagged version from dev to prod.
+# ledger-deploy [--check] <tag>: release a tested beta to this server's production instance.
 # --check runs the checks only and never touches production.
+# Production runs the beta branch (docs/release-policy.md). New releases must be tagged vX.Y.Z-beta.N on beta;
+# going back to an earlier release that ran here before is also allowed.
+# Ledger serves HTTP itself, on the port in /etc/ledger/ledger.env; any proxy in front of it is set up separately.
 set -euo pipefail
 check=""; if [ "${1:-}" = "--check" ]; then check=1; shift; fi
 tag=${1:?usage: ledger-deploy [--check] <tag>}; B=${LEDGER_BASE:-/opt/ledger}; rel=$B/releases/$tag; db=/var/lib/ledger-prod/ledger.db
 if [ -z "$check" ] && [ "$B" != /opt/ledger ]; then echo "LEDGER_BASE is only for --check"; exit 1; fi
 git -C "$B/dev" rev-parse -q --verify "refs/tags/$tag^{commit}" >/dev/null || { echo "No such tag: $tag"; exit 1; }
-git -C "$B/dev" merge-base --is-ancestor "$tag" main || { echo "$tag isn't on main; merge it first"; exit 1; }
+if [ -f "$rel/.released" ]; then
+  echo "$tag ran here before; going back to it"
+else
+  [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-beta\.[0-9]+$ ]] || { echo "Releases are tagged like v0.4.0-beta.1"; exit 1; }
+  git -C "$B/dev" merge-base --is-ancestor "$tag" beta || { echo "$tag isn't on beta; merge it into beta first"; exit 1; }
+fi
+mkdir -p "$B/releases"
 tmp=$(mktemp -d "$B/releases/.tmp.XXXXXX")
+# shellcheck disable=SC2317  # run by the trap
 cleanup() { if [ -n "$tmp" ]; then rm -r -- "$tmp"; fi; }
 trap cleanup EXIT
 git -C "$B/dev" archive "$tag" | tar -x -C "$tmp"
@@ -20,27 +30,29 @@ else
 fi
 if [ -n "$check" ]; then echo "$tag is ready to release"; exit 0; fi
 if [ ! -d "$rel" ]; then mv "$tmp" "$rel"; tmp=""; fi
-mkdir -p -m 700 /var/backups/ledger
-caddyf=/etc/caddy/ledger-prod.caddy; cp $caddyf /var/backups/ledger/ledger-prod.caddy.prev
-old=$(readlink $B/prod || true); bak=""
+port=$(sed -n 's/^LEDGER_PORT=//p' /etc/ledger/ledger.env | tail -n 1); port=${port:-8080}
+install -d -m 700 /var/backups/ledger
+old=$(readlink "$B/prod" || true); bak=""
 systemctl stop ledger@prod
 if [ -f $db ]; then
   bak=/var/backups/ledger/$(date +%Y%m%d-%H%M%S)-pre-$tag.db
-  python3 -I -c 'import sqlite3,sys;a=sqlite3.connect(sys.argv[1]);b=sqlite3.connect(sys.argv[2]);a.backup(b);b.close();a.close()' $db "$bak" || { chown ledger-prod:ledger-prod $db*; systemctl start ledger@prod; echo "Backup FAILED; nothing was released"; exit 1; }
+  python3 -I -c 'import sqlite3,sys;a=sqlite3.connect(sys.argv[1]);b=sqlite3.connect(sys.argv[2]);a.backup(b);b.close();a.close()' $db "$bak" || { chown -h ledger-prod:ledger-prod $db*; systemctl start ledger@prod; echo "Backup FAILED; nothing was released"; exit 1; }
   chmod 600 "$bak"
-  chown ledger-prod:ledger-prod $db*
+  chown -h ledger-prod:ledger-prod $db*
 fi
-if [ -f "$rel/ops/ledger-prod.caddy" ]; then cp "$rel/ops/ledger-prod.caddy" $caddyf; systemctl restart caddy || true; fi
-ln -sfn "$rel" $B/prod; systemctl start ledger@prod || true
-for i in {1..20}; do
-  if python3 -I -c 'import json,sys,urllib.request as u;sys.exit(json.load(u.urlopen("http://127.0.0.1:8080/api/health"))["version"]!=sys.argv[1])' "$tag" 2>/dev/null && systemctl -q is-active caddy; then echo "Production is now $tag"; exit 0; fi
+ln -sfn "$rel" "$B/prod"; systemctl start ledger@prod || true
+for _ in {1..20}; do
+  if python3 -I -c 'import json,sys,urllib.request as u;sys.exit(json.load(u.urlopen(f"http://127.0.0.1:{sys.argv[2]}/api/health"))["version"]!=sys.argv[1])' "$tag" "$port" 2>/dev/null; then
+    date -u +%FT%TZ > "$rel/.released"  # what ledger-promote checks
+    echo "Production is now $tag, on port $port"; exit 0
+  fi
   sleep .5
 done
 echo "Health check FAILED"
-systemctl stop ledger@prod; cp /var/backups/ledger/ledger-prod.caddy.prev $caddyf; systemctl restart caddy || true
+systemctl stop ledger@prod
 if [ -n "$old" ]; then
-  ln -sfn "$old" $B/prod
-  if [ -n "$bak" ]; then rm -f $db-wal $db-shm; cp "$bak" $db; chown ledger-prod:ledger-prod $db; fi
+  ln -sfn "$old" "$B/prod"
+  if [ -n "$bak" ]; then rm -f $db-wal $db-shm; cp --remove-destination "$bak" $db; chown -h ledger-prod:ledger-prod $db; fi
   systemctl start ledger@prod; echo "Rolled back to $(basename "$old")"
 fi
 exit 1
