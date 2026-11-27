@@ -2217,3 +2217,59 @@ class ProxyOnly(unittest.TestCase):
         # a proxy on this machine needs no address
         port = self.serve(LEDGER_PROXY_ONLY="1", LEDGER_BIND="127.0.0.1")
         self.assertEqual(self.get("127.0.0.1", port)[0], 200)
+
+
+class AppLock(Base):
+    def test_lock_and_unlock_with_password(self):
+        u = self.register("lola")
+        for bad in ("60", 61, -1, True):
+            self.status(u("PUT", "lock", {"after": bad}), 400)
+        self.status(u("POST", "lock"), 200)  # off: nothing happens
+        self.status(u("GET", "month?m=2026-11"), 200)
+        self.status(u("PUT", "lock", {"after": 0}), 200)
+        self.assertEqual(u("GET", "state")[1]["user"]["lock_after"], 0)
+        self.status(u("GET", "month?m=2026-11"), 200)  # just turned on: unlocked
+        self.status(u("POST", "lock"), 200)
+        self.assertEqual(self.status(u("GET", "month?m=2026-11"), 423)["error"], "Ledger is locked. Unlock it to carry on.")
+        self.status(u("PUT", "settings", {"budget_cents": 1}), 423)
+        me = u("GET", "state")[1]["user"]
+        self.assertEqual((me["locked"], me["name"], me["passkeys"]), (True, "Lola", 0))
+        self.assertNotIn("settings", me)  # nothing of the budget
+        self.status(u("POST", "unlock", {"password": "wrong-password-1"}), 403)
+        self.status(u("POST", "unlock", {"password": "lola-password-1"}), 200)
+        self.status(u("GET", "month?m=2026-11"), 200)
+        # another device of the same person has its own setting
+        other = Client(self.port)
+        self.status(other("POST", "login", {"username": "lola", "password": "lola-password-1"}), 200)
+        self.status(other("POST", "lock"), 200)
+        self.status(other("GET", "month?m=2026-11"), 200)
+        # off again
+        self.status(u("PUT", "lock", {"after": None}), 200)
+        self.status(u("POST", "lock"), 200)
+        self.status(u("GET", "month?m=2026-11"), 200)
+        self.status(u("POST", "logout"), 200)
+
+    def test_locked_after_a_restart(self):
+        with tempfile.TemporaryDirectory() as d:
+            p, port = start(d + "/x.db")
+            u = Client(port)
+            u("POST", "register", {"username": "rex", "name": "Rex", "password": "rex-password-1"})
+            self.status(u("PUT", "lock", {"after": 300}), 200)
+            self.status(u("GET", "month?m=2026-11"), 200)
+            p.terminate()
+            p.wait()
+            p = subprocess.Popen([sys.executable, str(ROOT / "server.py")], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 env={**os.environ, "LEDGER_ENV": "dev", "LEDGER_PORT": str(port), "LEDGER_DB": d + "/x.db", "LEDGER_BACKUP_DAYS": "0", "PYTHONDONTWRITEBYTECODE": "1"})
+            try:
+                for _ in range(100):
+                    try:
+                        socket.create_connection(("127.0.0.1", port), 1).close()
+                        break
+                    except OSError:
+                        time.sleep(.1)
+                self.status(u("GET", "month?m=2026-11"), 423)
+                self.status(u("POST", "unlock", {"password": "rex-password-1"}), 200)
+                self.status(u("GET", "month?m=2026-11"), 200)
+            finally:
+                p.terminate()
+                p.wait()

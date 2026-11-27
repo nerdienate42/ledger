@@ -52,6 +52,7 @@ async function api(method, path, body, b = bid) {
   catch { throw Error("Can't reach the server. Check your connection."); }
   const j = await r.json().catch(() => ({}));
   if (r.status === 428 && S?.user) { S.user.must_2fa = true; setup2fa(true); throw Error(j.error); }
+  if (r.status === 423 && S?.user && !S.user.locked) { lockView(); throw Object.assign(Error(j.error), {status: 423}); }
   if (r.status === 401) { data = people = null; if (S) S.user = null; if ($('#sheet').open) $('#sheet').close(); authView('login'); }
   if (!r.ok) throw Object.assign(Error(j.error || 'Something went wrong.'), {status: r.status});
   return j;
@@ -174,6 +175,7 @@ function addPasskeySheet() {
       }
       try {
         passkeyList = (await api('POST', 'passkeys', {attestation: PK.b64(cred.response.attestationObject), client: PK.b64(cred.response.clientDataJSON), prf: secret && PK.b64(secret)})).passkeys;
+        S.user.passkeys = passkeyList.length;
       } catch (e) {  // not kept: tell the device's password manager to forget it, where it can
         PublicKeyCredential.signalUnknownCredential?.({rpId: o.rp.id, credentialId: PK.b64(cred.rawId)}).catch(() => {});
         throw e;
@@ -184,9 +186,52 @@ function removePasskeySheet(id) {
   const p = (passkeyList || []).find(x => x.id === id);
   if (!p) return;
   sheet('Remove this passkey?', `<p><b>${esc(p.name)}</b> won't be able to sign in to Ledger any more. To stop your device offering it, also delete it from your passwords (on an iPhone: Settings, Passwords).</p>`, {
-    label: 'Remove', done: 'Passkey removed', save: async () => { passkeyList = (await api('DELETE', 'passkeys/' + id)).passkeys; }});
+    label: 'Remove', done: 'Passkey removed', save: async () => { passkeyList = (await api('DELETE', 'passkeys/' + id)).passkeys; S.user.passkeys = passkeyList.length; }});
 }
-const loadPasskeys = () => api('GET', 'passkeys').then(r => { passkeyList = r.passkeys; if (tab === 'settings' && setTab === 'general') render(); }, () => {});
+const loadPasskeys = () => api('GET', 'passkeys').then(r => { passkeyList = r.passkeys; S.user.passkeys = r.passkeys.length; if (tab === 'settings' && setTab === 'general') render(); }, () => {});
+/* ---------- app lock: Face ID or the password when Ledger is opened, set per device and enforced by the server ---------- */
+const LOCKS = [[null, 'Off'], [0, 'Every time Ledger opens'], [60, 'After 1 minute away'], [300, 'After 5 minutes away'], [900, 'After 15 minutes away']];
+let hiddenAt = 0;
+function lockView() {
+  if (!S?.user) return boot();
+  S.user.locked = true;
+  data = people = trash = stats = null;  // nothing of the budget stays in the page
+  if ($('#sheet').open) $('#sheet').close();
+  const pk = S.user.passkeys > 0 && PK.ok();
+  panel(`<div><h1>Ledger is locked</h1><p class="lead">${esc(S.user.name)}, ${pk ? `use ${PK.how()} or your password to carry on.` : 'enter your password to carry on.'}</p></div>
+    ${pk ? `<button type="button" class="btn" id="pkunlock">Unlock with ${PK.how()}</button>` : ''}
+    <form><label>Password<input name="password" type="password" autocomplete="current-password" required maxlength="200"></label><p class="err" role="alert"></p>
+    <button type="submit" class="${pk ? 'ghost' : 'btn'}">Unlock</button><button type="button" class="link" id="lockout">Sign out</button></form>`);
+  const f = $('form');
+  wire(f, async fd => { await api('POST', 'unlock', {password: fd.get('password')}); boot(); });
+  $('#lockout').onclick = signOut;
+  if ($('#pkunlock')) $('#pkunlock').onclick = async () => {
+    $('.err', f).textContent = '';
+    try {
+      const {options: o} = await api('POST', 'unlock/start');
+      const cred = await navigator.credentials.get({publicKey: {...o, challenge: PK.buf(o.challenge), allowCredentials: o.allowCredentials.map(x => ({...x, id: PK.buf(x.id)}))}});
+      const r = cred.response;
+      await api('POST', 'unlock/passkey', {id: cred.id, authenticator: PK.b64(r.authenticatorData), client: PK.b64(r.clientDataJSON), signature: PK.b64(r.signature)});
+      boot();
+    } catch (e) { if (!PK.quiet(e)) $('.err', f).textContent = e.message; }
+  };
+}
+document.addEventListener('visibilitychange', () => {
+  const after = S?.user?.lock_after;
+  if (after == null || after === undefined || S.user.locked) return;
+  if (document.hidden) {
+    hiddenAt = Date.now();
+    if (after === 0) {  // lock now, and cover the page before the phone takes its app-switcher picture
+      fetch('/api/lock', {method: 'POST', keepalive: true, headers: {'X-Ledger': '1'}, body: '{}'}).catch(() => {});
+      lockView();
+    }
+  } else if (hiddenAt && Date.now() - hiddenAt > after * 1000) lockView();
+});
+function appLockCard() {
+  const v = S.user.lock_after ?? null, pk = S.user.passkeys > 0 && PK.ok();
+  return `<section class="card pad"><div><h2>App lock</h2><p class="sub">Ask for ${pk ? `${PK.how()}, or your password,` : 'your password'} when Ledger is opened on this device. Each device has its own setting.${!pk && PK.ok() ? ' Add a passkey above to use Face ID or Touch ID instead.' : ''}</p></div>
+    <label>Lock<select name="applock">${LOCKS.map(([k, label]) => `<option value="${k ?? ''}" ${k === v ? 'selected' : ''}>${label}</option>`).join('')}</select></label></section>`;
+}
 function twoFactorCard() {
   const on = S.user.totp_on;
   return `<section class="card pad"><div><h2>Two-factor sign-in</h2><p class="sub">Ask for a code from an authenticator app, as well as your password.${S.require_2fa ? ' Required by your administrator.' : ''}</p></div>
@@ -237,6 +282,13 @@ async function boot() {
   try { S = await api('GET', 'state'); }
   catch (e) { panel(`<p>${esc(e.message)}</p><button class="btn" id="retry">Try again</button>`); $('#retry').onclick = boot; return; }
   document.title = S.env === 'dev' ? 'Ledger (dev)' : 'Ledger';
+  const opening = !boot.done;
+  boot.done = true;
+  if (S.user?.locked) return lockView();
+  if (opening && S.user?.lock_after === 0) {  // "every time Ledger opens"
+    try { await api('POST', 'lock'); } catch {}
+    return lockView();
+  }
   const invite = /^#invite=([\w-]+)$/.exec(location.hash)?.[1];
   if (!S.user) return authView(S.first_run || invite ? 'register' : 'login', invite);
   if (S.user.must_2fa) return setup2fa(true);
@@ -1136,6 +1188,7 @@ function setGeneral() {
   </div><div class="stack">
     ${twoFactorCard()}
     ${passkeysCard()}
+    ${appLockCard()}
     ${pushCard()}
     <section class="card pad"><h2>Appearance</h2><div class="seg" role="radiogroup" aria-label="Theme">${['light', 'dark', 'system'].map(t => `<label><input type="radio" name="theme" value="${t}" ${t === th ? 'checked' : ''}><span>${t[0].toUpperCase() + t.slice(1)}</span></label>`).join('')}</div></section>
     <section class="card pad"><div class="setrow"><div><h2>Recently deleted</h2><p class="sub">${trash ? (trashCount() ? `${trashCount()} item${trashCount() === 1 ? '' : 's'} you can restore` : 'Nothing to restore') : ''}</p></div><button class="ghost" data-act="trash" ${trashCount() ? '' : 'disabled'}>View</button></div></section>
@@ -1444,6 +1497,10 @@ $('#app').addEventListener('change', e => {
   if (e.target.name === 'signin_alerts') api('PUT', 'alerts', {on: e.target.checked}).then(() => { S.user.settings.signin_alerts = e.target.checked; toast(e.target.checked ? 'Security alerts on' : 'Security alerts off'); }, x => { e.target.checked = !e.target.checked; toast(x.message); });
   if (e.target.matches('.switch')) openBudget(e.target.value);
   if (e.target.name === 'trendcat') { trendCat = e.target.value; render(); }
+  if (e.target.name === 'applock') {
+    const after = e.target.value === '' ? null : +e.target.value;
+    api('PUT', 'lock', {after}).then(() => { S.user.lock_after = after; toast(after === null ? 'App lock is off' : 'App lock is on for this device'); }, x => { toast(x.message); render(); });
+  }
   if (e.target.name === 'budgetmode') api('PUT', 'settings', {from_income: e.target.value === 'income'}).then(load, x => toast(x.message));
   if (e.target.dataset.sf) { SF[e.target.dataset.sf] = e.target.value; $$('.sfcustom').forEach(x => x.hidden = SF.period !== 'custom'); loadStats(); }
   if (e.target.name === 'trendn') { trendN = +e.target.value; loadTrends(); }

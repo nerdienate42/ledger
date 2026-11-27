@@ -236,3 +236,23 @@ class Passkeys(Base):
         u = self.person("mal")
         self.status(u("POST", "passkeys", {"attestation": "!!", "client": "x"}), 400)
         self.status(self.at(Client(self.port))("POST", "passkeys/signin", {"id": 1}), 400)
+
+    def test_unlock_with_a_passkey(self):
+        u, phone = self.person("ulla"), Authenticator()
+        cid = self.add(u, phone)[0]
+        self.status(u("PUT", "lock", {"after": 0}), 200)
+        self.status(u("POST", "lock"), 200)
+        self.assertEqual(u("GET", "state")[1]["user"]["passkeys"], 1)
+        o = self.status(u("POST", "unlock/start"), 200)["options"]
+        self.assertEqual([x["id"] for x in o["allowCredentials"]], [b64u(cid)])
+        answer = phone.get(o, self.origin(), cid=cid, prf=False)
+        self.status(u("POST", "unlock/passkey", answer), 200)
+        self.status(u("GET", "month?m=2026-11"), 200)
+        self.status(u("POST", "unlock/passkey", answer), 410)  # a challenge works once
+        # someone else's passkey doesn't unlock this account
+        other, theirs = self.person("olga"), Authenticator()
+        self.add(other, theirs)
+        self.status(u("POST", "lock"), 200)
+        o = self.status(u("POST", "unlock/start"), 200)["options"]
+        self.assertEqual(self.status(u("POST", "unlock/passkey", theirs.get(o, self.origin(), prf=False)), 403)["error"], "That passkey isn't one of yours on this Ledger.")
+        self.status(u("GET", "month?m=2026-11"), 423)
