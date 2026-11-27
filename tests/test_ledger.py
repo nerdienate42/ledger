@@ -2275,3 +2275,56 @@ class AppLock(Base):
             finally:
                 p.terminate()
                 p.wait()
+
+
+class TemporaryCategories(unittest.TestCase):
+    """A trip's category: gone after its last month, still there in the months it was used. Time passes between servers."""
+
+    def test_a_trip(self):
+        with tempfile.TemporaryDirectory() as d:
+            db = d + "/x.db"
+            p, port = start(db, LEDGER_TEST_TODAY="2026-11-15")
+            u = Client(port)
+            try:
+                u("POST", "register", {"username": "tia", "name": "Tia", "password": "tia-password-1"})
+                add = lambda **b: u("POST", "categories?today=2026-11-15", {"name": "x", "icon": "", "limit_cents": 0, **b})
+                trip = self.ok(add(name="Maui", icon="🏖️", limit_cents=150000, until="2026-11"))["id"]
+                kid = self.ok(add(name="Snorkel", parent=trip))["id"]
+                for bad in ({"until": "2026-10"}, {"until": "soon"}, {"until": "2026-13"}, {"parent": trip, "until": "2026-12"}):
+                    self.assertEqual(add(**bad)[0], 400, bad)
+                food = self.ok(add(name="Food"))["id"]
+                gone = self.ok(add(name="Old trip", until="2026-11"))["id"]
+                self.ok(u("DELETE", f"categories/{gone}?today=2026-11-15"))  # removed by hand
+                self.ok(u("POST", "transactions?today=2026-11-15", {"kind": "expense", "amount_cents": 42000, "category_id": trip, "date": "2026-11-10", "note": "Flights"}))
+                cats = {c["id"]: c for c in u("GET", "month?m=2026-11&today=2026-11-15")[1]["categories"]}
+                self.assertEqual((cats[trip]["until"], cats[trip]["archived"]), ("2026-11", False))
+            finally:
+                p.terminate()
+                p.wait()
+            # December
+            p, port = start(db, LEDGER_TEST_TODAY="2026-12-03")
+            cookie, u = u.cookie, Client(port)
+            u.cookie = cookie
+            try:
+                cats = {c["id"]: c for c in u("GET", "month?m=2026-12&today=2026-12-03")[1]["categories"]}
+                self.assertEqual((cats[trip]["archived"], cats[trip]["ended"], cats[trip]["archived_m"]), (True, True, "2026-12"))
+                self.assertEqual((cats[kid]["archived"], cats[kid]["ended"]), (True, True))  # its sub-categories end with it
+                self.assertFalse(cats[food]["archived"])
+                nov = u("GET", "month?m=2026-11&today=2026-12-03")[1]
+                self.assertEqual([t["amount_cents"] for t in nov["transactions"] if t["category_id"] == trip], [42000])  # still in its month
+                # the trip runs long: extended, it's back, with its sub-category
+                self.ok(u("PUT", f"categories/{trip}?today=2026-12-03", {"name": "Maui", "icon": "🏖️", "limit_cents": 150000, "until": "2027-01"}))
+                cats = {c["id"]: c for c in u("GET", "month?m=2026-12&today=2026-12-03")[1]["categories"]}
+                self.assertEqual((cats[trip]["archived"], cats[trip]["until"], "ended" in cats[trip]), (False, "2027-01", False))
+                self.assertFalse(cats[kid]["archived"])
+                self.assertTrue(cats[gone]["archived"])  # removed by hand: stays removed
+                # and made ordinary again
+                self.ok(u("PUT", f"categories/{trip}?today=2026-12-03", {"name": "Maui", "icon": "🏖️", "limit_cents": 150000, "until": None}))
+                self.assertNotIn("until", {c["id"]: c for c in u("GET", "month?m=2026-12&today=2026-12-03")[1]["categories"]}[trip])
+            finally:
+                p.terminate()
+                p.wait()
+
+    def ok(self, r):
+        self.assertEqual(r[0], 200, r[1])
+        return r[1]
