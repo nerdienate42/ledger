@@ -235,6 +235,21 @@ def line(v, n=80):
     return re.sub(r"\s+", " ", v).strip()[:n] if isinstance(v, str) else ""
 
 
+def settle(part, want):
+    """Make tax + fees - discount come to want, exactly, changing as little as possible. The tax is one plainly printed
+    line, so it's trusted; fees and discounts are where models slip (a shipping charge that free shipping cancels, a
+    "you saved" note taken as a discount), so they give way first."""
+    diff = want - (part["tax"] + part["fees"] - part["discount"])
+    if diff < 0:
+        cut = min(part["fees"], -diff)
+        part["fees"] -= cut
+        part["discount"] += -diff - cut
+    elif diff > 0:
+        cut = min(part["discount"], diff)
+        part["discount"] -= cut
+        part["fees"] += diff - cut
+
+
 def read(url, model, images, today, progress=lambda stage, n=0, of=0: None):
     progress("looking")
 
@@ -249,11 +264,14 @@ def read(url, model, images, today, progress=lambda stage, n=0, of=0: None):
     off = abs(to_cents(got.get("discounts")))
     if off and sum(x["amount_cents"] for x in items if x["amount_cents"] < 0) == -off:
         items = [x for x in items if x["amount_cents"] > 0]  # the same discount, counted both ways
-    total, extra = to_cents(got.get("total")), to_cents(got.get("tax")) + to_cents(got.get("tip_and_fees")) - off
+    total, part = to_cents(got.get("total")), {"tax": to_cents(got.get("tax")), "fees": to_cents(got.get("tip_and_fees")), "discount": off}
     refunded = 0
 
+    def extra():
+        return part["tax"] + part["fees"] - part["discount"]
+
     def off_by():
-        return sum(x["amount_cents"] for x in items) + extra - total
+        return sum(x["amount_cents"] for x in items) + extra() - total
     if total and abs(off_by()) > 2:
         # A refund counted twice: the refunded item is already left out, and the refund line was listed as a return.
         # Leaving it out must explain nearly all the difference (a fee may still be misread by a few cents).
@@ -264,12 +282,12 @@ def read(url, model, images, today, progress=lambda stage, n=0, of=0: None):
                 refunded = -x["amount_cents"]
                 break
     credit = abs(to_cents(got.get("gift_cards_and_credits")))
-    if credit and total and abs(sum(x["amount_cents"] for x in items) + extra - total - credit) <= 2:
+    if credit and total and abs(sum(x["amount_cents"] for x in items) + extra() - total - credit) <= 2:
         total += credit  # the amount charged after the gift card, given as the total
     sub, checks = to_cents(got.get("subtotal")), []
     if sub and off and not refunded and sub - sum(x["amount_cents"] for x in items) == off:
         # The "discount" is exactly what the subtotal has beyond the items: a refund for an item left out.
-        extra, refunded, off = extra + off, off, 0
+        refunded, off, part["discount"] = off, 0, 0
     short = sub - sum(x["amount_cents"] for x in items)
     fits = [x for x in items if x["amount_cents"] > 0 and short > 0 and short % x["amount_cents"] == 0 and short // x["amount_cents"] <= 9]
     if len(fits) == 1 and total and abs(off_by()) > 2:  # only when something is missing
@@ -285,12 +303,12 @@ def read(url, model, images, today, progress=lambda stage, n=0, of=0: None):
         # A coupon printed among the items, inside the subtotal, wasn't counted: the items exceed both the
         # subtotal and the total by the same amount. Not when an item costs exactly that much: an extra or
         # repeated line looks the same, so then it's left to show as not adding up.
-        sub, extra = sub + over, extra - over
+        sub, part["discount"] = sub + over, part["discount"] + over
     if sub and total and sum(x["amount_cents"] for x in items) == sub and total - sub >= -off - over - 2:
         # The items agree with the printed subtotal, so tax, fees, tips and discounts are the rest, exactly. This
         # is sturdier than adding up lines that cancel each other out (free shipping) or that only describe savings.
         # Not when it would take a bigger discount than any shown: then the total was misread.
-        extra = total - sub
+        settle(part, total - sub)
     if got.get("kind") == "several orders":
         raise ScanError("This shows several orders. Open one order, then scan a screenshot of its details.")
     if not items:
@@ -307,7 +325,7 @@ def read(url, model, images, today, progress=lambda stage, n=0, of=0: None):
     except (TypeError, ValueError):
         sure = False
     return {"merchant": store_name(got.get("merchant")), "date": (date if sure else today).isoformat(), "date_sure": sure, "items": items,
-            "extra_cents": extra, "total_cents": total, "last4": last4(got.get("card_last4")),
+            "extra_cents": extra(), "tax_cents": part["tax"], "fees_cents": part["fees"], "discount_cents": part["discount"], "total_cents": total, "last4": last4(got.get("card_last4")),
             "online": got.get("kind") == "online order", "credit_cents": credit, **({"checks": checks} if checks else {})}
 
 

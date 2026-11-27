@@ -2,7 +2,11 @@
 
 Newest first. Every build is a git tag; "released" means it went to production.
 
-## v0.4.0 (build 29, in development)
+## v0.4.0 (build 30, in development)
+- Receipts have separate Tax, Tips and fees, and Discounts fields instead of one. Scans fill them in separately; when the printed subtotal and total correct a misread, the fees or discounts are corrected, not the tax.
+- Receipt photos are kept for 60 days instead of 14.
+
+## v0.4.0 (build 29)
 - Passkeys: sign in with Face ID, Touch ID or another device's screen lock instead of the password, set up in Settings > General. They count as two-factor sign-in. For encrypted accounts, the passkey unlocks the data too (iOS 18 or later on iPhones). They need Ledger's web address with HTTPS, so they can be tried on production once it's there.
 
 ## v0.4.0 (build 28)
