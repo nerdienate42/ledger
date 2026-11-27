@@ -2146,7 +2146,8 @@ class Logs(unittest.TestCase):
                 p.terminate()
                 p.wait()
                 out.close()
-            log = open(d + "/log").read()
+            with open(d + "/log") as f:
+                log = f.read()
             self.assertIn("GET /api/search 200", log)
             self.assertNotIn("secret", log)
             self.assertNotIn("/api/health", log)  # only when slow or failing
