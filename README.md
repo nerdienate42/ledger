@@ -35,7 +35,7 @@ Changes move from `development` (the development instance) to `beta` (production
 - Reset dev: `systemctl stop ledger@dev; rm /var/lib/ledger-dev/ledger.db*; systemctl start ledger@dev`
 
 ## Receipt scanning
-Optional. The administrator enters an Ollama address in Settings and picks a vision model to read photos, and optionally another model to choose categories. Photos go from the browser to Ledger to Ollama, and are erased after 14 days; the items stay. Without Ollama, receipts can be entered by hand. Nothing is saved until someone reviews it.
+Optional. The administrator enters an Ollama address in Settings and picks a vision model to read photos, and optionally another model to choose categories. Photos go from the browser to Ledger to Ollama, and are erased after 60 days; the items stay. Without Ollama, receipts can be entered by hand. Nothing is saved until someone reviews it.
 
 Tested with made-up receipts and pumps: qwen3.5:9b to read, ministral-3:8b to choose categories, and qwen3.5:9b as the second opinion worked best. With a second opinion, items are only filled in where both models agree. Ollama must accept connections from this server (OLLAMA_HOST=0.0.0.0).
 

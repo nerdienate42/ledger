@@ -1043,7 +1043,7 @@ class Receipts(Base):
             p.wait()
             c = sqlite3.connect(d + "/x.db")
             self.assertEqual(c.execute("SELECT count(*) FROM receipt_images").fetchone()[0], 3)
-            c.execute("UPDATE receipts SET created=created-15*86400")
+            c.execute("UPDATE receipts SET created=created-61*86400")
             c.commit()
             c.close()
             p, u.port = start(d + "/x.db")
@@ -1169,6 +1169,32 @@ class Receipts(Base):
         answer["items"][7]["name"] = "ORG STACY 3PK"
         x = self.scan(u)[1]
         self.assertEqual((x["extra_cents"], sum(i["amount_cents"] for i in x["items"]) + x["extra_cents"] - x["total_cents"]), (1055, 2397))
+
+    def test_tax_fees_and_discounts_apart(self):
+        u = self.user("parts")
+        # Amazon's free shipping, read as a $6.99 fee: the subtotal settles it, and the fee is what gives way, not the tax
+        FakeOllama.reply["read"] = lambda b: {**self.RECEIPT, "kind": "online order", "subtotal": 15, "tax": .75, "tip_and_fees": 6.99, "discounts": 1, "total": 14.75}
+        id_, x = self.scan(u)
+        self.assertEqual((x["tax_cents"], x["fees_cents"], x["discount_cents"], x["extra_cents"]), (75, 0, 100, -25))
+        # a "you saved" note read as a discount: the discount goes
+        FakeOllama.reply["read"] = lambda b: {**self.RECEIPT, "subtotal": 15, "tax": .75, "discounts": 15, "total": 15.75}
+        x = self.scan(u)[1]
+        self.assertEqual((x["tax_cents"], x["fees_cents"], x["discount_cents"]), (75, 0, 0))
+        # saved as three amounts, shared out between categories, and shown again as three
+        body = {k: v for k, v in self.body(x, u.food, u.home, u.food).items() if k != "extra_cents"}
+        self.status(u("PUT", "receipts/" + x["id"], {**body, "tax_cents": 120, "fees_cents": 500, "discount_cents": 200}), 200)
+        self.assertEqual(sum(t["amount_cents"] for t in u.month()[1]["transactions"]), 1500 + 120 + 500 - 200)
+        y = u("GET", "receipts/" + x["id"])[1]
+        self.assertEqual((y["tax_cents"], y["fees_cents"], y["discount_cents"], y["extra_cents"]), (120, 500, 200, 420))
+        for bad in ({"fees_cents": -1}, {"discount_cents": -5}, {"tax_cents": "1"}, {"tax_cents": 10**12}):
+            self.status(u("PUT", "receipts/" + x["id"], {**body, "tax_cents": 0, **bad}), 400)
+        # a negative tax, on a return
+        self.status(u("PUT", "receipts/" + x["id"], {**body, "tax_cents": -50}), 200)
+        self.assertEqual(sum(t["amount_cents"] for t in u.month()[1]["transactions"]), 1450)
+        # one combined amount, as sent before, still works
+        self.status(u("PUT", "receipts/" + x["id"], {**body, "extra_cents": 75}), 200)
+        y = u("GET", "receipts/" + x["id"])[1]
+        self.assertEqual((y["extra_cents"], "tax_cents" in y), (75, False))
 
     def test_gift_card_choice(self):
         u = self.user("gift")

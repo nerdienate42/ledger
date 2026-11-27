@@ -49,14 +49,14 @@ PROXY_IP = os.environ.get("LEDGER_PROXY_IP", "")  # an outer reverse proxy, if a
 BIND = os.environ.get("LEDGER_BIND", "127.0.0.1")  # 0.0.0.0 when another machine's proxy connects directly
 UPDATES = Path(os.environ.get("LEDGER_UPDATES") or Path(DB).resolve().parent / "update.json")  # written by the `ledger` command
 HOSTS |= {h for h in re.split(r"[ ,]+", os.environ.get("LEDGER_DOMAIN", "").lower()) if h}
-VERSION, BUILD = "0.4.0", 29  # VERSION: the release being worked towards; BUILD: up by one for every build handed over
+VERSION, BUILD = "0.4.0", 30  # VERSION: the release being worked towards; BUILD: up by one for every build handed over
 SESSION_DAYS = 30  # at most, however often it's used
 IDLE_DAYS = 14  # a device unused this long signs in again
 TRUST_DAYS = 30  # "don't ask for a code on this device"
 ACCOUNT_FREE_FAILS, ACCOUNT_MAX_WAIT = 10, 3600  # per account, from anywhere: then waits double from a minute up to an hour
 INVITE_DAYS = 7
 TRASH_DAYS = 30
-PHOTO_DAYS = 14  # receipt photos; the items read from them are kept
+PHOTO_DAYS = 60  # receipt photos; the items read from them are kept
 MAX_UPLOAD = 12_000_000
 MAX_CENTS = 10**11
 BACKUPS = Path(os.environ.get("LEDGER_BACKUP_DIR") or Path(DB).resolve().parent / "backups")
@@ -1893,9 +1893,19 @@ def save_receipt(c, bd, u, id_, b):
         if type(a) is not int or not 0 < abs(a) <= MAX_CENTS:
             raise Bad("Enter a valid amount for every item.")
         items.append({"k": x["k"] if type(x.get("k")) is int else -1, "name": text(x.get("name"), 80, True), "amount_cents": a, "category_id": x["category_id"]})
-    extra, credit, count = b.get("extra_cents", 0), b.get("credit_cents", old.get("credit_cents", 0)), b.get("count_credit", old.get("count_credit", True))
-    if type(extra) is not int or abs(extra) > MAX_CENTS or type(credit) is not int or not 0 <= credit <= MAX_CENTS or type(count) is not bool:
+    credit, count = b.get("credit_cents", old.get("credit_cents", 0)), b.get("count_credit", old.get("count_credit", True))
+    if type(credit) is not int or not 0 <= credit <= MAX_CENTS or type(count) is not bool:
         raise Bad("Enter a valid amount.")
+    if any(k in b for k in ("tax_cents", "fees_cents", "discount_cents")):
+        part = {k: b.get(k, 0) for k in ("tax_cents", "fees_cents", "discount_cents")}
+        # Tax can be negative on a return; fees and discounts are amounts, so the sign is in the sum.
+        if any(type(v) is not int or abs(v) > MAX_CENTS for v in part.values()) or part["fees_cents"] < 0 or part["discount_cents"] < 0:
+            raise Bad("Enter tax, tips and discounts as amounts, like 3.91.")
+        extra = part["tax_cents"] + part["fees_cents"] - part["discount_cents"]
+    else:  # one combined amount, as before build 30
+        extra, part = b.get("extra_cents", 0), {}
+        if type(extra) is not int or abs(extra) > MAX_CENTS:
+            raise Bad("Enter a valid amount.")
     store = text(b.get("merchant"), 60)
     try:
         date = dt.date.fromisoformat(b["date"]).isoformat()
@@ -1918,7 +1928,7 @@ def save_receipt(c, bd, u, id_, b):
     pump = {k: old[k] for k in ("kind", "fuel") if k in old}
     tx = write_receipt_tx(c, bd, id_, {"merchant": store, "date": date, "items": items, **by, **pump}, totals, old.get("tx", ()))
     gift = {"credit_cents": credit, "count_credit": count} if credit else {}
-    put_receipt(c, bd, id_, "saved", {"merchant": store, "date": date, "items": items, "extra_cents": extra, "tx": tx, **by, **pump, **gift})
+    put_receipt(c, bd, id_, "saved", {"merchant": store, "date": date, "items": items, "extra_cents": extra, **part, "tx": tx, **by, **pump, **gift})
 
 
 def route_receipts(h, c, u, bd, method, path, b, today):

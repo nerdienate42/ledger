@@ -847,6 +847,9 @@ function reviewReceipt(x, id, b0, photos, del) {
   // Show what deserves a look: new items and inconsistencies. Familiar ones are tucked away.
   const focus = x.status === 'review' && !pump;
   let items = x.items.map(i => ({...i, known: focus && i.by === 'memory'})), showKnown = false;
+  // Receipts saved before these were separate have one amount: shown as tax if it added, as a discount if it took off.
+  const part = 'tax_cents' in x ? {tax: x.tax_cents, fees: x.fees_cents || 0, discount: x.discount_cents || 0}
+    : {tax: Math.max(x.extra_cents || 0, 0), fees: 0, discount: Math.max(-(x.extra_cents || 0), 0)};
   const f = sheet(pump ? (saved ? 'Gas' : 'Review gas') : saved ? 'Receipt' : x.status === 'review' ? 'Review receipt' : 'Enter a receipt', `
     ${x.duplicate && !saved ? '<p class="warn">⚠ You already saved one with this store, date and total. Discard this if it\'s the same.</p>' : ''}${x.note ? `<p class="err">${esc(x.note)}</p>` : ''}${!saved ? (x.checks || []).map(c => `<p class="warn">⚠ ${esc(c)}</p>`).join('') : ''}
     ${x.images ? `<details><summary>Show photo</summary><div class="photos">${photos(x.images)}</div></details>` : ''}
@@ -855,18 +858,19 @@ function reviewReceipt(x, id, b0, photos, del) {
     ${acctField(x.account_id ?? (x.status === 'saved' ? null : x.status === 'review' ? x.account_id : defaultAcct()))}${!saved && x.last4 && !x.account_id ? `<p class="sub">The receipt shows a card ending in ${esc(x.last4)}.</p>` : ''}
     <p id="unsure" aria-live="polite"></p><p id="allgood" class="sub"></p><div id="lines"></div>
     <button type="button" class="link" id="addline" ${pump ? 'hidden' : ''}>Add an item</button>
-    <label class="extra" ${pump && !x.extra_cents ? 'hidden' : ''}><span>Tax, tips and discounts</span><input name="extra" inputmode="decimal" autocomplete="off" value="${x.extra_cents ? (x.extra_cents / 100).toFixed(2) : ''}" placeholder="0.00"></label>
+    <div class="thirds" ${pump && !x.extra_cents ? 'hidden' : ''}>${[['tax', 'Tax', part.tax], ['fees', 'Tips and fees', part.fees], ['discount', 'Discounts', part.discount]].map(([n, label, v]) =>
+      `<label>${label}<input name="${n}" inputmode="decimal" autocomplete="off" value="${v ? (v / 100).toFixed(2) : ''}" placeholder="0.00"></label>`).join('')}</div>
     ${x.credit_cents ? `<label class="check"><input type="checkbox" name="countcredit" ${(saved ? x.count_credit !== false : S.user.settings.count_gift_cards !== false) ? 'checked' : ''}><span>Count the ${exact(x.credit_cents)} paid with a gift card as spending<span class="sub hint">Gift cards, store credit and points all count here. Leave this off to count only what was charged.</span></span></label>` : ''}
-    <p id="sumline" class="num"></p><p class="sub">${pump ? '' : 'Each category becomes one transaction, with tax and discounts shared between them. '}Ledger learns each item when you save.${x.images ? ' The photo is erased 14 days after scanning; the items stay.' : ''}</p>`, {
+    <p id="sumline" class="num"></p><p class="sub">${pump ? '' : 'Each category becomes one transaction, with tax, tips and discounts shared between them. '}Ledger learns each item when you save.${x.images ? ' The photo is erased 60 days after scanning; the items stay.' : ''}</p>`, {
     label: saved ? 'Save changes' : 'Save', del, delLabel: saved ? (pump ? 'Delete' : 'Delete receipt') : 'Discard', doneDel: 'Deleted', undo: id && `restore/receipts/${id}`,
     save: async fd => {
       if (!items.length) throw Error('Add at least one item.');
       if (items.some(i => !i.category_id)) { $('.line.ask', f)?.scrollIntoView({block: 'center'}); throw Error('Choose a category for every item.'); }
       if (items.some(i => !i.name.trim())) { if ($('#known')) $('#known').open = true; throw Error('Every item needs a name.'); }
       if (items.some(i => !i.amount_cents)) { if ($('#known')) $('#known').open = true; } if (items.some(i => !i.amount_cents)) throw Error('Every item needs an amount, like 12.50.');
-      const extra = signed(fd.get('extra'));
-      if (Number.isNaN(extra)) throw Error('Enter tax, tips and discounts as a number, like 3.91 or -2.00.');
-      await api(id ? 'PUT' : 'POST', 'receipts/' + (id || 'manual'), {merchant: fd.get('merchant'), date: fd.get('date'), extra_cents: extra, ...(x.credit_cents ? {credit_cents: x.credit_cents, count_credit: fd.get('countcredit') === 'on'} : {}), account_id: fd.get('account') || null, items: items.map(({k, name, amount_cents, category_id}) => ({k, name, amount_cents, category_id}))}, b0);
+      const [tax, fees, discount] = ['tax', 'fees', 'discount'].map(n => signed(fd.get(n)));
+      if ([tax, fees, discount].some(Number.isNaN)) throw Error('Enter tax, tips and discounts as amounts, like 3.91.');
+      await api(id ? 'PUT' : 'POST', 'receipts/' + (id || 'manual'), {merchant: fd.get('merchant'), date: fd.get('date'), tax_cents: tax, fees_cents: Math.abs(fees), discount_cents: Math.abs(discount), ...(x.credit_cents ? {credit_cents: x.credit_cents, count_credit: fd.get('countcredit') === 'on'} : {}), account_id: fd.get('account') || null, items: items.map(({k, name, amount_cents, category_id}) => ({k, name, amount_cents, category_id}))}, b0);
       if (x.credit_cents) S.user.settings.count_gift_cards = fd.get('countcredit') === 'on';
       const m = String(fd.get('date')).slice(0, 7);
       if (m !== month) {  // filed under another month, such as an online order from weeks ago: say where it went
@@ -879,7 +883,8 @@ function reviewReceipt(x, id, b0, photos, del) {
   const signed = v => { v = String(v ?? '').trim(); const neg = /^[-−]/.test(v), c = toCents(v.replace(/^[-−]/, '')); return neg ? -c : c; };
   const ok = c => !c.archived || used.includes(c.id);
   const totals = () => {
-    const left = items.filter(i => !i.category_id).length, add = items.reduce((t, i) => t + (i.amount_cents || 0), 0) + (signed(f.elements.extra.value) || 0);
+    const v = n => signed(f.elements[n].value) || 0;
+    const left = items.filter(i => !i.category_id).length, add = items.reduce((t, i) => t + (i.amount_cents || 0), 0) + v('tax') + Math.abs(v('fees')) - Math.abs(v('discount'));
     const fresh = focus ? items.filter(i => !i.known).length : 0;
     $('#unsure').textContent = left ? `${left} item${left === 1 ? ' needs' : 's need'} a category` : '';
     $('#allgood').textContent = !focus || left ? '' : fresh ? `${fresh} item${fresh === 1 ? '' : 's'} to check` : x.duplicate ? '' : '✓ Nothing new here. Check the date and total, then save.';
@@ -912,7 +917,7 @@ function reviewReceipt(x, id, b0, photos, del) {
     const i = items[e.target.closest('[data-n]')?.dataset.n];
     if (e.target.name === 'n') i.name = e.target.value;
     if (e.target.name === 'a') i.amount_cents = signed(e.target.value) || 0;
-    if (['a', 'extra'].includes(e.target.name)) totals();
+    if (['a', 'tax', 'fees', 'discount'].includes(e.target.name)) totals();
     if (e.target.name === 'countcredit') totals();
   };
   // Past choices fill in categories as you type names, with or without AI.
