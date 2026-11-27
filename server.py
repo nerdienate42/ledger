@@ -25,6 +25,7 @@ import sys
 import tarfile
 import threading
 import time
+import traceback
 from contextlib import closing, contextmanager
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -49,7 +50,7 @@ PROXY_IP = os.environ.get("LEDGER_PROXY_IP", "")  # an outer reverse proxy, if a
 BIND = os.environ.get("LEDGER_BIND", "127.0.0.1")  # 0.0.0.0 when another machine's proxy connects directly
 UPDATES = Path(os.environ.get("LEDGER_UPDATES") or Path(DB).resolve().parent / "update.json")  # written by the `ledger` command
 HOSTS |= {h for h in re.split(r"[ ,]+", os.environ.get("LEDGER_DOMAIN", "").lower()) if h}
-VERSION, BUILD = "0.4.0", 30  # VERSION: the release being worked towards; BUILD: up by one for every build handed over
+VERSION, BUILD = "0.4.0", 31  # VERSION: the release being worked towards; BUILD: up by one for every build handed over
 SESSION_DAYS = 30  # at most, however often it's used
 IDLE_DAYS = 14  # a device unused this long signs in again
 TRUST_DAYS = 30  # "don't ask for a code on this device"
@@ -64,6 +65,44 @@ BACKUP_DAYS = int(os.environ.get("LEDGER_BACKUP_DAYS") or 30)  # 0 turns daily b
 
 
 # ---------- database ----------
+# ---------- logs, to the system journal (journalctl -u ledger) ----------
+# requests: a line per request; slow: only slow requests and errors; off. Never query strings (searches), bodies or cookies.
+LOG = os.environ.get("LEDGER_LOG", "requests")
+SLOW = float(os.environ.get("LEDGER_SLOW", "10"))  # seconds before a request is reported as stuck, with what every thread is doing
+ACTIVE, ACTIVE_LOCK = {}, threading.Lock()  # thread id -> request in progress
+
+
+def log(*parts):
+    if LOG != "off":
+        print(*parts, flush=True)
+
+
+def thread_dump():
+    """What every thread is doing, to find what a stuck request is waiting for."""
+    names = {t.ident: t.name for t in threading.enumerate()}
+    with ACTIVE_LOCK:
+        doing = {k: f"{v['method']} {v['path']}" for k, v in ACTIVE.items()}
+    out = []
+    for tid, frame in sys._current_frames().items():
+        if tid == threading.get_ident():
+            continue
+        out.append(f"--- thread {names.get(tid, tid)}{' handling ' + doing[tid] if tid in doing else ''}\n" + "".join(traceback.format_stack(frame)[-20:]))
+    return "\n".join(out)
+
+
+def watchdog():
+    while True:
+        time.sleep(2)
+        now = time.monotonic()
+        with ACTIVE_LOCK:
+            stuck = [v for v in ACTIVE.values() if not v["reported"] and now - v["start"] > SLOW]
+            for v in stuck:
+                v["reported"] = True
+        for v in stuck:
+            if LOG != "off":
+                print(f"SLOW: {v['method']} {v['path']} from {v['ip']} still running after {now - v['start']:.0f}s. Every thread:\n{thread_dump()}", flush=True)
+
+
 def connect():
     c = sqlite3.connect(DB, timeout=10, isolation_level=None)
     c.row_factory = sqlite3.Row
@@ -276,9 +315,11 @@ def daily_backup():
         with closing(connect()) as c:
             if not c.execute("SELECT 1 FROM users").fetchone():
                 return
-        snapshot()
+        began = time.monotonic()
+        made = snapshot()
         prune()
         backup_error = None
+        log(f"Backup made in {time.monotonic() - began:.1f}s: {made}")
     except Exception as e:
         backup_error = str(e) or repr(e)
         print("Backup failed:", backup_error, file=sys.stderr, flush=True)
@@ -1539,8 +1580,8 @@ def vapid_key(c):
 
 def notify(c, uid, message):
     """Send to every device this person turned notifications on for. Returns how many accepted it."""
-    sent = 0
-    for d in c.execute("SELECT * FROM push WHERE user_id=?", (uid,)).fetchall():
+    sent, began, devices = 0, time.monotonic(), c.execute("SELECT * FROM push WHERE user_id=?", (uid,)).fetchall()
+    for d in devices:
         try:
             ok = push.send(d["endpoint"], d["p256dh"], d["auth"], vapid_key(c), message)
         except Exception as e:
@@ -1549,6 +1590,8 @@ def notify(c, uid, message):
         sent += ok is True
         if ok is None:  # that browser unsubscribed
             c.execute("DELETE FROM push WHERE endpoint=?", (d["endpoint"],))
+    if devices:
+        log(f"Notification: {sent} of {len(devices)} device{'s' if len(devices) != 1 else ''} accepted it, in {time.monotonic() - began:.1f}s")
     return sent
 
 
@@ -1670,7 +1713,7 @@ def scan_job(bd, id_, config, today, about):
         with OLLAMA_SLOT, closing(connect()) as c:
             images = [unseal(bd["dek"], x["data"], f"image:{bd['id']}:{id_}:{x['n']}") for x in
                       c.execute("SELECT n,data FROM receipt_images WHERE receipt_id=? ORDER BY n", (id_,)).fetchall()]
-            progress = track(id_)
+            progress, began = track(id_), time.monotonic()
             try:
                 if not images:
                     raise receipts.ScanError("The photo has been erased.")
@@ -1700,9 +1743,10 @@ def scan_job(bd, id_, config, today, about):
                 return
             except receipts.ScanError as e:
                 status, data = "failed", {"error": str(e)}
-            except Exception as e:
-                print("Scan failed:", repr(e), file=sys.stderr, flush=True)
+            except Exception:
+                print(f"Scan {id_} failed:\n{traceback.format_exc()}", file=sys.stderr, flush=True)
                 status, data = "failed", {"error": "Something went wrong reading the receipt."}
+            log(f"Scan {id_}: {status} after {time.monotonic() - began:.0f}s" + (f" ({data.get('error')})" if status == "failed" else f", {len(data.get('items', ()))} items"))
             with writing(c):
                 r = c.execute("SELECT data FROM receipts WHERE id=? AND deleted IS NULL AND status='reading'", (id_,)).fetchone()
                 if r:
@@ -1715,8 +1759,8 @@ def scan_job(bd, id_, config, today, about):
                     put_receipt(c, bd, id_, status, {**about_of(old), **data})
             if r:
                 notify_scan(c, bd, id_, status, data, about)
-    except Exception as e:
-        print("Scan failed:", repr(e), file=sys.stderr, flush=True)
+    except Exception:
+        print(f"Scan {id_} failed:\n{traceback.format_exc()}", file=sys.stderr, flush=True)
     finally:
         with SCAN_LOCK:
             SCANNING.pop(id_, None)
@@ -2413,7 +2457,7 @@ class Handler(BaseHTTPRequestHandler):
         """No request log: addresses would record searches and who uses what, in the clear."""
 
     def via_proxy(self):
-        """Whether the connection is from a proxy we trust to report the visitor: this machine's own Caddy, or
+        """Whether the connection is from a proxy we trust to report the visitor: a proxy on this machine, or
         LEDGER_PROXY_IP when that proxy connects directly. Anyone else could make those headers up."""
         peer = self.client_address[0].removeprefix("::ffff:")
         return peer in ("127.0.0.1", "::1") or (bool(PROXY_IP) and peer == PROXY_IP)
@@ -2438,6 +2482,7 @@ class Handler(BaseHTTPRequestHandler):
             raise Bad("HTTPS is required. Reload the page.", 403)
         host = re.sub(r":\d+$", "", self.headers.get("Host", ""))
         self.send_response(307)
+        self.sent = (307, 0)
         self.send_header("Location", f"https://{host}{'' if HTTPS_PORT == '443' else ':' + HTTPS_PORT}/")
         self.send_header("Content-Length", "0")
         self.send_header("Cache-Control", "no-store")
@@ -2470,6 +2515,7 @@ class Handler(BaseHTTPRequestHandler):
             return host in HOSTS
 
     def send(self, code, body, ctype="application/json", cache="no-store"):
+        self.sent = (code, len(body))
         self.send_response(code)
         for k, v in {"Content-Type": ctype + "; charset=utf-8", "Content-Length": str(len(body)),
                      "Cache-Control": cache, "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer",
@@ -2487,8 +2533,23 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def handle_any(self):
-        self.set_token, self.new_device, read = None, None, False
+        self.set_token, self.new_device, read, self.sent = None, None, False, None
         path, _, qs = self.path.partition("?")
+        start, me = time.monotonic(), threading.get_ident()
+        peer = self.client_address[0].removeprefix("::ffff:")
+        with ACTIVE_LOCK:
+            ACTIVE[me] = {"start": start, "method": self.command, "path": path[:200], "ip": peer, "reported": False}
+        try:
+            self.handle_request(path, qs, read)
+        finally:
+            with ACTIVE_LOCK:
+                slow = ACTIVE.pop(me, {}).get("reported")
+            took = time.monotonic() - start
+            code, size = self.sent or ("-", 0)
+            if LOG == "requests" and path != "/api/health" or slow or took > SLOW or code == 500 or (code != 200 and path == "/api/health"):
+                log(f"{self.command} {path[:200]} {code} {took * 1000:.0f}ms {size / 1024:.1f}KB {self.ip() if self.headers else peer}{' SLOW' if slow or took > SLOW else ''}")
+
+    def handle_request(self, path, qs, read):
         try:
             body, n = {}, self.headers.get("Content-Length") or "0"
             # An unread body would be taken for the next request, perhaps another person's, on this shared connection.
@@ -2533,7 +2594,7 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             return
         except Exception as e:
-            print("Request failed:", repr(e), file=sys.stderr, flush=True)
+            print(f"Request failed: {self.command} {path[:200]}\n{traceback.format_exc()}", file=sys.stderr, flush=True)
             out, code = {"error": "Something went wrong on the server."}, 500
             self.close_connection = True
         self.send(code, json.dumps(out).encode())
@@ -2561,5 +2622,6 @@ if __name__ == "__main__":
     threading.Thread(target=trash_loop, daemon=True).start()
     if BACKUP_DAYS:
         threading.Thread(target=backup_loop, daemon=True).start()
-    print(f"Ledger [{ENV}] on {BIND}:{PORT}, db {DB}", flush=True)
+    threading.Thread(target=watchdog, daemon=True, name="watchdog").start()
+    print(f"Ledger [{ENV}] {version()} on {BIND}:{PORT}, db {DB}, log {LOG}", flush=True)
     ThreadingHTTPServer((BIND, PORT), Handler).serve_forever()

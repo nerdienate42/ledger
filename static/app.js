@@ -91,7 +91,6 @@ async function openBudget(id) {
 async function refresh() { S = await api('GET', 'state'); if (!S.user) return boot(); if (bid && !cur_budget()) { setBudget(''); await load(); } else render(); }
 const switcher = () => !S.shared.length ? '' : `<select class="switch" aria-label="Budget"><option value="">My budget</option>${S.shared.map(b => `<option value="${b.id}" ${b.id === bid ? 'selected' : ''}>${esc(b.name)}</option>`).join('')}</select>`;
 
-const httpsUrl = hash => `https://${location.hostname}${S.https_port === '443' ? '' : ':' + S.https_port}/${hash}`;
 
 /* ---------- notifications ---------- */
 const canPush = () => isSecureContext && 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
@@ -264,7 +263,7 @@ function authView(mode, invite) {
     go: t => `<p class="err" role="alert"></p><button type="submit" class="btn">${t}</button>`
   };
   const enc = `<label class="check"><input type="checkbox" name="encrypt"><span>Encrypt my data<span class="sub hint">If off, anyone with the database file can read your data, and the administrator can reset your password. If on, you'll get a recovery code, and without it a forgotten password can't be reset.</span></span></label>`;
-  const tls = S.first_run ? `<label class="check"><input type="checkbox" name="require_https" ${S.https && location.hash === '#https' ? 'checked' : ''}><span>Require HTTPS<span class="sub hint">Uses Ledger's own certificate. Leave off if a reverse proxy handles HTTPS.${S.https ? '' : ' Ticking this reopens the page over HTTPS first.'}</span></span></label>` : '';
+  const tls = S.first_run && S.https ? `<label class="check"><input type="checkbox" name="require_https"><span>Require HTTPS<span class="sub hint">Plain-HTTP visits are sent to this HTTPS address, and can't sign in.</span></span></label>` : '';
   const V = {
     login: ['Sign in', '', F.user + F.pass() + F.go('Sign in') + (PK.ok() ? `<button type="button" class="ghost" id="pksignin">Sign in with ${PK.how()}</button>` : '') + '<button type="button" class="link" data-m="recover">Forgot your password?</button>'],
     register: [S.first_run ? 'Welcome to Ledger' : 'Create your account',
@@ -276,8 +275,6 @@ function authView(mode, invite) {
   panel(`<div><h1>${V[0]}</h1>${V[1] ? `<p class="lead">${V[1]}</p>` : ''}</div><form>${V[2]}</form>`);
   $$('[data-m]').forEach(b => b.onclick = () => authView(b.dataset.m));
   if ($('#pksignin')) $('#pksignin').onclick = () => passkeySignIn($('form'));
-  const tb = $('[name=require_https]');
-  if (tb) tb.onchange = () => { if (tb.checked && !S.https) location.href = httpsUrl('#https'); };
   wire($('form'), async fd => {
     const b = Object.fromEntries(fd);
     if (mode === 'register') { b.encrypt = 'encrypt' in b; b.require_https = 'require_https' in b; }
@@ -1162,7 +1159,7 @@ const setAdmin = () => `<div class="settings even"><div class="stack">
     ${backupCard()}
     ${updatesCard()}
     <section class="card pad"><div><h2>Security</h2><p class="sub">Applies to everyone on this server.</p></div>
-      <div class="setrow"><span>Require HTTPS</span><b>${S.https_required ? 'On' : 'Off'}</b></div><p class="sub">${S.https_required ? 'Plain HTTP redirects to HTTPS. Devices show a warning until they trust the Ledger certificate.' : 'Plain HTTP is allowed. Fine behind an HTTPS proxy; otherwise others on your network could read passwords and budgets.'}</p>
+      <div class="setrow"><span>Require HTTPS</span><b>${S.https_required ? 'On' : 'Off'}</b></div><p class="sub">${S.https_required ? 'Plain HTTP redirects to HTTPS, through your reverse proxy.' : 'Plain HTTP is allowed. Behind a reverse proxy that adds HTTPS, that\'s fine; otherwise others on your network could read passwords and budgets.'}</p>
       <div class="setrow"><span>Require two-factor sign-in</span><b>${S.require_2fa ? 'On' : 'Off'}</b></div><p class="sub">${S.require_2fa ? 'Everyone must use a code from an authenticator app to sign in.' : 'Each person decides for themselves.'}</p><button class="ghost" data-act="require2fa">${S.require_2fa ? 'Stop requiring it' : 'Require it for everyone'}</button>
       <button class="ghost" data-act="https">${S.https_required ? 'Make HTTPS optional' : 'Require HTTPS'}</button></section>
   </div></div>`;
@@ -1326,7 +1323,7 @@ function manageShared(id) {
 }
 function httpsSheet() {
   const off = S.https_required;
-  if (!off && !S.https) return sheet('Require HTTPS?', `<p>Sign in over HTTPS first, so we know it works on this device. Then come back to this setting.</p><a class="btn" href="${esc(httpsUrl(''))}">Open over HTTPS</a>`, {});
+  if (!off && !S.https) return sheet('Require HTTPS?', `<p>Ledger gets HTTPS from a reverse proxy in front of it, such as Caddy or nginx. Open Ledger at its HTTPS address through that proxy, so we know it works, then come back to this setting.</p>`, {});
   sheet(off ? 'Make HTTPS optional?' : 'Require HTTPS?', `<p>${off ? 'People can then use http:// with no certificate. Without a proxy that adds HTTPS, others on your network could read passwords and budgets.' : 'Plain HTTP will redirect to HTTPS, and anyone signed in over plain HTTP will be signed out.'}</p>${cur}`, {
     label: off ? 'Make optional' : 'Require HTTPS',
     save: async fd => { await api('PUT', 'https', {required: !off, current: fd.get('current')}); await refresh(); }});

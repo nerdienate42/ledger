@@ -12,13 +12,12 @@ curl -fsSL https://raw.githubusercontent.com/nerdienate42/ledger/main/install.sh
 Then open the address it prints (port 8080) and create the first account, which becomes the administrator. Updates come from Settings > Admin or `sudo ledger update`, following main or beta releases. Ledger doesn't install a proxy; for HTTPS, put your own in front, such as Caddy ([docs/reverse-proxy.md](docs/reverse-proxy.md)). Options are in [docs/install.md](docs/install.md).
 
 ## This server
-The development server runs two instances side by side, set up by hand rather than with install.sh:
+The development server runs two instances side by side, set up by hand rather than with install.sh. Each serves plain HTTP itself; HTTPS for production comes from the owner's reverse proxy on another machine, which points at port 80.
 
 | | Production | Development |
 |---|---|---|
-| HTTPS | https://HOST | https://HOST:8443 |
-| HTTP (redirects unless HTTPS is optional) | http://HOST | http://HOST:8082 |
-| App port (localhost only) | 8080 | 8081 |
+| Address | http://HOST (port 80), and the domain through the owner's proxy | http://HOST:8082 |
+| Settings | /etc/ledger/prod.env, /etc/ledger/proxy.env | /etc/ledger/dev.env |
 | Code | /opt/ledger/prod -> releases/<tag> | /opt/ledger/dev (git) |
 | Data | /var/lib/ledger-prod | /var/lib/ledger-dev |
 | Service / user | ledger@prod / ledger-prod | ledger@dev / ledger-dev |
@@ -70,13 +69,22 @@ Ledger backs itself up every day, checks each copy, and keeps 30 days in a `back
 - Data from deleted accounts stays in backups until they expire. Unencrypted accounts can be read from a backup.
 
 ## Security
-- Caddy (ops/*.caddy, ops/Caddyfile -> /etc/caddy/; production's file is only replaced by ledger-deploy) terminates HTTPS with a private CA in /etc/ledger/ca, name-constrained to this server. Devices can fetch the public certificate from http://HOST/ledger-ca.crt. The server's address appears in ops/Caddyfile and the CA's name constraints.
+- No proxy is bundled, and none is needed: Ledger serves plain HTTP itself. For HTTPS, put a reverse proxy in front (docs/reverse-proxy.md); Ledger only believes forwarded addresses and HTTPS from a proxy on the same machine or at LEDGER_PROXY_IP.
+- Cookies ignore ports, so two instances at one address see each other's cookies; each only reads its own names (ledger-prod, ledger-dev). A separate domain name per instance keeps them fully apart.
 - Each account has a random AES-256-GCM data key, wrapped by password and recovery code (scrypt) and by session tokens. Amounts, dates, notes, categories, payment accounts, receipts and settings are encrypted; names, usernames and the month of each transaction are not.
 - No one can reset a password without the recovery code.
 - A shared budget has its own key, handed over inside the invitation link. Removing a member ends their access through the app, but does not change the key.
 - HTTPS is off by default and can be required at first setup or in Settings. Plain-HTTP sessions use a separate cookie and are revoked when HTTPS becomes required.
 - Encryption is each person's choice (off by default). When off, the data key is stored beside the data, so treat the database as readable. Turning it back on doesn't protect older backups.
 - `ledger-reset-password prod NAME` resets an account that has encryption off.
+
+## Logs
+Ledger writes to the system journal: `journalctl -u ledger@prod` here, or `journalctl -u ledger` on installed servers.
+
+- A line per request: method, path, status, time taken, size and the visitor's address. Never query strings (which hold searches), request bodies or cookies. Health checks are only logged when slow or failing.
+- When a request takes longer than LEDGER_SLOW seconds (10 by default), what every thread is doing at that moment, so a stuck request shows what it's waiting for.
+- Receipt scans, notifications and backups: how long they took and how they ended. Errors with their full details.
+- LEDGER_LOG=slow keeps only slow requests and errors; LEDGER_LOG=off turns this log off.
 
 ## Behind your own domain
 To reach Ledger at your own domain through Caddy, nginx or Cloudflare, see [docs/reverse-proxy.md](docs/reverse-proxy.md). In short: point the proxy at port 80, put the domain and the proxy's address in /etc/ledger/proxy.env, and restart.

@@ -2,7 +2,12 @@
 
 Newest first. Every build is a git tag; "released" means it went to production.
 
-## v0.4.0 (build 30, in development)
+## v0.4.0 (build 31, in development)
+- No proxy is bundled or needed: Ledger serves HTTP itself, and works with a reverse proxy for HTTPS (Caddy, nginx, Cloudflare...) on the same machine or another. This server's own Caddy is retired: development listens on port 8082 itself, and production moves to port 80 with this release. Ledger's own certificate authority is no longer used, and "Require HTTPS" is only offered once Ledger is reached through an HTTPS proxy.
+- Logs in the system journal: a line per request (never searches, bodies or cookies), what every thread is doing when a request is slow, and timings for scans, notifications and backups. LEDGER_LOG and LEDGER_SLOW adjust them.
+- ledger-deploy no longer manages Caddy, and checks production on the port in its settings.
+
+## v0.4.0 (build 30)
 - Receipts have separate Tax, Tips and fees, and Discounts fields instead of one. Scans fill them in separately; when the printed subtotal and total correct a misread, the fees or discounts are corrected, not the tax.
 - Receipt photos are kept for 60 days instead of 14.
 

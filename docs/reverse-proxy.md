@@ -79,7 +79,7 @@ LEDGER_PROXY_IP=192.168.1.10
 ```
 Several names can go in `LEDGER_DOMAIN`, separated by commas. Then restart:
 ```
-sudo systemctl restart caddy ledger@prod
+sudo systemctl restart ledger@prod
 ```
 Restarting also includes the development instance, if you run one: add `ledger@dev`.
 

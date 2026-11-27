@@ -3,6 +3,7 @@
 # --check runs the checks only and never touches production.
 # Production runs the beta branch (docs/release-policy.md). New releases must be tagged vX.Y.Z-beta.N on beta;
 # going back to an earlier release that ran here before is also allowed.
+# Ledger serves HTTP itself, on the port in /etc/ledger/prod.env; any proxy in front of it is set up separately.
 set -euo pipefail
 check=""; if [ "${1:-}" = "--check" ]; then check=1; shift; fi
 tag=${1:?usage: ledger-deploy [--check] <tag>}; B=${LEDGER_BASE:-/opt/ledger}; rel=$B/releases/$tag; db=/var/lib/ledger-prod/ledger.db
@@ -29,8 +30,8 @@ else
 fi
 if [ -n "$check" ]; then echo "$tag is ready to release"; exit 0; fi
 if [ ! -d "$rel" ]; then mv "$tmp" "$rel"; tmp=""; fi
+port=$(sed -n 's/^LEDGER_PORT=//p' /etc/ledger/prod.env | tail -n 1); port=${port:-8080}
 install -d -m 700 /var/backups/ledger
-caddyf=/etc/caddy/ledger-prod.caddy; cp $caddyf /var/backups/ledger/ledger-prod.caddy.prev
 old=$(readlink "$B/prod" || true); bak=""
 systemctl stop ledger@prod
 if [ -f $db ]; then
@@ -39,17 +40,16 @@ if [ -f $db ]; then
   chmod 600 "$bak"
   chown ledger-prod:ledger-prod $db*
 fi
-if [ -f "$rel/ops/ledger-prod.caddy" ]; then cp "$rel/ops/ledger-prod.caddy" $caddyf; systemctl restart caddy || true; fi
 ln -sfn "$rel" "$B/prod"; systemctl start ledger@prod || true
 for _ in {1..20}; do
-  if python3 -I -c 'import json,sys,urllib.request as u;sys.exit(json.load(u.urlopen("http://127.0.0.1:8080/api/health"))["version"]!=sys.argv[1])' "$tag" 2>/dev/null && systemctl -q is-active caddy; then
+  if python3 -I -c 'import json,sys,urllib.request as u;sys.exit(json.load(u.urlopen(f"http://127.0.0.1:{sys.argv[2]}/api/health"))["version"]!=sys.argv[1])' "$tag" "$port" 2>/dev/null; then
     date -u +%FT%TZ > "$rel/.released"  # what ledger-promote checks
-    echo "Production is now $tag"; exit 0
+    echo "Production is now $tag, on port $port"; exit 0
   fi
   sleep .5
 done
 echo "Health check FAILED"
-systemctl stop ledger@prod; cp /var/backups/ledger/ledger-prod.caddy.prev $caddyf; systemctl restart caddy || true
+systemctl stop ledger@prod
 if [ -n "$old" ]; then
   ln -sfn "$old" "$B/prod"
   if [ -n "$bak" ]; then rm -f $db-wal $db-shm; cp "$bak" $db; chown ledger-prod:ledger-prod $db; fi
