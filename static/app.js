@@ -476,7 +476,7 @@ function overview() {
     return `<div class="row"><span class="ico">${esc(c.icon || '•')}</span><span class="grow"><span class="line"><span class="name">${esc(c.name)}</span>${ofLimit(c.spent, c.limit)}</span>${c.limit ? meter(c.spent, c.limit) : ''}<span class="sub">${state}</span></span></div>` +
       c.kids.map(k => `<div class="row child"><span class="grow"><span class="line"><span class="name">${esc(k.name)}${k.limit_cents && k.spent > k.limit_cents ? ' ⚠' : ''}</span>${ofLimit(k.spent, k.limit_cents)}</span>${k.limit_cents ? meter(k.spent, k.limit_cents) : ''}</span></div>`).join('');
   }).join('');
-  const recent = data.transactions.slice(0, 7);
+  const recent = purchases(data.transactions).slice(0, 7);
   const warn = (backupBad(S.backup) ? '<div class="card pad notice"><span>⚠ Backups aren\'t working.</span><button class="link" data-tab="settings" data-set="admin">See details</button></div>' : '') + (S.updates?.available && !updBusy(S.updates) ? `<div class="card pad notice info"><span>Ledger ${esc(S.updates.latest)} is available.</span><button class="link" data-tab="settings" data-set="admin">Update</button></div>` : '');
   return `${warn}${receiptCard()}<section class="stats"><div class="card hero">${hero}</div><div class="card"><span class="sub">Income</span><strong>${money(income)}</strong></div><div class="card"><span class="sub">Spent</span><strong>${money(spent)}</strong></div></section>
   <div class="cols"><section class="card list"><div class="chead"><h2>Categories</h2><button class="link" data-tab="budget">Edit</button></div>${rows || '<div class="empty"><p>No categories yet.</p><button class="ghost" data-tab="budget">Add categories</button></div>'}</section>
@@ -488,9 +488,27 @@ function catName(id) {
 }
 // Members show their current name; someone who has left keeps the name saved with the entry.
 const byName = t => cur_budget()?.members.find(m => m.id === t.by_id)?.name ?? t.by;
+// A receipt is one purchase, though each category's share is its own transaction for the budget: show it as one row.
+// A list filtered to some categories shows only the matching share, and says what the whole receipt came to.
+function purchases(list) {
+  const out = [], seen = {};
+  for (const t of list) {
+    if (!t.receipt) { out.push(t); continue; }
+    const g = seen[t.receipt];
+    if (g) { g.parts.push(t); g.amount_cents += t.amount_cents; g.items = [...g.items, ...(t.items || [])]; continue; }
+    out.push(seen[t.receipt] = {...t, parts: [t], items: [...(t.items || [])]});
+  }
+  for (const g of out.filter(g => g.parts)) {
+    const all = (data?.transactions || []).filter(x => x.receipt === g.receipt);
+    if (all.length > g.parts.length) g.whole = all.reduce((n, x) => n + x.amount_cents, 0);
+    if (g.parts.length > 1) g.category_id = [...g.parts].sort((a, b) => b.amount_cents - a.amount_cents)[0].category_id;  // the icon of its biggest share
+  }
+  return out;
+}
 function txRow(t, withDate) {
   const inc = t.kind === 'income', c = inc ? {icon: '💰', name: 'Income'} : catName(t.category_id);
-  const meta = [t.note ? c.name : '', t.account_id ? acct(t.account_id)?.name ?? '' : '', bid ? byName(t) : '', t.recurring ? 'Repeats' : '', t.fuel?.quantity ? `${t.fuel.quantity.toFixed(1)} ${t.fuel.unit === 'liters' ? 'L' : 'gal'}` : t.receipt ? `Receipt, ${t.items.length} item${t.items.length === 1 ? '' : 's'}` : '', withDate ? dayName(t.date) : ''].filter(Boolean).join(' · ');
+  if (t.parts?.length > 1) c.name = t.parts.length > 2 ? `${t.parts.length} categories` : t.parts.map(x => catName(x.category_id).name.split(' › ').pop()).join(' + ');
+  const meta = [t.note ? c.name : '', t.whole ? `part of a ${exact(t.whole)} receipt` : '', t.account_id ? acct(t.account_id)?.name ?? '' : '', bid ? byName(t) : '', t.recurring ? 'Repeats' : '', t.fuel?.quantity ? `${t.fuel.quantity.toFixed(1)} ${t.fuel.unit === 'liters' ? 'L' : 'gal'}` : t.receipt ? `Receipt, ${t.items.length} item${t.items.length === 1 ? '' : 's'}` : '', withDate ? dayName(t.date) : ''].filter(Boolean).join(' · ');
   return `<button class="row" ${t.receipt ? `data-receipt="${t.receipt}"` : `data-tx="${t.id}"`}><span class="ico">${esc(c.icon)}</span><span class="grow"><span class="line"><span class="name">${esc(t.note || c.name)}</span><span class="amt">${inc ? '+' : ''}${exact(t.amount_cents)}</span></span>${meta ? `<span class="sub">${esc(meta)}</span>` : ''}</span></button>`;
 }
 function dayName(d) {
@@ -500,7 +518,7 @@ function dayName(d) {
 function dayGroups(list) {
   const days = {};
   list.forEach(t => (days[t.date] ||= []).push(t));
-  return Object.entries(days).map(([d, ts]) => `<h3>${dayName(d)}</h3><div class="card list">${ts.map(t => txRow(t)).join('')}</div>`).join('');
+  return Object.entries(days).map(([d, ts]) => `<h3>${dayName(d)}</h3><div class="card list">${purchases(ts).map(t => txRow(t)).join('')}</div>`).join('');
 }
 const catOptions = (sel, ok = c => !c.archived) => {
   const opt = (c, kid) => `<option value="${c.id}" ${c.id === sel ? 'selected' : ''}>${kid ? '   – ' : esc(c.icon) + ' '}${esc(c.name)}</option>`;
@@ -546,7 +564,8 @@ async function runSearch() {
     if (n !== runSearch.n || b0 !== bid || tab !== 'activity' || !filtering()) return;
     found = d.transactions;
     const totals = [d.expense && `${exact(d.expense)} spent`, d.income && `${exact(d.income)} income`].filter(Boolean).join(', ');
-    $('#results').innerHTML = `<p class="sub found">${d.count ? `${d.count} transaction${d.count === 1 ? '' : 's'}${totals ? ' · ' + totals : ''}${d.count > found.length ? ` · showing the newest ${found.length}` : ''}` : ''}</p>` +
+    const shown = d.count > found.length ? d.count : purchases(found).length;  // a receipt's shares are one purchase
+    $('#results').innerHTML = `<p class="sub found">${d.count ? `${shown} transaction${shown === 1 ? '' : 's'}${totals ? ' · ' + totals : ''}${d.count > found.length ? ` · showing the newest ${found.length}` : ''}` : ''}</p>` +
       (d.count ? dayGroups(found) : '<div class="card empty"><p>Nothing matches.</p><button class="ghost" data-act="clearfilters">Clear search</button></div>');
   } catch (e) { if (n === runSearch.n && $('#results')) $('#results').innerHTML = `<p class="err">${esc(e.message)}</p>`; }
 }
