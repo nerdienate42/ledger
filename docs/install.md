@@ -40,6 +40,7 @@ curl -fsSL https://raw.githubusercontent.com/nerdienate42/ledger/main/install.sh
 | `--bind ADDR` | Listen on one address only, such as `127.0.0.1` when your proxy runs on the same machine. |
 | `--domain NAME` | The name people use to reach Ledger through your proxy, such as `budget.example.com` (comma separate several). The server's own name and IP addresses always work. |
 | `--proxy-ip IP` | Your proxy's address, if it's on another machine. Ledger trusts it for visitors' addresses and HTTPS. See [reverse-proxy.md](reverse-proxy.md). |
+| `--proxy-only` | Only answer the proxy at `--proxy-ip`: visits straight to this server's address are pointed to the web address instead. See [reverse-proxy.md](reverse-proxy.md#only-through-the-proxy). |
 | `--channel beta` | Follow beta releases, to get new versions before everyone else. The default is `main`. The administrator can change this later. |
 | `--version TAG` | Install a particular release, such as `v0.4.0`. |
 | `--auto-update` | Install new releases by itself, once a day. Without it, the administrator is told and decides. |

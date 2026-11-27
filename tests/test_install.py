@@ -206,8 +206,14 @@ class Install(unittest.TestCase):
         # a port below 1024 without running as root
         self.assertIn("AmbientCapabilities=CAP_NET_BIND_SERVICE", Path(self.prefix, "etc/systemd/system/ledger.service").read_text())
 
+    def test_proxy_only(self):
+        self.install("--proxy-ip", "192.168.1.10", "--proxy-only")
+        conf = Path(self.prefix, "etc/ledger/ledger.env").read_text()
+        for line in ("LEDGER_PROXY_IP=192.168.1.10", "LEDGER_PROXY_ONLY=1", "LEDGER_PROXY_SECRET="):
+            self.assertIn(line, conf)
+
     def test_bad_options(self):
-        for args in (["--channel", "nightly"], ["--domain", "bad domain"], ["--version", "latest"], ["--whatever"], ["--port", "70000"], ["--port", "http"], ["--bind", "any where"], ["--no-caddy"]):
+        for args in (["--channel", "nightly"], ["--domain", "bad domain"], ["--version", "latest"], ["--whatever"], ["--port", "70000"], ["--port", "http"], ["--bind", "any where"], ["--no-caddy"], ["--proxy-only"]):
             r = subprocess.run(["bash", str(ROOT / "install.sh"), *args], capture_output=True, text=True,
                                env={**os.environ, "LEDGER_PREFIX": self.prefix, "LEDGER_INSTALL_TEST": "1"})
             self.assertNotEqual(r.returncode, 0, args)

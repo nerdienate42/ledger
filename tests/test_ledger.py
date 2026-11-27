@@ -2140,3 +2140,68 @@ class Logs(unittest.TestCase):
             self.assertNotIn("/api/health", log)  # only when slow or failing
             self.assertRegex(log, r"POST /api/register 200 \d+ms [\d.]+KB 127\.0\.0\.1")
             self.assertNotIn("lou-password", log)
+
+
+class ProxyOnly(unittest.TestCase):
+    """LEDGER_PROXY_ONLY and LEDGER_PROXY_SECRET. This machine's network address stands in for a stranger, or the proxy."""
+
+    def setUp(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("192.0.2.1", 9))  # no packets are sent; this finds the machine's own network address
+            self.me = s.getsockname()[0]
+        if self.me.startswith("127."):
+            self.skipTest("needs a network address")
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def serve(self, **env):
+        p, port = start(self.tmp.name + f"/{len(env)}{id(env)}.db", **{"LEDGER_BIND": "0.0.0.0", **env})
+        self.addCleanup(p.wait)
+        self.addCleanup(p.terminate)
+        return port
+
+    def get(self, host, port, path="/api/state", **headers):
+        c = http.client.HTTPConnection(host, port, timeout=10)
+        c.request("GET", path, headers={"X-Ledger": "1", "Host": "localhost", **headers})
+        r = c.getresponse()
+        body = r.read().decode()
+        c.close()
+        return r.status, body
+
+    def test_strangers_are_sent_to_the_web_address(self):
+        port = self.serve(LEDGER_PROXY_ONLY="1", LEDGER_PROXY_IP="192.0.2.50", LEDGER_DOMAIN="budget.example.com")
+        st, body = self.get(self.me, port, "/")
+        self.assertEqual(st, 403)
+        self.assertIn("Open Ledger at its web address", body)
+        self.assertIn('href="https://budget.example.com/"', body)
+        self.assertEqual(self.get(self.me, port, "/api/health")[0], 403)
+        self.assertEqual(self.get("127.0.0.1", port, "/api/health")[0], 200)  # health checks run on the server itself
+
+    def test_the_proxy_gets_through(self):
+        port = self.serve(LEDGER_PROXY_ONLY="1", LEDGER_PROXY_IP=self.me)
+        st, body = self.get(self.me, port, **{"X-Forwarded-Proto": "https"})
+        self.assertEqual((st, json.loads(body)["https"]), (200, True))
+
+    def test_shared_secret(self):
+        secret = "s3cret-for-the-proxy-1234"
+        port = self.serve(LEDGER_PROXY_ONLY="1", LEDGER_PROXY_IP=self.me, LEDGER_PROXY_SECRET=secret)
+        self.assertEqual(self.get(self.me, port)[0], 403)
+        self.assertEqual(self.get(self.me, port, **{"X-Ledger-Proxy": secret[:-1] + "x"})[0], 403)
+        st, body = self.get(self.me, port, **{"X-Ledger-Proxy": secret, "X-Forwarded-Proto": "https"})
+        self.assertEqual((st, json.loads(body)["https"]), (200, True))
+        # without proxy-only, a wrong secret is served, but its forwarded headers aren't believed
+        port = self.serve(LEDGER_PROXY_IP=self.me, LEDGER_PROXY_SECRET=secret)
+        st, body = self.get(self.me, port, **{"X-Ledger-Proxy": "wrong-wrong-wrong-wrong", "X-Forwarded-Proto": "https"})
+        self.assertEqual((st, json.loads(body)["https"]), (200, False))
+
+    def test_settings_that_would_lock_everyone_out_stop_it_starting(self):
+        for env, words in (({"LEDGER_PROXY_ONLY": "1", "LEDGER_BIND": "0.0.0.0"}, "needs LEDGER_PROXY_IP"),
+                           ({"LEDGER_PROXY_IP": "proxy.lan"}, "should be the proxy's IP address"),
+                           ({"LEDGER_PROXY_SECRET": "short"}, "at least 16 characters")):
+            r = subprocess.run([sys.executable, str(ROOT / "server.py")], capture_output=True, text=True, timeout=30,
+                               env={**os.environ, "LEDGER_ENV": "dev", "LEDGER_PORT": "1", "LEDGER_DB": self.tmp.name + "/x.db", "LEDGER_PROXY_IP": "", **env})
+            self.assertNotEqual(r.returncode, 0, env)
+            self.assertIn(words, r.stderr)
+        # a proxy on this machine needs no address
+        port = self.serve(LEDGER_PROXY_ONLY="1", LEDGER_BIND="127.0.0.1")
+        self.assertEqual(self.get("127.0.0.1", port)[0], 200)

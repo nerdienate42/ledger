@@ -2,7 +2,10 @@
 
 Newest first. Every build is a git tag; "released" means it went to production.
 
-## v0.4.0 (build 31, in development)
+## v0.4.0 (build 32, in development)
+- Proxy only (optional, off by default): with LEDGER_PROXY_ONLY=1, Ledger only answers its reverse proxy and its own machine; anyone opening its IP address directly is pointed to the web address. LEDGER_PROXY_SECRET adds a shared secret the proxy sends in a header. Settings that would lock everyone out stop Ledger from starting. install.sh --proxy-only sets it up.
+
+## v0.4.0 (build 31)
 - No proxy is bundled or needed: Ledger serves HTTP itself, and works with a reverse proxy for HTTPS (Caddy, nginx, Cloudflare...) on the same machine or another. This server's own Caddy is retired: development listens on port 8082 itself, and production moves to port 80 with this release. Ledger's own certificate authority is no longer used, and "Require HTTPS" is only offered once Ledger is reached through an HTTPS proxy.
 - Logs in the system journal: a line per request (never searches, bodies or cookies), what every thread is doing when a request is slow, and timings for scans, notifications and backups. LEDGER_LOG and LEDGER_SLOW adjust them.
 - ledger-deploy no longer manages Caddy, and checks production on the port in its settings.

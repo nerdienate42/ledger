@@ -18,6 +18,7 @@ CHANNEL=main
 VERSION_WANTED=""
 DOMAIN=""
 PROXY_IP=""
+PROXY_ONLY=0
 PORT=8080
 BIND=0.0.0.0
 AUTO=0
@@ -38,6 +39,8 @@ a router): see docs/reverse-proxy.md.
   --domain NAME     The name people use to reach Ledger through your proxy, such as budget.example.com.
                     Comma separate several. This machine's own name always works.
   --proxy-ip IP     Your proxy's address, if it's on another machine; Ledger trusts what it forwards.
+  --proxy-only      Only answer the proxy at --proxy-ip: visits straight to this server's address are sent
+                    to the web address instead.
   --channel NAME    main (default) or beta, for testing new versions before everyone else.
   --version TAG     Install a particular release, such as v0.4.0.
   --auto-update     Install new releases by itself, once a day. Otherwise the administrator is told about
@@ -50,6 +53,7 @@ while [ $# -gt 0 ]; do
 	case $1 in
 		--domain) DOMAIN=${2:?}; shift ;;
 		--proxy-ip) PROXY_IP=${2:?}; shift ;;
+		--proxy-only) PROXY_ONLY=1 ;;
 		--port) PORT=${2:?}; shift ;;
 		--bind) BIND=${2:?}; shift ;;
 		--channel) CHANNEL=${2:?}; shift ;;
@@ -71,6 +75,7 @@ fail() { printf 'Error: %s\n' "$*" >&2; exit 1; }
 if ! [[ "$PORT" =~ ^[0-9]+$ ]] || [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then fail "--port should be a number from 1 to 65535"; fi
 [[ "$BIND" =~ ^[0-9A-Fa-f:.]+$ ]] || fail "--bind should be an address like 127.0.0.1"
 [[ -z "$PROXY_IP" || "$PROXY_IP" =~ ^[0-9A-Fa-f:.]+$ ]] || fail "--proxy-ip should be an address like 192.168.1.10"
+[ "$PROXY_ONLY" = 0 ] || [ -n "$PROXY_IP" ] || fail "--proxy-only needs --proxy-ip, your proxy's address"
 [[ -z "$VERSION_WANTED" || "$VERSION_WANTED" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-beta\.[0-9]+)?$ ]] || fail "--version should look like v0.4.0"
 if [ "$SKIP" != 1 ]; then
 	[ "$(id -u)" = 0 ] || fail "Run this as root, with sudo."
@@ -125,6 +130,10 @@ LEDGER_HTTPS_PORT=443
 LEDGER_DOMAIN=$names
 # A proxy on another machine that sends traffic here
 LEDGER_PROXY_IP=$PROXY_IP
+# 1: only answer that proxy (and this machine)
+LEDGER_PROXY_ONLY=$PROXY_ONLY
+# Optional: a secret the proxy also sends in an X-Ledger-Proxy header (at least 16 characters)
+LEDGER_PROXY_SECRET=
 # Updates: main or beta (also changeable in Settings > Admin); 1 to install new releases by itself
 LEDGER_CHANNEL=$CHANNEL
 LEDGER_AUTO_UPDATE=$AUTO
