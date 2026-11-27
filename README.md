@@ -45,6 +45,9 @@ Screenshots of online orders work too: an order's page on a website or in an app
 ## Sessions and alerts
 A sign-in lasts 30 days at most, and ends sooner if the device isn't used for 14 days. A long-lived cookie with a random id marks each browser, so the first sign-in from a new one can trigger a security alert; only its hash is stored.
 
+## App lock
+Optional per device, in Settings > General: ask for Face ID, Touch ID or the password every time Ledger opens, or after 1, 5 or 15 minutes away. The server enforces it: a locked device gets no budget data, however the page is reloaded, until it unlocks with one of the account's passkeys or the password. When Ledger is put away with "every time" on, the page is covered at once, so the phone's app switcher doesn't show it. The last-active times are kept in memory, so after a restart every device with app lock starts locked.
+
 ## Two-factor sign-in
 Optional per person (Settings > General), or required for everyone (Settings > Admin). The secret and backup codes are sealed with the account's data key. A recovery code also turns it off; the administrator can turn it off for someone, but still can't sign in as them. After 10 failed sign-ins in a day, an account makes each further try wait, doubling from a minute up to an hour, wherever it comes from. The QR code is drawn by qrcode-generator 1.4.4 (MIT).
 

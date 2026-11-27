@@ -2,7 +2,10 @@
 
 Newest first. Every build is a git tag; "released" means it went to production.
 
-## v0.4.0 (build 36, in development)
+## v0.4.0 (build 37, in development)
+- App lock (optional, per device): Face ID, Touch ID or the password every time Ledger opens, or after 1, 5 or 15 minutes away. Enforced by the server, which gives a locked device nothing until it unlocks. Settings > General.
+
+## v0.4.0 (build 36)
 - Income now shows what's left over: the Overview's Income card says how much was saved this month (or how much more was spent than came in), and Stats can chart Saved (income − spending) by month, with months below zero in red.
 - Optional: the spending budget can be this month's income instead of a fixed amount (Budget page). It grows as income is recorded; the fixed amount is kept for switching back. Off by default.
 

@@ -67,7 +67,7 @@ def check_proxy_settings():
         sys.exit("LEDGER_PROXY_ONLY needs LEDGER_PROXY_IP, the proxy's address. For a proxy on this machine, set LEDGER_BIND=127.0.0.1 instead.")
 UPDATES = Path(os.environ.get("LEDGER_UPDATES") or Path(DB).resolve().parent / "update.json")  # written by the `ledger` command
 HOSTS |= {h for h in re.split(r"[ ,]+", os.environ.get("LEDGER_DOMAIN", "").lower()) if h}
-VERSION, BUILD = "0.4.0", 36  # VERSION: the release being worked towards; BUILD: up by one for every build handed over
+VERSION, BUILD = "0.4.0", 37  # VERSION: the release being worked towards; BUILD: up by one for every build handed over
 SESSION_DAYS = 30  # at most, however often it's used
 IDLE_DAYS = 14  # a device unused this long signs in again
 TRUST_DAYS = 30  # "don't ask for a code on this device"
@@ -237,8 +237,13 @@ def m11(c):
                  key BLOB NOT NULL, count INTEGER NOT NULL, wrapped BLOB, name TEXT NOT NULL, created INTEGER NOT NULL, used INTEGER)""")
 
 
+def m12(c):
+    # App lock, chosen per device: lock after this many seconds away (0: whenever Ledger is closed or put away).
+    c.execute("ALTER TABLE devices ADD COLUMN lock_after INTEGER")
+
+
 # Append new migrations; never edit one that has been deployed.
-MIGRATIONS = [m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11]
+MIGRATIONS = [m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12]
 
 
 def init_db():
@@ -531,6 +536,7 @@ def limit_keys(ip, name):
 def start_session(h, c, uid, dek):
     token = secrets.token_urlsafe(32)
     now = int(time.time())
+    unlock_session(sha("id:" + token))
     c.execute("INSERT INTO sessions(hash,user_id,wrapped,expires,https,used) VALUES(?,?,?,?,?,?)",
               (sha("id:" + token), uid, seal(sha("key:" + token), dek, "session:" + uid), now + SESSION_DAYS * 86400, int(h.https()), now))
     return token
@@ -1035,8 +1041,86 @@ def session_user(h, c):
     if (r["used"] or 0) < time.time() - 3600:  # at most hourly, to keep writes rare
         c.execute("UPDATE sessions SET used=? WHERE hash=?", (int(time.time()), sha("id:" + token)))
     dek = unseal(sha("key:" + token), r["wrapped"], "session:" + r["id"])
+    device = h.device_id()
+    d = device and c.execute("SELECT lock_after FROM devices WHERE user_id=? AND hash=?", (r["id"], sha("device:" + device))).fetchone()
     return {"id": r["id"], "username": r["username"], "name": r["name"], "is_admin": bool(r["is_admin"]), "encrypted": bool(r["encrypted"]), "totp_on": bool(r["totp_on"]), "dek": dek,
-            "settings": open_json(dek, r["settings"], "settings:" + r["id"])}
+            "settings": open_json(dek, r["settings"], "settings:" + r["id"]), "session": sha("id:" + token), "lock_after": d["lock_after"] if d else None}
+
+
+# ---------- app lock ----------
+# When each session last did something, and which were locked on purpose. In memory: after a restart, every session
+# with app lock on starts locked, which is the safe way round.
+SEEN, LOCKED, LOCK_GUARD = {}, set(), threading.Lock()
+LOCK_CHOICES = (0, 60, 300, 900)
+IDLE_LOCK = 900  # with "every time", also after this long untouched, in case closing the app didn't reach the server
+
+
+def unlock_session(key):
+    with LOCK_GUARD:
+        LOCKED.discard(key)
+        SEEN[key] = time.time()
+
+
+def is_locked(u):
+    if u["lock_after"] is None:
+        return False
+    with LOCK_GUARD:
+        seen = SEEN.get(u["session"])
+        return u["session"] in LOCKED or seen is None or time.time() - seen > (u["lock_after"] or IDLE_LOCK)
+
+
+def route_lock(h, c, u, method, path, b):
+    if (method, path) == ("POST", "/api/lock"):  # the app was put away
+        if u["lock_after"] is not None:
+            with LOCK_GUARD:
+                LOCKED.add(u["session"])
+        return {"ok": True}
+    if (method, path) == ("PUT", "/api/lock"):
+        after = b.get("after")
+        if after is not None and (type(after) is not int or after not in LOCK_CHOICES):
+            raise Bad("Invalid request.")
+        device = h.device_id()
+        with writing(c):
+            if not device or not c.execute("UPDATE devices SET lock_after=? WHERE user_id=? AND hash=?", (after, u["id"], sha("device:" + device))).rowcount:
+                raise Bad("Sign out and in again on this device first.")
+        unlock_session(u["session"])
+        return {"ok": True}
+    if (method, path) == ("POST", "/api/unlock"):
+        try:
+            recheck(h, c, u, secret(b, "password"))
+        except Bad as e:
+            raise Bad("That password is wrong.", 403) if e.code == 403 else e
+        unlock_session(u["session"])
+        return {"ok": True}
+    if (method, path) == ("POST", "/api/unlock/start"):
+        site, origin = passkey_site(h)
+        ids = [passkeys.b64u(r[0]) for r in c.execute("SELECT id FROM passkeys WHERE user_id=?", (u["id"],))]
+        if not ids:
+            raise Bad("This account has no passkeys. Unlock with your password.")
+        return {"options": {"challenge": new_challenge({"kind": "unlock", "uid": u["id"], "site": site, "origin": origin}), "rpId": site,
+                            "userVerification": "required", "timeout": 120000, "allowCredentials": [{"type": "public-key", "id": x} for x in ids]}}
+    if (method, path) == ("POST", "/api/unlock/passkey"):
+        keys = limit_keys(h.ip(), "unlock:" + u["id"])
+        LIMIT.attempt(*keys)
+        if not all(isinstance(b.get(k), str) for k in ("id", "authenticator", "client", "signature")):
+            raise Bad("Invalid request.")
+        client = passkeys.unb64u(b["client"])
+        challenge, x = take_challenge(client, "unlock", uid=u["id"])
+        r = c.execute("SELECT * FROM passkeys WHERE id=? AND user_id=?", (passkeys.unb64u(b["id"]), u["id"])).fetchone()
+        if not r:
+            raise Bad("That passkey isn't one of yours on this Ledger.", 403)
+        try:
+            count = passkeys.check_used(r["key"], passkeys.unb64u(b["authenticator"]), client, passkeys.unb64u(b["signature"]), challenge, x["origin"], x["site"])
+        except passkeys.Invalid:
+            raise Bad("That passkey couldn't be checked. Try again.", 403)
+        if count and r["count"] and count <= r["count"]:
+            raise Bad("That passkey looks like a copy, so it can't be used. Unlock with your password.", 403)
+        with writing(c):
+            c.execute("UPDATE passkeys SET count=?,used=? WHERE id=?", (count, int(time.time()), r["id"]))
+        LIMIT.clear(*keys)
+        unlock_session(u["session"])
+        return {"ok": True}
+    raise Bad("Not found.", 404)
 
 
 # ---------- budget data ----------
@@ -2166,6 +2250,17 @@ def route(h, c, method, path, q, b):
             raise Bad("Invalid request.")
 
     u = session_user(h, c)
+    locked = bool(u) and is_locked(u)
+    if locked and key == ("GET", "/api/state"):  # only enough to show the lock screen
+        return {"env": ENV, "version": f"{version()} (build {BUILD})" if (ROOT / "VERSION").exists() else f"v{VERSION} (build {BUILD})",
+                "first_run": False, "https": h.https(), "https_required": https_required(c),
+                "user": {"locked": True, "name": u["name"], "username": u["username"], "lock_after": u["lock_after"],
+                         "passkeys": c.execute("SELECT count(*) FROM passkeys WHERE user_id=?", (u["id"],)).fetchone()[0]}}
+    if locked and path not in ("/api/unlock", "/api/unlock/start", "/api/unlock/passkey", "/api/logout", "/api/lock"):
+        raise Bad("Ledger is locked. Unlock it to carry on.", 423)
+    if u and not locked:
+        with LOCK_GUARD:
+            SEEN[u["session"]] = time.time()
     if key == ("GET", "/api/state"):
         return {"env": ENV, "version": f"{version()} (build {BUILD})" if (ROOT / "VERSION").exists() else f"v{VERSION} (build {BUILD})",
                 "first_run": not c.execute("SELECT 1 FROM users").fetchone(),
@@ -2175,12 +2270,18 @@ def route(h, c, method, path, q, b):
                 "shared": shared_budgets(c, u) if u else [],
                 "scanning": bool(u and scan_config(c)),
                 "require_2fa": require_2fa(c),
-                "user": u and {**{k: u[k] for k in ("id", "username", "name", "is_admin", "encrypted", "totp_on", "settings")},
+                "user": u and {**{k: u[k] for k in ("id", "username", "name", "is_admin", "encrypted", "totp_on", "settings", "lock_after")},
+                               "passkeys": c.execute("SELECT count(*) FROM passkeys WHERE user_id=?", (u["id"],)).fetchone()[0],
                                "must_2fa": require_2fa(c) and not u["totp_on"]}}
     if not u:
         raise Bad("Please sign in.", 401)
     if require_2fa(c) and not u["totp_on"] and path not in ("/api/logout", "/api/2fa/start", "/api/2fa/confirm"):
         raise Bad("Set up two-factor sign-in first.", 428)
+    if path == "/api/lock" or path.startswith("/api/unlock"):
+        try:
+            return route_lock(h, c, u, method, path, b)
+        except passkeys.Invalid:
+            raise Bad("Invalid request.")
     if path.startswith("/api/2fa/"):
         return route_2fa(h, c, u, method, path, b)
     if path == "/api/passkeys" or path.startswith("/api/passkeys/"):
