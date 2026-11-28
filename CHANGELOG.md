@@ -2,7 +2,9 @@
 
 Newest first. Every build is a git tag; "released" means it went to production.
 
-## v0.4.0-beta.2 (build 39, not yet released)
+## v0.4.0-beta.2 (build 39), released 2026-11-28
+No database change.
+
 - Temporary categories, for a trip or anything one-off: tick Temporary when adding or editing a category, and choose its last month. After that month it disappears from new months and from the lists to choose from, and stays in the months it was used, in Stats too. Its sub-categories end with it. Recently ended ones are listed on the Budget page, to extend if a trip runs long.
 
 ## v0.4.0-beta.1 (build 38), released 2026-11-28
