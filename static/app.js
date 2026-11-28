@@ -320,7 +320,8 @@ function authView(mode, invite) {
     login: ['Sign in', '', F.user + F.pass() + F.go('Sign in') + (PK.ok() ? `<button type="button" class="ghost" id="pksignin">Sign in with ${PK.how()}</button>` : '') + '<button type="button" class="link" data-m="recover">Forgot your password?</button>'],
     register: [S.first_run ? 'Welcome to Ledger' : 'Create your account',
       S.first_run ? 'Create the first account. It will be the administrator and can invite others.' : "You've been invited. Your budget is private to you.",
-      F.name + F.user.replace('Username', 'Username, for signing in') + F.pass(1) + F.again + '<p class="sub">At least 10 characters. A few unrelated words works well.</p>' + enc + tls + F.go('Create account') + (S.first_run ? '' : '<button type="button" class="link" data-m="login">Sign in instead</button>')],
+      (S.first_run ? '<label>Setup code<input name="setup" autocomplete="off" autocapitalize="characters" spellcheck="false" required><span class="sub hint">Shown when Ledger was installed. On the server, run: sudo ledger setup-code</span></label>' : '')
+      + F.name + F.user.replace('Username', 'Username, for signing in') + F.pass(1) + F.again + '<p class="sub">At least 10 characters. A few unrelated words works well.</p>' + enc + tls + F.go('Create account') + (S.first_run ? '' : '<button type="button" class="link" data-m="login">Sign in instead</button>')],
     recover: ['Reset your password', 'Enter the recovery code you saved. No code? If your account isn\'t encrypted, the administrator can reset your password.',
       F.user + '<label>Recovery code<input name="recovery" autocomplete="off" autocapitalize="characters" spellcheck="false" required></label>' + F.pass(1) + F.again + F.go('Reset password') + '<button type="button" class="link" data-m="login">Back to sign in</button>']
   }[mode];

@@ -10,7 +10,7 @@ As root, or with sudo:
 curl -fsSL https://raw.githubusercontent.com/nerdienate42/ledger/main/install.sh | sudo bash
 ```
 
-Then open the address it prints and **create the first account straight away**: the first account becomes the administrator.
+Then open the address it prints and create the first account, which becomes the administrator. It asks for the **setup code** the installer prints, so nobody else can claim a new server; `sudo ledger setup-code` shows it again.
 
 The script:
 
@@ -77,6 +77,7 @@ The app itself never runs git or changes its own files. A request from Settings 
 
 - `sudo ledger restore` lists backups; `sudo ledger restore FILE` replaces all data with one, after saving the current data.
 - `sudo ledger reset-password USERNAME` gives a temporary password, for accounts with encryption off.
+- `sudo ledger setup-code` shows the code that creating the first account needs.
 - Backups are on the same disk as the data. Copy /var/lib/ledger/backups somewhere else too, or set `LEDGER_BACKUP_DIR` in /etc/ledger/ledger.env to a mounted network share.
 
 ## Settings

@@ -2,6 +2,13 @@
 
 Newest first. Every build is a git tag; "released" means it went to production.
 
+## Build 40 (development)
+No database change.
+
+- A new server's first account needs a setup code, so a stranger who finds the server before you can't make themselves administrator. The installer prints it; it's also in the log, or run `sudo ledger setup-code`. Servers that already have accounts aren't affected.
+- The source download (Settings > About) now includes every file Ledger needs, including passkeys.py, which v0.4.0-beta.1 and beta.2 left out.
+- install.sh makes /etc/ledger/ledger.env readable only by root, since it can hold the proxy's shared secret.
+
 ## v0.4.0-beta.2 (build 39), released 2026-11-28
 No database change.
 

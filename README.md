@@ -9,7 +9,7 @@ On a Debian 12+ or Ubuntu 22.04+ server:
 curl -fsSL https://raw.githubusercontent.com/nerdienate42/ledger/main/install.sh | sudo bash
 ```
 
-Then open the address it prints (port 8080) and create the first account, which becomes the administrator. Updates come from Settings > Admin or `sudo ledger update`, following main or beta releases. Ledger doesn't install a proxy; for HTTPS, put your own in front, such as Caddy ([docs/reverse-proxy.md](docs/reverse-proxy.md)). Options are in [docs/install.md](docs/install.md).
+Then open the address it prints (port 8080) and create the first account, which becomes the administrator (it asks for the setup code the installer prints). Updates come from Settings > Admin or `sudo ledger update`, following main or beta releases. Ledger doesn't install a proxy; for HTTPS, put your own in front, such as Caddy ([docs/reverse-proxy.md](docs/reverse-proxy.md)). Options are in [docs/install.md](docs/install.md).
 
 ## This server
 The development server runs two instances side by side, set up by hand rather than with install.sh. Each serves plain HTTP itself; HTTPS for production comes from the owner's reverse proxy on another machine, which points at port 80.

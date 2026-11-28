@@ -9,6 +9,7 @@
   ledger channel [main|beta]     show or change which releases to follow
   ledger restore [FILE]          list backups, or replace all data with one
   ledger reset-password USER     a temporary password, for accounts with encryption off
+  ledger setup-code              the code that creating the first account needs
 
 Releases are git tags: vX.Y.Z on the main channel, and also vX.Y.Z-beta.N on the beta channel.
 """
@@ -309,7 +310,7 @@ def as_app(*args):
 
 def main(argv):
     cmd, rest = (argv[0] if argv else "status"), argv[1:]
-    if (cmd in ("update", "restore", "reset-password", "requested", "check", "switch") or cmd == "channel" and rest) and os.geteuid() != 0 and C["LEDGER_SYSTEMCTL"] == "systemctl":
+    if (cmd in ("update", "restore", "reset-password", "setup-code", "requested", "check", "switch") or cmd == "channel" and rest) and os.geteuid() != 0 and C["LEDGER_SYSTEMCTL"] == "systemctl":
         sys.exit("Run this with sudo.")
     if cmd == "status":
         try:
@@ -371,6 +372,8 @@ def main(argv):
             return as_app("restore", rest[0])
         finally:
             systemctl("start", C["LEDGER_SERVICE"])
+    if cmd == "setup-code":
+        return as_app("setup-code")
     if cmd == "reset-password" and rest:
         return as_app("reset-password", rest[0])
     say(__doc__.strip())

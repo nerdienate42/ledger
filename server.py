@@ -67,7 +67,7 @@ def check_proxy_settings():
         sys.exit("LEDGER_PROXY_ONLY needs LEDGER_PROXY_IP, the proxy's address. For a proxy on this machine, set LEDGER_BIND=127.0.0.1 instead.")
 UPDATES = Path(os.environ.get("LEDGER_UPDATES") or Path(DB).resolve().parent / "update.json")  # written by the `ledger` command
 HOSTS |= {h for h in re.split(r"[ ,]+", os.environ.get("LEDGER_DOMAIN", "").lower()) if h}
-VERSION, BUILD = "0.4.0", 39  # VERSION: the release being worked towards; BUILD: up by one for every build handed over
+VERSION, BUILD = "0.4.0", 40  # VERSION: the release being worked towards; BUILD: up by one for every build handed over
 SESSION_DAYS = 30  # at most, however often it's used
 IDLE_DAYS = 14  # a device unused this long signs in again
 TRUST_DAYS = 30  # "don't ask for a code on this device"
@@ -604,9 +604,27 @@ def unwrap(secret_, salt, blob, uid, kind):
         return None
 
 
+SETUP_LETTERS = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
+
+
+def setup_code(c):
+    """While there are no accounts, the code that creating the first one needs: whoever installed Ledger sees it
+    in the log, or with `ledger setup-code`. Without it, the first stranger to find a new server would own it."""
+    if c.execute("SELECT 1 FROM users").fetchone():
+        return None
+    with writing(c):
+        r = c.execute("SELECT value FROM config WHERE key='setup_code'").fetchone()
+        if r:
+            return r["value"]
+        code = "-".join("".join(secrets.choice(SETUP_LETTERS) for _ in range(4)) for _ in range(3))
+        c.execute("INSERT INTO config VALUES('setup_code',?)", (code,))
+        return code
+
+
 def register(h, c, b):
     name, display, pw = username(b), text(b.get("name"), 40, True), new_password(b)
     invite = b.get("invite") if isinstance(b.get("invite"), str) else ""
+    given = re.sub(r"[^A-Z0-9]", "", b.get("setup").upper()) if isinstance(b.get("setup"), str) else ""
     encrypt, want_https = b.get("encrypt") is True, b.get("require_https") is True
     if want_https and not h.https():
         raise Bad("Open Ledger over https:// to turn that on.")
@@ -615,6 +633,10 @@ def register(h, c, b):
 
     def check():
         first = not c.execute("SELECT 1 FROM users").fetchone()
+        if first:
+            r = c.execute("SELECT value FROM config WHERE key='setup_code'").fetchone()
+            if not r or not hmac.compare_digest(given.encode(), r["value"].replace("-", "").encode()):
+                raise Bad("That setup code isn't right. It's in the server's log, or run: sudo ledger setup-code", 403)
         if not first and not c.execute("SELECT 1 FROM invites WHERE hash=? AND expires>?",
                                        (sha(invite), int(time.time()))).fetchone():
             raise Bad("That invitation is invalid or has expired.", 403)
@@ -633,6 +655,7 @@ def register(h, c, b):
                    None if encrypt else dek, display))
         if first:
             set_https(c, want_https)
+            c.execute("DELETE FROM config WHERE key='setup_code'")
         check_device(h, c, uid, dek, first=True)
         c.execute("INSERT INTO budgets(id,shared) VALUES(?,0)", (uid,))
         c.execute("DELETE FROM invites WHERE hash=?", (sha(invite),))
@@ -1281,7 +1304,9 @@ def source_archive():
     """This exact version's source, which the AGPL entitles users to."""
     out = io.BytesIO()
     with tarfile.open(fileobj=out, mode="w:gz") as t:
-        for f in ("server.py", "receipts.py", "push.py", "twofactor.py", "static", "ops", "tests", "docs", "README.md", "CHANGELOG.md", "LICENSE"):
+        for f in sorted(p.name for p in ROOT.glob("*.py")) + ["install.sh", "static", "ops", "tests", "docs", "README.md", "CHANGELOG.md", "LICENSE"]:
+            if not (ROOT / f).exists():
+                continue
             t.add(ROOT / f, "ledger/" + f, filter=lambda i: i if i.isdir() or i.isfile() else None)
     return out.getvalue()
 
@@ -2799,6 +2824,12 @@ if __name__ == "__main__":
             except Bad as e:
                 sys.exit(str(e))
         sys.exit()
+    if sys.argv[1:2] == ["setup-code"]:
+        init_db()
+        with closing(connect()) as c:
+            code = setup_code(c)
+        print(f"Setup code for the first account: {code}" if code else "There are accounts already; new people join by invitation.")
+        sys.exit()
     if sys.argv[1:2] == ["restore"]:
         if len(sys.argv) < 3:
             for f in backups():
@@ -2814,4 +2845,7 @@ if __name__ == "__main__":
     threading.Thread(target=watchdog, daemon=True, name="watchdog").start()
     print(f"Ledger [{ENV}] {version()} on {BIND}:{PORT}, db {DB}, log {LOG}"
           + (f", proxy {PROXY_IP or 'on this machine'}{' only' if PROXY_ONLY else ''}{' with secret' if PROXY_SECRET else ''}" if PROXY_IP or PROXY_ONLY else ""), flush=True)
+    with closing(connect()) as c:
+        if code := setup_code(c):
+            print(f"No accounts yet. Setup code for the first account: {code}", flush=True)
     ThreadingHTTPServer((BIND, PORT), Handler).serve_forever()

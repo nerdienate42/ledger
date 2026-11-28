@@ -107,6 +107,7 @@ class Install(unittest.TestCase):
         self.assertIn("Installed v0.4.2.", out)  # newest on main
         p = Path(self.prefix)
         conf = (p / "etc/ledger/ledger.env").read_text()
+        self.assertEqual((p / "etc/ledger/ledger.env").stat().st_mode & 0o777, 0o600)  # it can hold the proxy's secret
         for line in ("LEDGER_DOMAIN=budget.example.com,", "LEDGER_PROXY_IP=192.168.1.10", "LEDGER_CHANNEL=main", "LEDGER_AUTO_UPDATE=0", "LEDGER_BIND=0.0.0.0", "LEDGER_PORT=8080"):
             self.assertIn(line, conf)
         self.assertIn(socket.gethostname(), conf)  # this machine's own name works too
@@ -130,7 +131,11 @@ class Install(unittest.TestCase):
         sys.path.insert(0, str(ROOT / "tests"))
         from test_ledger import Client
         admin = Client(self.port)
-        self.assertEqual(admin("POST", "register", {"username": "owner", "name": "Owner", "password": "owner-password-1"})[0], 200)
+        code, out = self.ledger("setup-code")
+        self.assertEqual(code, 0)
+        setup = out.strip().rpartition(" ")[2]
+        self.assertEqual(admin("POST", "register", {"username": "owner", "name": "Owner", "password": "owner-password-1", "setup": "nope"})[0], 403)
+        self.assertEqual(admin("POST", "register", {"username": "owner", "name": "Owner", "password": "owner-password-1", "setup": setup})[0], 200)
         self.assertEqual(admin("PUT", "settings", {"budget_cents": 12345})[0], 200)
 
         # the daily check, and what the administrator sees

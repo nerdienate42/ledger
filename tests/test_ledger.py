@@ -24,12 +24,23 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+DBS = {}  # port -> database, so a first account can be given its setup code
+
+
+def setup_code(port):
+    c = sqlite3.connect(f"file:{DBS[port]}?mode=ro", uri=True)
+    try:
+        r = c.execute("SELECT value FROM config WHERE key='setup_code'").fetchone()
+        return r[0] if r else ""
+    finally:
+        c.close()
 
 
 def start(db, **env):
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
+    DBS[port] = db
     p = subprocess.Popen([sys.executable, str(ROOT / "server.py")], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          env={**os.environ, "LEDGER_ENV": "dev", "LEDGER_PORT": str(port), "LEDGER_DB": db,
                               "LEDGER_HTTPS_PORT": "443", "LEDGER_DOMAIN": "", "LEDGER_PROXY_IP": "",
@@ -61,6 +72,8 @@ class Client:
         return r, data
 
     def __call__(self, method, path, body=None):
+        if path == "register" and body and not body.get("invite") and "setup" not in body and self.port in DBS:
+            body = {**body, "setup": setup_code(self.port)}  # a first account; tests of the code itself pass their own
         r, data = self.raw(method, "/api/" + path, None if method == "GET" else json.dumps(body or {}))
         cookies = r.headers.get_all("Set-Cookie") or []
         self.set_cookie_all = cookies
@@ -562,6 +575,8 @@ class Connections(Base):
         names = tarfile.open(fileobj=io.BytesIO(data)).getnames()
         self.assertIn("ledger/server.py", names)
         self.assertIn("ledger/LICENSE", names)
+        for f in ROOT.glob("*.py"):  # all of them, so it runs on its own
+            self.assertIn("ledger/" + f.name, names)
         self.assertFalse([n for n in names if ".db" in n or ".git" in n])
 
     def test_requiring_https(self):
@@ -2128,6 +2143,7 @@ class Logs(unittest.TestCase):
                 s.bind(("127.0.0.1", 0))
                 port = s.getsockname()[1]
             out = open(d + "/log", "w")
+            DBS[port] = d + "/t.db"
             p = subprocess.Popen([sys.executable, str(ROOT / "server.py")], stdout=out, stderr=subprocess.STDOUT,
                                  env={**os.environ, "LEDGER_ENV": "dev", "LEDGER_PORT": str(port), "LEDGER_DB": d + "/t.db", "LEDGER_BACKUP_DAYS": "0", "PYTHONDONTWRITEBYTECODE": "1"})
             try:
@@ -2153,6 +2169,44 @@ class Logs(unittest.TestCase):
             self.assertNotIn("/api/health", log)  # only when slow or failing
             self.assertRegex(log, r"POST /api/register 200 \d+ms [\d.]+KB 127\.0\.0\.1")
             self.assertNotIn("lou-password", log)
+            self.assertRegex(log, r"No accounts yet\. Setup code for the first account: [A-Z2-9]{4}-[A-Z2-9]{4}-[A-Z2-9]{4}")
+
+
+class SetupCode(unittest.TestCase):
+    """The first account needs the code from the server's log, so a stranger can't claim a new server."""
+
+    def test_first_account_needs_the_code(self):
+        with tempfile.TemporaryDirectory() as d:
+            p, port = start(d + "/x.db")
+            try:
+                code, u = setup_code(port), Client(port)
+                self.assertRegex(code, r"^[A-Z2-9]{4}-[A-Z2-9]{4}-[A-Z2-9]{4}$")
+                body = {"username": "pat", "name": "Pat", "password": "pat-password-1"}
+                for wrong in ("", code[:-1], None):  # more would hit the sign-up throttle, which guards the code too
+                    self.assertEqual(u("POST", "register", {**body, "setup": wrong})[0], 403, wrong)
+                self.assertTrue(u("GET", "state")[1]["first_run"])
+                # spaces, dashes and lower case are fine
+                self.assertEqual(u("POST", "register", {**body, "setup": " " + code.lower().replace("-", " ") + " "})[0], 200)
+                self.assertEqual(setup_code(port), "")  # used up
+                self.assertTrue(u("GET", "state")[1]["user"]["is_admin"])
+                # the command line says there are accounts now
+                out = subprocess.run([sys.executable, str(ROOT / "server.py"), "setup-code"], capture_output=True, text=True,
+                                     env={**os.environ, "LEDGER_ENV": "dev", "LEDGER_DB": d + "/x.db", "PYTHONDONTWRITEBYTECODE": "1"}).stdout
+                self.assertIn("There are accounts already", out)
+            finally:
+                p.terminate()
+                p.wait()
+
+    def test_command_line_shows_the_same_code(self):
+        with tempfile.TemporaryDirectory() as d:
+            p, port = start(d + "/x.db")
+            try:
+                out = subprocess.run([sys.executable, str(ROOT / "server.py"), "setup-code"], capture_output=True, text=True,
+                                     env={**os.environ, "LEDGER_ENV": "dev", "LEDGER_DB": d + "/x.db", "PYTHONDONTWRITEBYTECODE": "1"}).stdout
+                self.assertEqual(out.strip(), "Setup code for the first account: " + setup_code(port))
+            finally:
+                p.terminate()
+                p.wait()
 
 
 class ProxyOnly(unittest.TestCase):
