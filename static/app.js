@@ -530,10 +530,11 @@ const assignedNow = () => {
   return live.filter(c => !c.parent).reduce((t, c) => t + Math.max(c.limit_now, live.filter(k => k.parent === c.id).reduce((a, k) => a + k.limit_now, 0)), 0);
 };
 const assigned = () => tree().reduce((t, c) => t + (c.archived ? 0 : c.limit), 0);
-const meter = (spent, limit) => {
-  const p = limit ? spent / limit : 0, cls = p > 1 ? 'over' : p >= .9 && p < 1 ? 'near' : '';
+const meter = (spent, limit, kind = '') => {
+  const p = limit ? spent / limit : 0, cls = kind || (p > 1 ? 'over' : p >= .9 && p < 1 ? 'near' : '');
   return `<div class="meter ${cls}"><i style="width:${Math.min(100, p * 100)}%"></i></div>`;
 };
+const pctOf = (a, b) => { const p = a / b * 100; return `${p > 0 && p < 1 ? '<1' : Math.round(p)}%`; };
 const ofLimit = (s, l) => `<span class="amt">${money(s)}${l ? `<span class="sub"> / ${money(l)}</span>` : ''}</span>`;
 
 function overview() {
@@ -548,10 +549,12 @@ function overview() {
     ? `<span class="sub">${left < 0 ? '⚠ Over budget by' : 'Left to spend'}</span><strong>${money(Math.abs(left))}</strong><div>${meter(spent, budget)}<p class="sub" style="margin-top:8px">${money(spent)} of ${money(budget)}${fromIncome ? ' income' : ''} spent</p></div>`
     : `<span class="sub">Spent this month</span><strong>${money(spent)}</strong><button class="link" data-tab="budget">Set a spending budget</button>`;
   const rows = cats.map(c => {
-    const l = c.limit - c.spent, state = (c.archived ? (c.ended ? `Ended after ${monYear(c.until)}` : 'Removed category') : !c.limit ? 'No budget set' : l < 0 ? `⚠ ${money(-l)} over` : `${money(l)} left`)
+    // No budget of its own: the bar is its share of the month's spending budget instead
+    const share = !c.limit && budget > 0 && !(fromIncome && !income), l = c.limit - c.spent;
+    const state = (c.archived ? (c.ended ? `Ended after ${monYear(c.until)}` : 'Removed category') : !c.limit ? `No budget set${share && c.spent > 0 ? ` · ${pctOf(c.spent, budget)} of your ${fromIncome ? 'income' : 'monthly budget'}` : ''}` : l < 0 ? `⚠ ${money(-l)} over` : `${money(l)} left`)
       + (c.until && !c.archived ? ` · until ${monYear(c.until)}` : '');
-    return `<div class="row"><span class="ico">${esc(c.icon || '•')}</span><span class="grow"><span class="line"><span class="name">${esc(c.name)}</span>${ofLimit(c.spent, c.limit)}</span>${c.limit ? meter(c.spent, c.limit) : ''}<span class="sub">${state}</span></span></div>` +
-      c.kids.map(k => `<div class="row child"><span class="grow"><span class="line"><span class="name">${esc(k.name)}${k.limit_cents && k.spent > k.limit_cents ? ' ⚠' : ''}</span>${ofLimit(k.spent, k.limit_cents)}</span>${k.limit_cents ? meter(k.spent, k.limit_cents) : ''}</span></div>`).join('');
+    return `<button class="row" data-ovcat="${c.id}"><span class="ico">${esc(c.icon || '•')}</span><span class="grow"><span class="line"><span class="name">${esc(c.name)}</span>${ofLimit(c.spent, c.limit)}</span>${c.limit ? meter(c.spent, c.limit) : share ? meter(c.spent, budget, 'share') : ''}<span class="sub">${state}</span></span></button>` +
+      c.kids.map(k => `<button class="row child" data-ovcat="${k.id}"><span class="grow"><span class="line"><span class="name">${esc(k.name)}${k.limit_cents && k.spent > k.limit_cents ? ' ⚠' : ''}</span>${ofLimit(k.spent, k.limit_cents)}</span>${k.limit_cents ? meter(k.spent, k.limit_cents) : ''}</span></button>`).join('');
   }).join('');
   const recent = purchases(data.transactions).slice(0, 7);
   const warn = (backupBad(S.backup) ? '<div class="card pad notice"><span>⚠ Backups aren\'t working.</span><button class="link" data-tab="settings" data-set="admin">See details</button></div>' : '') + (S.updates?.available && !updBusy(S.updates) ? `<div class="card pad notice info"><span>Ledger ${esc(S.updates.latest)} is available.</span><button class="link" data-tab="settings" data-set="admin">Update</button></div>` : '');
@@ -559,6 +562,21 @@ function overview() {
   <div class="cols"><section class="card list"><div class="chead"><h2>Categories</h2><button class="link" data-tab="budget">Edit</button></div>${rows || '<div class="empty"><p>No categories yet.</p><button class="ghost" data-tab="budget">Add categories</button></div>'}</section>
   <div class="stack"><section class="card list"><div class="chead"><h2>Recent</h2>${recent.length ? '<button class="link" data-tab="activity">View all</button>' : ''}</div>${recent.map(t => txRow(t, true)).join('') || '<div class="empty"><p>No transactions this month.</p><button class="ghost" data-act="add">Add one</button></div>'}</section>${upcoming()}</div></div>`;
 }
+function catPurchases(id) {
+  const c = data.categories.find(x => x.id === id);
+  if (!c) return;
+  const ids = [id, ...data.categories.filter(k => k.parent === id).map(k => k.id)];
+  const list = purchases(data.transactions.filter(t => t.kind === 'expense' && ids.includes(t.category_id)));
+  const n = catName(id), total = data.transactions.filter(t => t.kind === 'expense' && ids.includes(t.category_id)).reduce((a, t) => a + t.amount_cents, 0);
+  sheet(`${esc(n.icon)} ${esc(n.name)}`, `<p class="sub">${mName(month, true)} · ${list.length} purchase${list.length === 1 ? '' : 's'} · ${exact(total)}</p>
+    <div class="card list catlist">${list.length ? dayList(list) : '<div class="empty"><p>Nothing spent in this category this month.</p></div>'}</div>`, {});
+  $('#sheet .catlist').onclick = e => {  // the sheet sits outside the page, so its rows need their own handler
+    const b = e.target.closest('[data-tx],[data-receipt]');
+    if (b) b.dataset.tx ? openTx(b.dataset.tx) : openReceipt(b.dataset.receipt);
+  };
+}
+// newest first, each with its date
+const dayList = list => [...list].sort((a, b) => b.date.localeCompare(a.date)).map(t => txRow(t, true)).join('');
 function catName(id) {
   const c = data.categories.find(x => x.id === id), p = c?.parent && data.categories.find(x => x.id === c.parent);
   return {icon: c?.icon || p?.icon || '•', name: c ? (p ? `${p.name} › ${c.name}` : c.name) : ''};
@@ -1506,6 +1524,7 @@ $('#app').addEventListener('click', async e => {
   if (D.tab || D.set) { if (D.set) setTab = D.set; if (D.tab) tab = D.tab; history.replaceState(null, '', '#' + tab); render(); scrollTo(0, 0); opened(); }
   else if (D.shift) { const [y, m] = month.split('-'); month = iso(new Date(y, m - 1 + +D.shift, 1)).slice(0, 7); load(); }
   else if (D.tx) openTx(D.tx);
+  else if (D.ovcat) catPurchases(D.ovcat);
   else if (D.receipt) openReceipt(D.receipt);
   else if (D.account) accountSheet(acct(D.account));
   else if (D.stat) { statView = D.stat; stats = null; render(); loadStats(); }
