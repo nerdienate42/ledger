@@ -2,6 +2,12 @@
 
 Newest first. Every build is a git tag; "released" means it went to production.
 
+## Build 41 (development, towards v0.5.0)
+No database change.
+
+- App lock: the lock screen asks for Face ID or Touch ID straight away when Ledger opens or comes back on screen, so there's nothing to tap. If you cancel, or it doesn't recognise you, the button is still there to try again, along with the password.
+- The button is now "Unlock with Biometrics", and on a phone or iPad it sits at the bottom of the screen, within reach of your thumb.
+
 ## Build 40 (development)
 No database change.
 

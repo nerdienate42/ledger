@@ -118,6 +118,7 @@ dialog[open]{animation:in .16s ease-out}
 .panel .brand{padding:0;justify-content:center;font-size:22px;order:0}.panel .brand img{width:38px;height:38px}
 .panel .card{padding:28px;display:grid;gap:18px}
 .lead{color:var(--sub);margin-top:6px}
+.panel .thumb{order:0}.panel .thumb~*,.panel form:has(~.thumb){order:1}
 .steps{display:flex;gap:6px}.steps i{flex:1;height:4px;border-radius:2px;background:var(--track)}.steps i.on{background:var(--btn)}
 .chips{display:flex;flex-wrap:wrap;gap:8px}
 .chip{display:block;position:relative;cursor:pointer}
@@ -154,6 +155,9 @@ dialog[open]{animation:in .16s ease-out}
  dialog{margin:auto auto 0;width:100%;max-width:100%;border-radius:20px 20px 0 0;padding-bottom:calc(22px + env(safe-area-inset-bottom));border-width:1px 0 0}
  #toast{bottom:calc(92px + env(safe-area-inset-bottom))}
  .panel .card{padding:22px}.center{place-items:start center}
+ /* the lock screen's biometrics button sits where a thumb reaches it */
+ .center.hasthumb{padding-bottom:calc(104px + env(safe-area-inset-bottom))}
+ .panel .thumb{position:fixed;left:16px;right:16px;bottom:calc(24px + env(safe-area-inset-bottom));width:auto;max-width:420px;margin:0 auto;min-height:54px;font-size:17px;z-index:2}
 }
 .title{display:flex;align-items:center;gap:14px;min-width:0}
 .switch{width:auto;max-width:220px;min-height:40px;padding:6px 10px;font-size:15px;background-color:var(--card);text-overflow:ellipsis}

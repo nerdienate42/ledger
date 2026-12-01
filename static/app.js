@@ -198,23 +198,42 @@ function lockView() {
   data = people = trash = stats = null;  // nothing of the budget stays in the page
   if ($('#sheet').open) $('#sheet').close();
   const pk = S.user.passkeys > 0 && PK.ok();
-  panel(`<div><h1>Ledger is locked</h1><p class="lead">${esc(S.user.name)}, ${pk ? `use ${PK.how()} or your password to carry on.` : 'enter your password to carry on.'}</p></div>
-    ${pk ? `<button type="button" class="btn" id="pkunlock">Unlock with ${PK.how()}</button>` : ''}
+  panel(`<div><h1>Ledger is locked</h1><p class="lead">${esc(S.user.name)}, ${pk ? 'use biometrics or your password to carry on.' : 'enter your password to carry on.'}</p></div>
     <form><label>Password<input name="password" type="password" autocomplete="current-password" required maxlength="200"></label><p class="err" role="alert"></p>
-    <button type="submit" class="${pk ? 'ghost' : 'btn'}">Unlock</button><button type="button" class="link" id="lockout">Sign out</button></form>`);
+    <button type="submit" class="${pk ? 'ghost' : 'btn'}">Unlock</button><button type="button" class="link" id="lockout">Sign out</button></form>
+    ${pk ? '<button type="button" class="btn thumb" id="pkunlock">Unlock with Biometrics</button>' : ''}`);
+  if (pk) $('.center').classList.add('hasthumb');
   const f = $('form');
   wire(f, async fd => { await api('POST', 'unlock', {password: fd.get('password')}); boot(); });
   $('#lockout').onclick = signOut;
-  if ($('#pkunlock')) $('#pkunlock').onclick = async () => {
+  if (!pk) return;
+  const btn = $('#pkunlock');
+  let asking = null, pending = null;  // the request in progress, so a tap can replace the automatic one
+  const unlock = async auto => {
+    asking?.abort(); asking = new AbortController();
+    const {signal} = asking;
+    await pending;  // the browser allows one request at a time: let the cancelled one finish
     $('.err', f).textContent = '';
+    let done;
+    pending = new Promise(r => done = r);
     try {
       const {options: o} = await api('POST', 'unlock/start');
-      const cred = await navigator.credentials.get({publicKey: {...o, challenge: PK.buf(o.challenge), allowCredentials: o.allowCredentials.map(x => ({...x, id: PK.buf(x.id)}))}});
+      const cred = await navigator.credentials.get({signal, publicKey: {...o, challenge: PK.buf(o.challenge), allowCredentials: o.allowCredentials.map(x => ({...x, id: PK.buf(x.id)}))}});
       const r = cred.response;
       await api('POST', 'unlock/passkey', {id: cred.id, authenticator: PK.b64(r.authenticatorData), client: PK.b64(r.clientDataJSON), signature: PK.b64(r.signature)});
       boot();
-    } catch (e) { if (!PK.quiet(e)) $('.err', f).textContent = e.message; }
+    } catch (e) { if (!auto && !signal.aborted && !PK.quiet(e)) $('.err', f).textContent = e.message; }
+    finally { done(); }
   };
+  btn.onclick = () => unlock(false);
+  // Ask straight away, once, while the lock screen is showing. Locked as the phone went to the background:
+  // wait until Ledger is back on screen. If the browser wants a tap first, the button is there.
+  const ask = () => { if (document.body.contains(btn)) unlock(true); };
+  if (!document.hidden) ask();
+  else document.addEventListener('visibilitychange', function back() {
+    if (document.hidden) return;
+    document.removeEventListener('visibilitychange', back); ask();
+  });
 }
 document.addEventListener('visibilitychange', () => {
   const after = S?.user?.lock_after;
