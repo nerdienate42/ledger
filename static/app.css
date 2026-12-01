@@ -58,6 +58,7 @@ svg.i{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stro
 :root[data-theme=dark] .meter i{background:#5b90f7}
 .meter.near i,:root[data-theme=dark] .meter.near i{background:var(--warn)}
 .meter.over i,:root[data-theme=dark] .meter.over i{background:var(--over)}
+.meter.share i,:root[data-theme=dark] .meter.share i{background:var(--sub);opacity:.55}
 .row{display:flex;gap:14px;align-items:center;width:100%;text-align:left;padding:13px 20px;min-height:56px;border-top:1px solid var(--line)}
 .list>.row:first-child{border-top:0}
 @media(hover:hover){button.row:not(:disabled):hover{background:var(--hover)}}
@@ -69,6 +70,7 @@ svg.i{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stro
 .name{font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .amt{font-variant-numeric:tabular-nums;white-space:nowrap}
 .row .meter{margin:7px 0 5px;height:6px}
+.catlist{margin-top:4px;max-height:60dvh;overflow:auto}
 .row.child{border-top:0;padding:4px 20px 10px 60px;min-height:44px}
 .row.child .meter{height:4px;margin:4px 0 0}
 .row.child .name{font-weight:400;color:var(--sub)}
