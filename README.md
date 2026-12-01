@@ -34,7 +34,9 @@ Changes move from `development` (the development instance) to `beta` (production
 - Reset dev: `systemctl stop ledger@dev; rm /var/lib/ledger-dev/ledger.db*; systemctl start ledger@dev`
 
 ## Receipt scanning
-Optional. The administrator enters an Ollama address in Settings and picks a vision model to read photos, and optionally another model to choose categories. Photos go from the browser to Ledger to Ollama, and are erased after 60 days; the items stay. Without Ollama, receipts can be entered by hand. Nothing is saved until someone reviews it.
+Optional. The administrator chooses an AI in Settings: an Ollama server on the network (enter its address), or an online service: Google Gemini, OpenAI, or any other that accepts OpenAI's requests (paste an API key). Then they pick a vision model to read photos, and optionally another model to choose categories. Photos go from the browser to Ledger to that AI, and are erased after 60 days; the items stay. Without one, receipts can be entered by hand. Nothing is saved until someone reviews it.
+
+With an online service, receipt photos, their items and category names leave your network, for every account, including encrypted ones; Settings says so before connecting. Gemini's free tier (a key from aistudio.google.com/apikey) is enough for a household, but Google may use free-tier requests to improve its products. The key is kept in Ledger's database and is never sent back to a browser.
 
 Tested with made-up receipts and pumps: qwen3.5:9b to read, ministral-3:8b to choose categories, and qwen3.5:9b as the second opinion worked best. With a second opinion, items are only filled in where both models agree. Ollama must accept connections from this server (OLLAMA_HOST=0.0.0.0).
 

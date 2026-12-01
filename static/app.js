@@ -846,7 +846,7 @@ function pieces(c) {
 }
 function scanSheet(kind = '') {
   if (!S.scanning) {
-    sheet('Set up scanning first', `<p>To read photos, Ledger needs an Ollama server with AI models on your network. ${S.user.is_admin ? "It takes about a minute to connect one." : 'Ask your administrator to set it up in Settings.'}</p><p class="sub">Until then, you can enter a receipt by hand.</p>${S.user.is_admin ? '<button type="button" class="btn" id="goscan">Set up scanning</button>' : ''}<button type="button" class="ghost" id="gohand">Enter by hand</button>`, {});
+    sheet('Set up scanning first', `<p>To read photos, Ledger needs an AI: an Ollama server on your network, or an online service such as Google Gemini or ChatGPT. ${S.user.is_admin ? "It takes about a minute to connect one." : 'Ask your administrator to set it up in Settings.'}</p><p class="sub">Until then, you can enter a receipt by hand.</p>${S.user.is_admin ? '<button type="button" class="btn" id="goscan">Set up scanning</button>' : ''}<button type="button" class="ghost" id="gohand">Enter by hand</button>`, {});
     if ($('#goscan')) $('#goscan').onclick = scanningSheet;
     $('#gohand').onclick = manualReceipt;
     return;
@@ -942,7 +942,7 @@ async function openReceipt(id) {
   const photos = n => Array.from({length: n}, (_, i) => `<img src="/api/receipts/${id}/image/${i}${bid ? '?b=' + bid : ''}" alt="Receipt photo ${i + 1}" loading="lazy">`).join('');
   if (x.status === 'reading') return sheet('Reading receipt', `<div class="prog" data-progress="${id}">${bar(x.progress)}<span class="sub">${progressText(x.progress)}</span></div><p class="sub">You can close this and carry on. Ledger will tell you when it's ready.</p><details><summary>Show photo</summary><div class="photos">${photos(x.images)}</div></details>`, {del, delLabel: 'Discard', undo: `restore/receipts/${id}`});
   if (x.status === 'failed') {
-    sheet("Couldn't read receipt", `<p class="err">${esc(x.error)}</p>${S.user.is_admin && /Ollama server any more/.test(x.error) ? '<button type="button" class="ghost" id="fixmodel">Install or change models</button>' : ''}<button type="button" class="ghost" id="byhand">Enter it by hand</button><div class="photos">${photos(x.images)}</div>`, {
+    sheet("Couldn't read receipt", `<p class="err">${esc(x.error)}</p>${S.user.is_admin && /Ollama server any more|doesn't offer the model|refused the API key/.test(x.error) ? '<button type="button" class="ghost" id="fixmodel">Install or change models</button>' : ''}<button type="button" class="ghost" id="byhand">Enter it by hand</button><div class="photos">${photos(x.images)}</div>`, {
     label: 'Try again', done: 'Reading again', save: async () => { await api('POST', `receipts/${id}/scan`, {}); }, del, delLabel: 'Discard', undo: `restore/receipts/${id}`});
     if ($('#fixmodel')) $('#fixmodel').onclick = scanningSheet;
     $('#byhand').onclick = () => reviewReceipt({...blankReceipt(), status: 'failed', images: x.images, account_id: x.account_id, ...(x.kind === 'pump' ? {kind: 'pump', date: x.taken, items: [{k: -1, name: 'Fuel', amount_cents: 0, category_id: null}]} : {})}, id, b0, photos, del);
@@ -1083,14 +1083,17 @@ async function memorySheet() {
 async function scanningSheet() {
   let v;
   try { v = await api('GET', 'scanning'); } catch (e) { return toast(e.message); }
-  const f = sheet('Receipt scanning', `<p class="sub">Uses AI models on your own Ollama server. Receipt photos and your category names are sent there and nowhere else.</p>
-    <label>Ollama address<span class="inline"><input name="url" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="http://192.168.1.50:11434" value="${esc(v.url)}"><button type="button" class="ghost" id="connect">Connect</button></span></label>
+  const f = sheet('Receipt scanning', `<label>AI that reads receipts<select name="provider">${Object.entries(AIS).map(([k, a]) => `<option value="${k}" ${k === v.provider ? 'selected' : ''}>${a.label}</option>`).join('')}</select></label>
+    <p class="sub" id="ainote"></p>
+    <label id="urlf">${'Address'}<input name="url" autocomplete="off" autocapitalize="none" spellcheck="false" value="${esc(v.provider === 'gemini' || v.provider === 'openai' ? '' : v.url)}"></label>
+    <label id="keyf">API key<input name="key" type="password" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="300"><span class="sub hint" id="keyhint"></span></label>
+    <button type="button" class="ghost" id="connect">Connect</button>
     <div id="models" class="stack" hidden><label>Reads the photo<select name="model"></select></label><label>Chooses categories<select name="text_model"></select></label><label>Second opinion on categories<select name="check_model"></select></label><p class="sub" id="mnote"></p></div>
     <div id="installs" class="stack" hidden><h3>Install models</h3><div id="pulls"></div><div class="inline"><input id="other" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="120" placeholder="Another model, like qwen3.5:4b" aria-label="Another model to install"><button type="button" class="ghost" id="pullother">Install</button></div><p class="sub">Your Ollama server downloads these from the internet, several gigabytes each. You can close this while it works.</p></div>`, {
     save: async fd => {
       if ($('#models').hidden) throw Error('Connect first.');
       if (!fd.get('model')) throw Error('Choose a model that can read photos.');
-      await api('PUT', 'scanning', {url: fd.get('url'), model: fd.get('model'), text_model: fd.get('text_model'), check_model: fd.get('check_model')}); S = await api('GET', 'state');
+      await api('PUT', 'scanning', {provider: fd.get('provider'), url: fd.get('url'), key: fd.get('key'), model: fd.get('model'), text_model: fd.get('text_model'), check_model: fd.get('check_model')}); S = await api('GET', 'state');
     },
     del: v.url && (async () => { await api('PUT', 'scanning', {url: ''}); S = await api('GET', 'state'); }), delLabel: 'Turn off scanning', doneDel: 'Turned off'});
   // Installing: recommended models, any chosen one that's missing, and anything in progress.
@@ -1128,28 +1131,54 @@ async function scanningSheet() {
     if (keep === true) v = {...v, model: f.elements.model.value || v.model, text_model: f.elements.text_model.value, check_model: f.elements.check_model.value};
     const b = $('#connect'); b.disabled = true; $('.err', f).textContent = '';
     try {
-      const r = await api('POST', 'scanning/models', {url: f.elements.url.value}), eyes = r.models.filter(m => m.vision !== false);
-      f.elements.url.value = r.url;
+      const prov = f.elements.provider.value, cloud = prov !== 'ollama';
+      const r = await api('POST', 'scanning/models', {provider: prov, url: f.elements.url.value, key: f.elements.key.value}), eyes = r.models.filter(m => m.vision !== false);
+      if (prov === 'ollama' || prov === 'other') f.elements.url.value = r.url;
       const gone = cur => cur && !r.models.some(m => m.name === cur);
       const opts = (l, cur) => (gone(cur) ? `<option value="${esc(cur)}" selected>${esc(cur)} (not on the server)</option>` : '') + l.map(m => `<option ${m.name === cur ? 'selected' : ''}>${esc(m.name)}</option>`).join('');
       // Start with the recommended models where they're installed.
-      if (!v.url && keep !== true) {
+      if ((!v.url || v.provider !== prov) && keep !== true) {
         const pick = n => r.models.some(m => m.name === n) ? n : '';
-        v = {...v, model: pick('qwen3.5:9b'), text_model: pick('ministral-3:8b'), check_model: pick('ministral-3:8b') && pick('qwen3.5:9b')};
+        v = cloud ? {...v, provider: prov, model: r.suggested || '', text_model: '', check_model: ''}
+          : {...v, provider: prov, model: pick('qwen3.5:9b'), text_model: pick('ministral-3:8b'), check_model: pick('ministral-3:8b') && pick('qwen3.5:9b')};
       }
       f.elements.model.innerHTML = opts(eyes, v.model);
       f.elements.text_model.innerHTML = `<option value="">Same model</option>` + opts(r.models, v.text_model);
       f.elements.check_model.innerHTML = `<option value="">None (faster)</option>` + opts(r.models, v.check_model);
       server = r;
       const missing = [...new Set([v.model, v.text_model, v.check_model].filter(gone))];
-      $('#mnote').textContent = missing.length ? `⚠ No longer on the server: ${missing.join(', ')}. Install ${missing.length > 1 ? 'them' : 'it'} below or choose another.` : eyes.length ? 'Only models that can see photos are listed for reading. With a second opinion, you\'re asked about any item the two models disagree on.' : '⚠ None of the models there can read photos. Install one below.';
-      $('#models').hidden = $('#installs').hidden = false;
+      $('#mnote').textContent = cloud ? (missing.length ? `⚠ Not offered any more: ${missing.join(', ')}. Choose another.` : `${r.suggested ? `${r.suggested} is a good, inexpensive start. ` : ''}Choose a model that can read photos. With a second opinion, you're asked about any item the two models disagree on.`)
+        : missing.length ? `⚠ No longer on the server: ${missing.join(', ')}. Install ${missing.length > 1 ? 'them' : 'it'} below or choose another.` : eyes.length ? 'Only models that can see photos are listed for reading. With a second opinion, you\'re asked about any item the two models disagree on.' : '⚠ None of the models there can read photos. Install one below.';
+      $('#models').hidden = false; $('#installs').hidden = cloud;
       drawPulls(); watch();
     } catch (e) { $('.err', f).textContent = e.message; } finally { b.disabled = false; }
   };
   $('#connect').onclick = () => connect();
+  // What each service needs, and where photos go
+  const show = () => {
+    const prov = f.elements.provider.value, a = AIS[prov], same = prov === v.provider && v.url;
+    $('#urlf').hidden = !a.url; $('#keyf').hidden = !a.key;
+    $('#urlf').firstChild.textContent = prov === 'ollama' ? 'Ollama address' : 'Service address (OpenAI-compatible)';
+    f.elements.url.placeholder = prov === 'ollama' ? 'http://192.168.1.50:11434' : 'https://api.example.com/v1';
+    f.elements.key.placeholder = same && v.has_key ? 'Saved. Leave empty to keep it' : prov === 'other' ? 'If the service needs one' : '';
+    $('#keyhint').innerHTML = a.keyAt ? `Get one at <a href="${a.keyAt}" target="_blank" rel="noopener noreferrer">${a.keyAt.replace('https://', '')}</a>.${a.free ? ' ' + a.free : ''}` : '';
+    $('#ainote').innerHTML = a.note;
+    if (!same) { $('#models').hidden = $('#installs').hidden = true; }
+  };
+  f.elements.provider.onchange = show;
+  show();
   if (v.url) connect();
 }
+// The AIs that can read receipts. Online ones all take OpenAI's way of asking.
+const AIS = {
+  ollama: {label: 'Ollama, on your own network', url: true, note: 'Receipt photos and your category names go to your Ollama server and nowhere else.'},
+  gemini: {label: 'Google Gemini', key: true, keyAt: 'https://aistudio.google.com/apikey', free: 'Free to start, with a daily limit.',
+    note: '⚠ Receipt photos, the items on them and your category names are sent to Google to be read, for everyone on this Ledger, including accounts with encryption on. On the free tier, Google may use what\'s sent to improve its products and people may review it; with billing turned on, it doesn\'t.'},
+  openai: {label: 'OpenAI (ChatGPT)', key: true, keyAt: 'https://platform.openai.com/api-keys', free: 'Paid by use: a receipt costs a fraction of a cent with a mini model.',
+    note: '⚠ Receipt photos, the items on them and your category names are sent to OpenAI to be read, for everyone on this Ledger, including accounts with encryption on. OpenAI doesn\'t train on what\'s sent through its API by default.'},
+  other: {label: 'Another service (OpenAI-compatible)', url: true, key: true,
+    note: '⚠ Receipt photos, the items on them and your category names are sent to this service, for everyone on this Ledger. Works with OpenRouter, Groq, LM Studio and others that accept OpenAI\'s requests.'},
+};
 
 /* ---------- recently deleted ---------- */
 async function loadTrash() {
@@ -1245,7 +1274,7 @@ const setSharing = () => `<div class="settings even"><div class="stack">
       <button class="ghost" data-act="newshared">Create a shared budget</button><button class="ghost" data-act="join">Join with a link</button></section>
   </div></div>`;
 const setReceipts = () => `<div class="settings even"><div class="stack">
-    <section class="card pad"><div><h2>Scanning</h2><p class="sub">${S.scanning ? 'On. Use Add transaction, then Scan receipt or Gas pump.' : `Photograph receipts and gas pumps, and have Ledger fill them in. Needs an Ollama server with AI models.${S.user.is_admin ? '' : ' Ask your administrator to set it up.'}`}</p></div>${S.user.is_admin ? `<button class="${S.scanning ? 'ghost' : 'btn'}" data-act="scanning">${S.scanning ? 'Change scanning setup' : 'Set up scanning'}</button>` : ''}</section>
+    <section class="card pad"><div><h2>Scanning</h2><p class="sub">${S.scanning ? 'On. Use Add transaction, then Scan receipt or Gas pump.' : `Photograph receipts and gas pumps, and have Ledger fill them in. Needs an AI: an Ollama server on your network, or an online service such as Google Gemini.${S.user.is_admin ? '' : ' Ask your administrator to set it up.'}`}</p></div>${S.user.is_admin ? `<button class="${S.scanning ? 'ghost' : 'btn'}" data-act="scanning">${S.scanning ? 'Change scanning setup' : 'Set up scanning'}</button>` : ''}</section>
   </div><div class="stack">
     <section class="card pad"><div><h2>Remembered items</h2><p class="sub">What Ledger has learned from receipts you've saved, used to sort the next ones.</p></div><button class="ghost" data-act="memory">View remembered items</button></section>
   </div></div>`;
