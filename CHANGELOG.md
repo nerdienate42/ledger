@@ -2,6 +2,13 @@
 
 Newest first. Every build is a git tag; "released" means it went to production.
 
+## Build 42 (development, towards v0.5.0)
+No database change.
+
+- Overview: tap a category to see what was bought in it that month, newest first. Tap a purchase to open it.
+- Overview: a category with no budget of its own now has a gray bar showing its share of the monthly spending budget (or of income, when the budget follows income), such as "10% of your monthly budget".
+- Receipt scanning can use an online AI instead of Ollama: Google Gemini, OpenAI, or another service that accepts OpenAI's requests (OpenRouter, Groq, LM Studio and others). Paste an API key in Settings. Settings warns that photos then leave your network. The key stays on the server.
+
 ## Build 41 (development, towards v0.5.0)
 No database change.
 

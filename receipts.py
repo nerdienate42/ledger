@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (C) 2026 The Ledger authors
-"""Reading receipts with a vision model on an Ollama server, and deciding categories.
+"""Reading receipts with a vision model, on an Ollama server or an online AI service, and deciding categories.
 
 Nothing here touches the database. Model output is never trusted: it is limited to a
 JSON schema, then checked again, and a person confirms it before it's saved.
@@ -143,6 +143,8 @@ def pull(url, model, on_progress):
 
 
 def ask(url, model, prompt, schema, images=(), on_text=lambda t: None):
+    if isinstance(url, dict):  # an online service
+        return ask_cloud(url, model, prompt, schema, images, on_text)
     message = {"role": "user", "content": prompt, **({"images": list(images)} if images else {})}
     body = {"model": model, "messages": [message], "format": schema, "stream": True, "think": False,
             "options": {"temperature": 0, "num_ctx": 16384}}
@@ -156,6 +158,145 @@ def ask(url, model, prompt, schema, images=(), on_text=lambda t: None):
     try:
         got = json.loads(out["message"]["content"])
     except (KeyError, TypeError, ValueError):
+        raise ScanError("The model's answer couldn't be understood. Try again, or try another model.")
+    if not isinstance(got, dict):
+        raise ScanError("The model's answer couldn't be understood. Try again, or try another model.")
+    return got
+
+
+# ---------- online services ----------
+# They all accept OpenAI's way of asking, Gemini included, so one client covers them.
+SERVICES = {
+    "gemini": {"name": "Google Gemini", "base": "https://generativelanguage.googleapis.com/v1beta/openai"},
+    "openai": {"name": "OpenAI", "base": "https://api.openai.com/v1"},
+    "other": {"name": "the AI service", "base": ""},
+}
+
+
+def clean_service(provider, base="", key=""):
+    """The connection Ledger keeps for an online service: which one, its address, and its key."""
+    if provider not in SERVICES:
+        raise ScanError("Choose a service.")
+    if provider == "other":
+        base = base.strip().rstrip("/") if isinstance(base, str) else ""
+        try:
+            u = urlsplit(base)
+            u.port
+        except ValueError:
+            u = None
+        if not u or u.scheme not in ("http", "https") or not u.hostname or u.username or u.query or u.fragment or len(base) > 200:
+            raise ScanError("Enter the service's address, like https://api.example.com/v1.")
+    else:
+        base = SERVICES[provider]["base"]
+    key = key.strip() if isinstance(key, str) else ""
+    if len(key) > 300 or any(ord(ch) < 33 or ord(ch) > 126 for ch in key):
+        raise ScanError("That API key doesn't look right. Paste it again.")
+    if not key and provider != "other":
+        raise ScanError("Paste the service's API key.")
+    return {"provider": provider, "base": base, "key": key}
+
+
+def cloud_call(svc, path, body=None, timeout=TIMEOUT, on_text=None):
+    who = SERVICES[svc["provider"]]["name"]
+    headers = {"Content-Type": "application/json", "User-Agent": "Ledger"}
+    if svc["key"]:
+        headers["Authorization"] = "Bearer " + svc["key"]
+    req = urllib.request.Request(svc["base"] + path, json.dumps(body).encode() if body is not None else None, headers)
+    try:
+        with OPENER.open(req, timeout=timeout) as r:
+            if on_text:
+                return cloud_stream(r, on_text, who)
+            out = json.loads(r.read(5_000_000))
+    except urllib.error.HTTPError as e:
+        try:
+            err = json.loads(e.read(4000))
+            err = err[0] if isinstance(err, list) and err else err
+            msg = str((err.get("error") or {}).get("message", "") if isinstance(err.get("error"), dict) else err.get("error", ""))[:200]
+        except (ValueError, AttributeError):
+            msg = ""
+        if e.code in (401, 403):
+            raise ScanError(f"{who} refused the API key. Check it in Settings.{' ' + msg if msg else ''}")
+        if e.code == 429:
+            raise ScanError(f"{who} says it's busy, or the key has used up its limit for now. Try again in a minute.")
+        if e.code == 404 and body and "model" in body:
+            raise ScanError(f"{who} doesn't offer the model {body['model']}. The administrator can choose another in Settings.")
+        raise ScanError(f"{who} said: {msg or 'error ' + str(e.code)}")
+    except (OSError, ValueError) as e:
+        why = "it took too long" if isinstance(e, TimeoutError) or "timed out" in str(e) else "check this server can reach the internet"
+        raise ScanError(f"Couldn't get an answer from {who}: {why}.")
+    if not isinstance(out, dict):
+        raise ScanError(f"{who} gave an answer Ledger doesn't understand.")
+    return out
+
+
+def cloud_stream(r, on_text, who):
+    said, start = "", time.monotonic()
+    for raw in r:
+        raw = raw.strip()
+        if not raw.startswith(b"data:"):
+            continue
+        raw = raw[5:].strip()
+        if raw == b"[DONE]":
+            break
+        try:
+            part = json.loads(raw)
+        except ValueError:
+            continue
+        if isinstance(part, dict) and part.get("error"):
+            e = part["error"]
+            raise ScanError(f"{who} said: {str(e.get('message', e) if isinstance(e, dict) else e)[:200]}")
+        for ch in (part.get("choices") or []) if isinstance(part, dict) else []:
+            said += ((ch or {}).get("delta") or {}).get("content") or ""
+        if len(said) > 200_000 or time.monotonic() - start > DEADLINE:
+            raise ScanError("The model's answer ran on too long. Try again, or try another model.")
+        on_text(said)
+    return said
+
+
+SKIP = re.compile(r"embed|tts|audio|realtime|transcribe|image-|imagen|veo|search|moderation|dall-e|whisper|babbage|davinci|aqa|live|computer|robotics", re.I)
+
+
+def cloud_models(svc):
+    found = cloud_call(svc, "/models", timeout=20).get("data")
+    if not isinstance(found, list):
+        raise ScanError("That address didn't answer like an AI service.")
+    names = []
+    for m in found[:400]:
+        name = m.get("id") if isinstance(m, dict) else None
+        if not isinstance(name, str) or len(name) > 120:
+            continue
+        name = name.removeprefix("models/")
+        if SKIP.search(name) or (svc["provider"] == "gemini" and not name.startswith("gemini")) or (svc["provider"] == "openai" and not re.match(r"gpt-|o\d|chatgpt", name)):
+            continue
+        names.append(name)
+    return [{"name": n, "vision": None, "chat": True} for n in sorted(set(names), reverse=True)]
+
+
+def suggest(provider, names):
+    """A good, inexpensive model to start with: the newest "flash" or "mini"."""
+    pat = {"gemini": r"gemini-(\d+(?:\.\d+)?)-flash", "openai": r"gpt-(\d+(?:\.\d+)?)-mini"}.get(provider)
+    if not pat:
+        return ""
+    ok = [(float(m.group(1)), n) for n in names if (m := re.fullmatch(pat, n))]
+    return max(ok)[1] if ok else ""
+
+
+def ask_cloud(svc, model, prompt, schema, images, on_text):
+    content = [{"type": "text", "text": prompt}] + [
+        {"type": "image_url", "image_url": {"url": f"data:{'image/png' if x.startswith('iVBOR') else 'image/jpeg'};base64,{x}"}} for x in images]
+    body = {"model": model, "messages": [{"role": "user", "content": content}], "stream": True, "temperature": 0,
+            "response_format": {"type": "json_schema", "json_schema": {"name": "answer", "schema": schema}}}
+    try:
+        out = cloud_call(svc, "/chat/completions", body, on_text=on_text)
+    except ScanError as e:
+        if "temperature" not in str(e):  # some models only work at their own setting
+            raise
+        body.pop("temperature")
+        out = cloud_call(svc, "/chat/completions", body, on_text=on_text)
+    out = re.sub(r"^```(?:json)?\s*|\s*```$", "", out.strip())
+    try:
+        got = json.loads(out)
+    except ValueError:
         raise ScanError("The model's answer couldn't be understood. Try again, or try another model.")
     if not isinstance(got, dict):
         raise ScanError("The model's answer couldn't be understood. Try again, or try another model.")
