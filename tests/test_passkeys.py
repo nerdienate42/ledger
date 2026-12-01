@@ -157,7 +157,7 @@ class Passkeys(Base):
         self.status(u("PUT", "settings", {"budget_cents": 4321}), 200)
         c, (st, r) = self.signin(phone)
         self.assertEqual(st, 200, r)
-        self.assertEqual(c("GET", "month?m=2026-11")[1]["settings"]["budget_cents"], 4321)  # the data key, unlocked by the passkey
+        self.assertEqual(c("GET", f"month?m={time.strftime('%Y-%m')}")[1]["settings"]["budget_cents"], 4321)  # the data key, unlocked by the passkey
         self.assertIn("can't unlock", self.signin(phone, prf=False)[1][1]["error"])
         phone.keys[next(iter(phone.keys))]["prf"] = os.urandom(32)  # a passkey that gives back the wrong secret
         self.assertEqual(self.signin(phone)[1][0], 403)
