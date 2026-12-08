@@ -2,6 +2,12 @@
 
 Newest first. Every build is a git tag; "released" means it went to production.
 
+## Build 43 (development, towards v0.5.0)
+No database change.
+
+- Scanning: the account is chosen on the review screen, not before scanning. It's filled in from the card digits on the receipt, or the default account, and says so; change it there if it's wrong. A gas pump uses the default account.
+- Categories can be put in any order: Budget, then Reorder. Drag a category by its handle (or use the arrow keys); its sub-categories move with it, and can be reordered within it. The order is used everywhere, and in a shared budget it's the same for everyone. New categories go at the end.
+
 ## Build 42 (development, towards v0.5.0)
 No database change.
 

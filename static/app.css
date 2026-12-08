@@ -53,6 +53,16 @@ svg.i{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stro
 .stats .hero strong{font-size:38px;letter-spacing:-.03em}
 .cols{display:grid;grid-template-columns:minmax(0,1.65fr) minmax(0,1fr);gap:16px;align-items:start}
 .chead{display:flex;align-items:center;justify-content:space-between;padding:8px 14px 4px 20px;min-height:52px}
+.links{display:flex;gap:16px;align-items:center}
+/* reordering categories */
+.rlist{display:grid;justify-items:stretch;width:100%}.rlist.rtop{border:1px solid var(--line);border-radius:12px;overflow:hidden}
+.ritem{background:var(--card);width:100%;min-width:0}.rlist.rtop>.ritem+.ritem{border-top:1px solid var(--line)}
+.rrow{display:flex;align-items:center;gap:10px;min-height:52px;padding:4px 12px 4px 4px}.rrow.kid{padding-left:44px;min-height:44px}.rrow .name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.rrow .ico{width:24px;text-align:center}
+.handle{width:44px;height:44px;display:grid;place-items:center;color:var(--sub);cursor:grab;touch-action:none;border-radius:8px;flex:none}
+.handle .i{width:20px;height:20px}
+.ritem.dragging>.rrow{background:var(--soft);border-radius:10px}.ritem.dragging .handle{cursor:grabbing;color:var(--accent)}
+.rhelp .i{width:1em;height:1em;vertical-align:-.15em}
 .meter{height:7px;border-radius:4px;background:var(--track);overflow:hidden}
 .meter i{display:block;height:100%;border-radius:4px;background:var(--btn)}
 :root[data-theme=dark] .meter i{background:#5b90f7}

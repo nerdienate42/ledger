@@ -30,7 +30,8 @@ const P = {
   trends: '<path d="M5 20V11M12 20V4M19 20v-6"/>', search: '<circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/>', filter: '<path d="M4 6h16M7 12h10M10 18h4"/>',
   plus: '<path d="M12 5v14M5 12h14"/>', left: '<path d="M14 6l-6 6 6 6"/>', right: '<path d="M10 6l6 6-6 6"/>', x: '<path d="M6 6l12 12M18 6L6 18"/>',
   out: '<path d="M10 4H5v16h5M15 8l4 4-4 4M19 12H9"/>', sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.5 1.5M17.5 17.5L19 19M5 19l1.5-1.5M17.5 6.5L19 5"/>',
-  moon: '<path d="M20 14.5A8.5 8.5 0 0 1 9.5 4 8.5 8.5 0 1 0 20 14.5z"/>'
+  moon: '<path d="M20 14.5A8.5 8.5 0 0 1 9.5 4 8.5 8.5 0 1 0 20 14.5z"/>',
+  grip: '<path d="M5 8h14M5 12h14M5 16h14"/>'
 };
 const icon = n => `<svg class="i" viewBox="0 0 24 24" aria-hidden="true">${P[n]}</svg>`;
 const SETTABS = {general: 'General', sharing: 'Sharing', receipts: 'Receipts', admin: 'Admin'};
@@ -855,14 +856,13 @@ function scanSheet(kind = '') {
   const shots = [], pump = kind === 'pump', most = pump ? 1 : MAX_PHOTOS, touch = matchMedia('(pointer:coarse)').matches;
   const f = sheet(pump ? 'Scan a gas pump' : 'Scan a receipt', `<p class="sub">${pump ? 'After fueling, fill the photo with the sale, gallons and price. Tilt to avoid glare.' : 'Lay it flat in good light and get the whole receipt in. For a long one, add photos from top to bottom. Screenshots of online orders work too.'}</p>
     <div class="shots"></div>${touch ? '' : '<p class="sub">You can also drag an image here or paste one.</p>'}
-    ${data.accounts.some(a => !a.archived) ? `<label>Account<select name="account"><option value="">${pump ? 'Use the default' : 'Work it out from the receipt'}</option>${acctOptions()}</select></label>` : ''}
     <div class="pick">${touch ? `<label class="ghost">${icon('camera')} Take photo<input type="file" accept="image/*" capture="environment" hidden></label>` : ''}<label class="ghost">${icon('upload')} Upload image<input type="file" accept="image/*" ${pump ? '' : 'multiple'} hidden></label></div>`, {
     label: 'Scan',
     save: async fd => {
       if (!shots.length) throw Error('Add a photo first.');
       const sent = shots.flatMap(pieces);
       if (sent.length > MAX_PIECES) throw Error('These screenshots are too long to read together. Remove one, or scan one order at a time.');
-      const b0 = bid, r = await api('POST', 'receipts', {images: sent.map(c => c.toDataURL('image/jpeg', .85).split(',')[1]), account_id: fd.get('account') || null, ...(pump ? {kind, taken} : {})});
+      const b0 = bid, r = await api('POST', 'receipts', {images: sent.map(c => c.toDataURL('image/jpeg', .85).split(',')[1]), ...(pump ? {kind, taken} : {})});
       $('#sheet').close(); await load();
       if (b0 === bid) toast(pump ? 'Reading the pump' : 'Reading your receipt');
       return true;
@@ -991,7 +991,7 @@ function reviewReceipt(x, id, b0, photos, del) {
     ${x.images ? `<details><summary>Show photo</summary><div class="photos">${photos(x.images)}</div></details>` : ''}
     ${fuel ? `<p class="num">${[fuel.quantity && `${fuel.quantity.toFixed(3)} ${fuel.unit || 'units'}`, fuel.price && `$${fuel.price.toFixed(3)} each`, esc(fuel.grade)].filter(Boolean).join(' · ')}</p>${saved ? '' : fuel.checked === true ? '<p class="sub">✓ The numbers on the pump agree with each other.</p>' : `<p class="warn">⚠ ${fuel.checked === false ? "The sale, quantity and price don't agree. Check the amount against the photo." : fuel.total_read ? "The amount couldn't be confirmed from the other numbers, so check it." : "The sale amount couldn't be read, so this was worked out. Check it."}</p>`}` : ''}
     <div class="half"><label>${pump ? 'Station (optional)' : 'Store'}<input name="merchant" maxlength="60" autocomplete="off" value="${esc(x.merchant)}"></label><label><span>Date${!saved && !x.date_sure ? ' <b class="warn">check</b>' : ''}</span><input type="date" name="date" value="${x.date}"></label></div>
-    ${acctField(x.account_id ?? (x.status === 'saved' ? null : x.status === 'review' ? x.account_id : defaultAcct()))}${!saved && x.last4 && !x.account_id ? `<p class="sub">The receipt shows a card ending in ${esc(x.last4)}.</p>` : ''}
+    ${acctField(x.account_id ?? (x.status === 'saved' ? null : x.status === 'review' ? x.account_id : defaultAcct()))}${saved ? '' : x.last4 && !x.account_id ? `<p class="sub">The receipt shows a card ending in ${esc(x.last4)}, which isn't one of your accounts.</p>` : x.last4 && x.account_id ? `<p class="sub">Chosen from the card ending in ${esc(x.last4)}. Change it if that's wrong.</p>` : ''}
     <p id="unsure" aria-live="polite"></p><p id="allgood" class="sub"></p><div id="lines"></div>
     <button type="button" class="link" id="addline" ${pump ? 'hidden' : ''}>Add an item</button>
     <div class="thirds" ${pump && !x.extra_cents ? 'hidden' : ''}>${[['tax', 'Tax', part.tax], ['fees', 'Tips and fees', part.fees], ['discount', 'Discounts', part.discount]].map(([n, label, v]) =>
@@ -1233,7 +1233,7 @@ function budget() {
       ${fromIncome ? `<p class="sub">Each month, you can spend what's come in that month: ${money(income)} so far in ${mName(month, true)}. It grows as you record income, so it starts small until payday.</p>` : ''}
       <form data-form="budget" ${fromIncome ? 'hidden' : ''}><div class="inline"><input name="budget" inputmode="decimal" placeholder="$0" autocomplete="off" aria-label="Monthly spending budget" value="${plain(b)}"><button type="submit" class="btn">Save</button></div>${whenField()}${data.settings.budget_next !== b ? `<p class="sub">Changes to ${money(data.settings.budget_next)} next month.</p>` : ''}<p class="err" role="alert"></p></form>
       ${b ? meter(a, b).replace(' near', '') : ''}<p class="sub">${status}</p></section>
-    <section class="card list"><div class="chead"><h2>Categories</h2><button class="link" data-act="newcat">Add category</button></div>
+    <section class="card list"><div class="chead"><h2>Categories</h2><span class="links">${live.filter(c => !c.parent).length > 1 || live.some(k => k.parent && live.filter(x => x.parent === k.parent).length > 1) ? '<button class="link" data-act="reorder">Reorder</button>' : ''}<button class="link" data-act="newcat">Add category</button></span></div>
       ${live.filter(c => !c.parent).map(c => catRow(c) + live.filter(k => k.parent === c.id).map(k => catRow(k, true)).join('')).join('') || '<p class="empty">No categories yet.</p>'}</section>
     ${(() => {  // temporary categories that have ended, newest first, to extend if a trip runs long
       const ended = data.categories.filter(c => c.ended && c.archived && !c.parent).sort((x, y) => y.until.localeCompare(x.until)).slice(0, 5);
@@ -1405,6 +1405,47 @@ async function openTx(id) {
 }
 const monYear = m => { const [y, mo] = m.split('-'); return new Date(y, mo - 1, 1).toLocaleDateString('en-US', {month: 'short', year: 'numeric'}); };
 const addMonths = (m, n) => { const [y, mo] = m.split('-').map(Number), i = y * 12 + mo - 1 + n; return `${Math.floor(i / 12)}-${String(i % 12 + 1).padStart(2, '0')}`; };
+// Drag a category by its handle, or use the arrow keys on it. Sub-categories move with their category, and within it.
+function reorderSheet() {
+  const live = data.categories.filter(c => !c.archived), row = (c, kid) => `<div class="ritem" data-id="${c.id}"><div class="rrow ${kid ? 'kid' : ''}">
+      <button type="button" class="handle" aria-label="Move ${esc(c.name)}. Use the up and down arrow keys.">${icon('grip')}</button>${kid ? '' : `<span class="ico">${esc(c.icon || '•')}</span>`}<span class="name">${esc(c.name)}</span></div>
+      ${kid ? '' : `<div class="rlist">${live.filter(k => k.parent === c.id).map(k => row(k, true)).join('')}</div>`}</div>`;
+  const f = sheet('Reorder categories', `<p class="sub rhelp">Drag ${icon('grip')} to move a category. Its sub-categories move with it. This order is used everywhere${bid ? ', for everyone in this budget' : ''}.</p>
+    <div class="rlist rtop">${live.filter(c => !c.parent).map(c => row(c)).join('')}</div>`, {
+    save: async () => { await api('PUT', 'categories/order', {ids: [...f.querySelectorAll('.ritem')].map(x => x.dataset.id)}); }, done: 'Order saved'});
+  const move = (item, by) => {
+    const sib = by < 0 ? item.previousElementSibling : item.nextElementSibling;
+    if (sib) by < 0 ? sib.before(item) : sib.after(item);
+  };
+  f.addEventListener('keydown', e => {
+    const h = e.target.closest('.handle');
+    if (!h || !['ArrowUp', 'ArrowDown'].includes(e.key)) return;
+    e.preventDefault(); move(h.closest('.ritem'), e.key === 'ArrowUp' ? -1 : 1); h.focus();
+  });
+  f.addEventListener('pointerdown', e => {
+    const h = e.target.closest('.handle');
+    if (!h) return;
+    e.preventDefault();
+    const item = h.closest('.ritem'), box = $('#sheet');
+    item.classList.add('dragging');  // no pointer capture: moving the row in the page would lose it
+    let y = e.clientY, on = true;
+    const place = () => {  // past the middle of a neighbour: swap with it
+      const prev = item.previousElementSibling, next = item.nextElementSibling, mid = el => { const r = el.querySelector('.rrow').getBoundingClientRect(); return r.top + r.height / 2; };
+      if (prev && y < mid(prev)) prev.before(item);
+      else if (next && y > mid(next)) next.after(item);
+    };
+    const edge = () => {  // held near the top or bottom of the sheet: scroll it, faster closer to the edge
+      if (!on) return;
+      const r = box.getBoundingClientRect(), up = r.top + 70 - y, down = y - (r.bottom - 70);
+      if (up > 0 || down > 0) { box.scrollTop += up > 0 ? -Math.min(up, 70) / 4 : Math.min(down, 70) / 4; place(); }
+      requestAnimationFrame(edge);
+    };
+    const id = e.pointerId, go = ev => { if (ev.pointerId === id) { y = ev.clientY; place(); } };
+    const stop = ev => { if (ev.pointerId !== id) return; on = false; item.classList.remove('dragging'); removeEventListener('pointermove', go); removeEventListener('pointerup', stop); removeEventListener('pointercancel', stop); };
+    addEventListener('pointermove', go); addEventListener('pointerup', stop); addEventListener('pointercancel', stop);
+    requestAnimationFrame(edge);
+  });
+}
 function catSheet(c, parent = c?.parent ?? null) {
   const p = parent && data.categories.find(x => x.id === parent);
   const hasKids = c && data.categories.some(k => k.parent === c.id && !k.archived);
@@ -1571,7 +1612,7 @@ $('#app').addEventListener('click', async e => {
   else if (D.invite) { try { await api('DELETE', 'invites/' + D.invite); loadPeople(); } catch (x) { toast(x.message); } }
   else if (D.act) ({add: () => data && txSheet(), scan: () => scanSheet(), memory: memorySheet, scanning: scanningSheet, newaccount: () => accountSheet(), on2fa: () => setup2fa(false), off2fa: off2faSheet, backupcodes: backupCodesSheet, require2fa: require2faSheet, pushon: pushOn, pushtest: pushTest, pushoff: async () => { await pushOff(); toast('Notifications are off'); render(); }, newrule: () => txSheet(null, null, 'monthly'), trash: () => trash && trashSheet(),
     filters: () => { filtersOpen = !filtersOpen; $('.filters').hidden = !filtersOpen; b.setAttribute('aria-expanded', filtersOpen); },
-    clearfilters: () => { F = {...NOFILTER}; render(); }, newcat: () => catSheet(), retry: load, signout: signOut, password: passwordSheet, backup: backupNow, name: nameSheet, recovery: recoverySheet, invite, newshared: newShared, join: joinShared, https: httpsSheet, encryption: encryptionSheet, addpasskey: addPasskeySheet, update: updateSheet, checkupdates: () => askUpdates('check'), channel: channelSheet,
+    clearfilters: () => { F = {...NOFILTER}; render(); }, newcat: () => catSheet(), reorder: reorderSheet, retry: load, signout: signOut, password: passwordSheet, backup: backupNow, name: nameSheet, recovery: recoverySheet, invite, newshared: newShared, join: joinShared, https: httpsSheet, encryption: encryptionSheet, addpasskey: addPasskeySheet, update: updateSheet, checkupdates: () => askUpdates('check'), channel: channelSheet,
     theme: () => { setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'); render(); }})[D.act]?.();
 });
 $('#app').addEventListener('change', e => {
