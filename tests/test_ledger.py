@@ -274,6 +274,26 @@ class Budgets(Base):
         self.assertEqual(u.month()[1]["transactions"], [])
         self.assertEqual(u("GET", "month?m=2026-10")[1]["transactions"][0]["amount_cents"], 9)
 
+    def test_reordering(self):
+        u, other = self.register("ora"), self.register("orin")
+        a, b, c = (self.category(u, name=n) for n in ("A", "B", "C"))
+        a1, a2 = self.category(u, name="A1", parent=a), self.category(u, name="A2", parent=a)
+        names = lambda: [x["name"] for x in u.month()[1]["categories"]]
+        self.assertEqual(names(), ["A", "B", "C", "A1", "A2"])
+        self.status(u("PUT", "categories/order", {"ids": [c, a, a2, a1, b]}), 200)
+        self.assertEqual(names(), ["C", "A", "A2", "A1", "B"])
+        self.category(u, name="D")
+        self.assertEqual(names()[-1], "D")  # added later: last
+        self.status(u("PUT", f"categories/{a}", {"name": "Apples", "limit_cents": 100}), 200)
+        self.assertEqual(names(), ["C", "Apples", "A2", "A1", "B", "D"])  # editing keeps its place
+        self.status(u("PUT", "categories/order", {"ids": [b]}), 200)  # left out: after, in their order
+        self.assertEqual(names(), ["B", "C", "Apples", "A2", "A1", "D"])
+        theirs = self.category(other, name="Theirs")
+        for bad in ([theirs], [b, b], "x", [1], ["0123456789abcdef"]):
+            self.status(u("PUT", "categories/order", {"ids": bad}), 400)
+        self.assertEqual(names(), ["B", "C", "Apples", "A2", "A1", "D"])
+        self.assertEqual([x["name"] for x in other.month()[1]["categories"]], ["Theirs"])
+
     def test_sub_categories_and_removal(self):
         u = self.register("lea")
         cat = self.category(u)
