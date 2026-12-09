@@ -1326,6 +1326,20 @@ class Receipts(Base):
     def models(self, **kw):
         self.status(self.admin("PUT", "scanning", {"url": self.url, "model": "eyes:7b", "text_model": "words:3b", **kw}), 200)
 
+    def test_costco_savings_lines(self):
+        """Costco prints each instant saving under its item, the minus after the amount. Models list them as items,
+        negative or with the minus lost, and may or may not also give them as the discount: never ask for a category."""
+        u = self.user("cora")
+        lines = [{"name": "KS BUTTER 4PK", "amount": 13.49}, {"name": "TPD/1234567", "amount": -3.0}, {"name": "BOUNTY 12RL", "amount": 24.99},
+                 {"name": "0000356812 / 1695735", "amount": 5.0}, {"name": "MILK", "amount": 4.0}, {"name": "STORE COUPON", "amount": -1.0}]
+        for discounts in (0, 9.0, 8.5):
+            FakeOllama.reply["read"] = lambda b, d=discounts: {"merchant": "COSTCO WHOLESALE", "date": "", "tax": 1.5, "tip_and_fees": 0, "discounts": d,
+                                                                 "subtotal": 33.48, "total": 34.98, "items": lines}
+            _, x = self.scan(u)
+            self.assertEqual([(i["name"], i["amount_cents"]) for i in x["items"]], [("KS BUTTER 4PK", 1049), ("BOUNTY 12RL", 1999), ("MILK", 400)], discounts)
+            self.assertEqual((x["discount_cents"], x["tax_cents"], x["extra_cents"]), (100, 150, 50), discounts)  # the coupon is for the whole receipt
+            self.assertIn("$8.00 in all", x["checks"][0])
+
     def test_online_service(self):
         cloud = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeCloud)
         threading.Thread(target=cloud.serve_forever, daemon=True).start()
