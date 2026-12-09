@@ -1947,8 +1947,12 @@ def scan_job(bd, id_, config, today, about):
                             if i.get(k) and i[k] not in live:
                                 i[k] = None
                     put_receipt(c, bd, id_, status, {**about_of(old), **data})
-                # In the same step as the result, so "Try again" straight after a failure starts a new scan
-                done_scanning(id_, mine)
+                # Finished, though still marked until the result is saved for all to see: so the receipt never
+                # shows as reading with no scan, and "Try again" straight after may already start a new one
+                with SCAN_LOCK:
+                    if mine:
+                        mine["done"] = True
+            done_scanning(id_, mine)
             if r:
                 notify_scan(c, bd, id_, status, data, about)
     except Exception:
@@ -1962,7 +1966,7 @@ def scanning(bd, id_, config, today, about):
     """Around saving a receipt as "reading": its scan is marked as running before that is saved, so nobody sees it
     reading with no scan behind it (which shows as interrupted), and starts once it is. Already running: nothing new."""
     with SCAN_LOCK:
-        mine = None if id_ in SCANNING else {"stage": "queued", "since": time.monotonic(), "n": 0, "of": 0, "took": {},
+        mine = None if id_ in SCANNING and not SCANNING[id_].get("done") else {"stage": "queued", "since": time.monotonic(), "n": 0, "of": 0, "took": {},
                                              "kind": about.get("kind", ""), "stages": stages_for(about.get("kind"), config)}
         if mine:
             SCANNING[id_] = mine

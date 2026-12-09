@@ -6,6 +6,7 @@ Newest first. Every build is a git tag; "released" means it went to production.
 No database change.
 
 - Scanning no longer holds the screen after pressing Scan. Photos are prepared in the background as they're added, the sheet closes straight away, and the photos upload in the background; the Receipts card shows "Sending…" until the server has them. If they can't be sent, the card keeps them ("Couldn't send. Tap to try again", or Remove) until you try again, as long as Ledger stays open.
+- Fixed: a receipt could still, very rarely, show "Reading was interrupted" for a split second as its scan finished (beta.5's fix cleared the scan's mark just before its result was saved). Now the mark stays until the result is saved, and Try again may start a new scan as soon as the old one is finished.
 
 ## Build 50 (development, towards v0.5.0)
 Merges beta.4 and beta.5 from beta. Development already had their changes: build 47 (savings in Discounts) and the fixes below.
