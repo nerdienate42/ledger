@@ -364,8 +364,8 @@ CODE_LINE = re.compile(r"\s*(\d*\s*(TPD|TPR|CPN|MCP)?\s*/\s*\d{3,}|(TPD|TPR|CPN)
 
 def fold_discounts(items):
     """Discount lines the model listed as items, negative or (with the trailing minus missed) positive. A coded one
-    (Costco's) comes off the item printed above it; the rest become a discount on the whole receipt. Returns the items
-    left, the total taken off items, and the total left for the whole receipt."""
+    (Costco's) is the saving on the item printed above it, kept with that item as off_cents, so its category gets it;
+    the rest are a discount on the whole receipt. Returns the items left, the savings kept with items, and the rest."""
     out, folded, loose = [], 0, 0
     for x in items:
         m = DISCOUNT_LINE.fullmatch(x["name"])
@@ -377,7 +377,7 @@ def fold_discounts(items):
         prev = out[-1] if out else None
         # A code names the item it's for, printed just above it; a coupon or savings line could be for anything
         if prev and prev["amount_cents"] > cut and CODE_LINE.fullmatch(x["name"]):
-            prev["amount_cents"] -= cut
+            prev["off_cents"] = prev.get("off_cents", 0) + cut
             folded += cut
         else:
             loose += cut
@@ -439,8 +439,8 @@ def read(url, model, images, today, progress=lambda stage, n=0, of=0: None):
     if folded or loose:
         # The same savings are usually also given as the discount total: count them once. A bigger total holds
         # other discounts too, and keeps the rest; a smaller one was misread, and the lines are what's printed.
-        off = loose + (off - folded - loose if off - folded - loose > 2 else 0)
-    if off and sum(x["amount_cents"] for x in items if x["amount_cents"] < 0) == -off:
+        off = folded + loose + (off - folded - loose if off - folded - loose > 2 else 0)
+    if off and not folded and sum(x["amount_cents"] for x in items if x["amount_cents"] < 0) == -off:
         items = [x for x in items if x["amount_cents"] > 0]  # the same discount, counted both ways
     total, part = to_cents(got.get("total")), {"tax": to_cents(got.get("tax")), "fees": to_cents(got.get("tip_and_fees")), "discount": off}
     refunded = 0
@@ -463,8 +463,6 @@ def read(url, model, images, today, progress=lambda stage, n=0, of=0: None):
     if credit and total and abs(sum(x["amount_cents"] for x in items) + extra() - total - credit) <= 2:
         total += credit  # the amount charged after the gift card, given as the total
     sub, checks = to_cents(got.get("subtotal")), []
-    if folded:
-        checks.append(f"Savings printed under items, {exact(folded)} in all, were taken off those items' prices.")
     if sub and off and not refunded and sub - sum(x["amount_cents"] for x in items) == off:
         # The "discount" is exactly what the subtotal has beyond the items: a refund for an item left out.
         refunded, off, part["discount"] = off, 0, 0
@@ -659,10 +657,12 @@ def sure_together(a, b):
 
 # ---------- totals ----------
 def split(items, extra):
-    """{category: cents}, with tax, tips and discounts shared in proportion, adding up exactly."""
+    """{category: cents}, with tax, tips and discounts shared in proportion, adding up exactly. A saving printed under
+    an item (off_cents, part of the discount in extra) comes off that item's own category instead."""
     groups = {}
     for x in items:
-        groups[x["category_id"]] = groups.get(x["category_id"], 0) + x["amount_cents"]
+        groups[x["category_id"]] = groups.get(x["category_id"], 0) + x["amount_cents"] - x.get("off_cents", 0)
+        extra += x.get("off_cents", 0)
     base = sum(groups.values())
     if not extra:
         return groups
