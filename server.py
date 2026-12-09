@@ -67,7 +67,7 @@ def check_proxy_settings():
         sys.exit("LEDGER_PROXY_ONLY needs LEDGER_PROXY_IP, the proxy's address. For a proxy on this machine, set LEDGER_BIND=127.0.0.1 instead.")
 UPDATES = Path(os.environ.get("LEDGER_UPDATES") or Path(DB).resolve().parent / "update.json")  # written by the `ledger` command
 HOSTS |= {h for h in re.split(r"[ ,]+", os.environ.get("LEDGER_DOMAIN", "").lower()) if h}
-VERSION, BUILD = "0.5.0", 46  # VERSION: the release being worked towards; BUILD: up by one for every build handed over
+VERSION, BUILD = "0.5.0", 47  # VERSION: the release being worked towards; BUILD: up by one for every build handed over
 SESSION_DAYS = 30  # at most, however often it's used
 IDLE_DAYS = 14  # a device unused this long signs in again
 TRUST_DAYS = 30  # "don't ask for a code on this device"
@@ -2117,7 +2117,9 @@ def save_receipt(c, bd, u, id_, b):
         a = x.get("amount_cents")
         if type(a) is not int or not 0 < abs(a) <= MAX_CENTS:
             raise Bad("Enter a valid amount for every item.")
-        items.append({"k": x["k"] if type(x.get("k")) is int else -1, "name": text(x.get("name"), 80, True), "amount_cents": a, "category_id": x["category_id"]})
+        off = x.get("off_cents", 0)  # a saving printed under the item, which is part of the discounts
+        items.append({"k": x["k"] if type(x.get("k")) is int else -1, "name": text(x.get("name"), 80, True), "amount_cents": a, "category_id": x["category_id"],
+                      **({"off_cents": off} if type(off) is int and 0 < off < a else {})})
     credit, count = b.get("credit_cents", old.get("credit_cents", 0)), b.get("count_credit", old.get("count_credit", True))
     if type(credit) is not int or not 0 <= credit <= MAX_CENTS or type(count) is not bool:
         raise Bad("Enter a valid amount.")
@@ -2131,6 +2133,9 @@ def save_receipt(c, bd, u, id_, b):
         extra, part = b.get("extra_cents", 0), {}
         if type(extra) is not int or abs(extra) > MAX_CENTS:
             raise Bad("Enter a valid amount.")
+    if sum(x.get("off_cents", 0) for x in items) > part.get("discount_cents", 0):
+        for x in items:  # the discounts were changed to less than the items' savings: share them all out instead
+            x.pop("off_cents", None)
     store = text(b.get("merchant"), 60)
     try:
         date = dt.date.fromisoformat(b["date"]).isoformat()
