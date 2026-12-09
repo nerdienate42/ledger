@@ -2,8 +2,12 @@
 
 Newest first. Every build is a git tag; "released" means it went to production.
 
-## v0.4.0-beta.4 (build 48), released 2026-12-09
-No database change.
+## v0.4.0-beta.5 (build 49), released 2026-12-09
+No database change. Everything in beta.4 below, and:
+
+- Fixed: pressing Try again on a receipt straight after it failed could be ignored, then show "Reading was interrupted". The release checks caught it as a test that sometimes failed.
+
+## v0.4.0-beta.4 (build 48), not released (a release check failed; see beta.5)
 
 - Savings printed under items (Costco's) now show in the Discounts box on the review screen, and each item keeps its printed price, with "Savings −$2.00, in Discounts" under it, so the screen matches the paper receipt. When saved, each saving still comes off its own item's category. Removing an item takes its saving out of Discounts too; lowering Discounts below those savings shares all discounts out in proportion instead.
 - The note about those savings is no longer an orange warning at the top: it's a plain line under the Discounts box.
