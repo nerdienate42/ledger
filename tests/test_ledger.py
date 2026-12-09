@@ -1698,13 +1698,14 @@ class Statistics(Base):
 
 
 class FakePush(http.server.BaseHTTPRequestHandler):
-    got, code = [], 201
+    got, code, delay = [], 201, 0
 
     def log_message(self, *a):
         pass
 
     def do_POST(self):
         type(self).got.append((self.path, {k.lower(): v for k, v in self.headers.items()}, self.rfile.read(int(self.headers["Content-Length"]))))
+        time.sleep(type(self).delay)
         self.send_response(type(self).code)
         self.send_header("Content-Length", "0")
         self.end_headers()
@@ -1726,6 +1727,21 @@ class Notifications(Receipts):
         sys.dont_write_bytecode = True
         import push
         cls.push = push
+
+
+    def test_try_again_straight_after_a_failure(self):
+        """The result is shown while the device is still being told; trying again then must start a new scan."""
+        u = self.user("tia")
+        self.device(u, "tia")
+        self.addCleanup(setattr, FakePush, "delay", 0)
+        FakePush.delay = .6
+        FakeOllama.reply["read"] = lambda b: "not json"
+        id_, x = self.scan(u)
+        self.assertEqual(x["status"], "failed")
+        FakeOllama.reply["read"] = lambda b: self.RECEIPT
+        self.status(u("POST", f"receipts/{id_}/scan"), 200)
+        time.sleep(1)
+        self.assertEqual(self.ready(u, id_)["status"], "review")
 
     def device(self, u, name):
         from cryptography.hazmat.primitives.asymmetric import ec

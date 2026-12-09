@@ -1888,8 +1888,17 @@ def about_of(x):
     return {k: x[k] for k in ("by", "by_id", "kind", "taken", "account_id") if k in x}
 
 
+def done_scanning(id_, mine):
+    """This scan's mark goes, unless a newer scan of the same receipt has already taken its place."""
+    with SCAN_LOCK:
+        if SCANNING.get(id_) is mine:
+            SCANNING.pop(id_)
+
+
 def scan_job(bd, id_, config, today, about):
     """Runs in the background, holding the budget's key only until it finishes."""
+    with SCAN_LOCK:
+        mine = SCANNING.get(id_)
     try:
         with OLLAMA_SLOT, closing(connect()) as c:
             images = [unseal(bd["dek"], x["data"], f"image:{bd['id']}:{id_}:{x['n']}") for x in
@@ -1938,13 +1947,14 @@ def scan_job(bd, id_, config, today, about):
                             if i.get(k) and i[k] not in live:
                                 i[k] = None
                     put_receipt(c, bd, id_, status, {**about_of(old), **data})
+                # In the same step as the result, so "Try again" straight after a failure starts a new scan
+                done_scanning(id_, mine)
             if r:
                 notify_scan(c, bd, id_, status, data, about)
     except Exception:
         print(f"Scan {id_} failed:\n{traceback.format_exc()}", file=sys.stderr, flush=True)
     finally:
-        with SCAN_LOCK:
-            SCANNING.pop(id_, None)
+        done_scanning(id_, mine)
 
 
 def start_scan(bd, id_, config, today, about):
