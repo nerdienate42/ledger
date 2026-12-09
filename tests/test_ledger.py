@@ -1949,9 +1949,10 @@ class TwoFactor(Base):
         r = self.status(u("POST", "2fa/start", {"current": password or u.name + "-password-1"}), 200)
         self.assertTrue(r["link"].startswith("otpauth://totp/Ledger%20%28dev%29%3A") and f"secret={r['secret']}" in r["link"])
         self.status(u("POST", "2fa/confirm", {"code": "000000" if self.now_code(r["secret"]) != "000000" else "111111"}), 403)
-        codes = self.status(u("POST", "2fa/confirm", {"code": self.now_code(r["secret"])}), 200)["backup"]
+        step = int(time.time() // 30)  # the window the code is from, which can end during a test
+        codes = self.status(u("POST", "2fa/confirm", {"code": self.tf.code_at(self.tf.raw(r["secret"]), step)}), 200)["backup"]
         self.assertEqual((len(codes), len(set(codes))), (10, 10))
-        u.secret, u.backup = r["secret"], codes
+        u.secret, u.backup, u.step = r["secret"], codes, step
         return u
 
     def user(self, name):
@@ -1979,10 +1980,11 @@ class TwoFactor(Base):
         self.status(c("POST", "login/code", {"ticket": r["ticket"], "code": "12345"}), 403)
         self.status(c("POST", "login/code", {"ticket": "nope", "code": self.now_code(u.secret)}), 410)
         # the code just used to turn it on can't be used again; the next one can
-        self.status(c("POST", "login/code", {"ticket": r["ticket"], "code": self.now_code(u.secret)}), 403)
-        self.status(c("POST", "login/code", {"ticket": r["ticket"], "code": self.now_code(u.secret, 1)}), 200)
+        used, nxt = (self.tf.code_at(self.tf.raw(u.secret), u.step + n) for n in (0, 1))
+        self.status(c("POST", "login/code", {"ticket": r["ticket"], "code": used}), 403)
+        self.status(c("POST", "login/code", {"ticket": r["ticket"], "code": nxt}), 200)
         self.status(c.month(), 200)
-        self.status(c("POST", "login/code", {"ticket": r["ticket"], "code": self.now_code(u.secret, 1)}), 410)  # tickets work once
+        self.status(c("POST", "login/code", {"ticket": r["ticket"], "code": nxt}), 410)  # tickets work once
         # backup codes, once each, in any case and with or without the dash
         c2, r = self.sign_in("tia")
         self.status(c2("POST", "login/code", {"ticket": r["ticket"], "code": u.backup[0].upper().replace("-", "")}), 200)
@@ -2186,6 +2188,11 @@ class Logs(unittest.TestCase):
                 u("GET", "search?q=secret+words+here")
                 u("GET", "health")
                 u.raw("GET", "/api/month?m=" + "9" * 9)  # a bad month: a 400, logged
+                for _ in range(100):  # each line is written just after its answer is sent
+                    with open(d + "/log") as f:
+                        if all(x in f.read() for x in ("GET /api/search 200", "GET /api/month 400")):
+                            break
+                    time.sleep(.05)
             finally:
                 p.terminate()
                 p.wait()
