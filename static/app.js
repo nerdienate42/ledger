@@ -958,6 +958,7 @@ function reviewReceipt(x, id, b0, photos, del) {
     <button type="button" class="link" id="addline" ${pump ? 'hidden' : ''}>Add an item</button>
     <div class="thirds" ${pump && !x.extra_cents ? 'hidden' : ''}>${[['tax', 'Tax', part.tax], ['fees', 'Tips and fees', part.fees], ['discount', 'Discounts', part.discount]].map(([n, label, v]) =>
       `<label>${label}<input name="${n}" inputmode="decimal" autocomplete="off" value="${v ? (v / 100).toFixed(2) : ''}" placeholder="0.00"></label>`).join('')}</div>
+    <p class="sub" id="offnote"></p>
     ${x.credit_cents ? `<label class="check"><input type="checkbox" name="countcredit" ${(saved ? x.count_credit !== false : S.user.settings.count_gift_cards !== false) ? 'checked' : ''}><span>Count the ${exact(x.credit_cents)} paid with a gift card as spending<span class="sub hint">Gift cards, store credit and points all count here. Leave this off to count only what was charged.</span></span></label>` : ''}
     <p id="sumline" class="num"></p><p class="sub">${pump ? '' : 'Each category becomes one transaction, with tax, tips and discounts shared between them. '}Ledger learns each item when you save.${x.images ? ' The photo is erased 60 days after scanning; the items stay.' : ''}</p>`, {
     label: saved ? 'Save changes' : 'Save', del, delLabel: saved ? (pump ? 'Delete' : 'Delete receipt') : 'Discard', doneDel: 'Deleted', undo: id && `restore/receipts/${id}`,
@@ -968,7 +969,7 @@ function reviewReceipt(x, id, b0, photos, del) {
       if (items.some(i => !i.amount_cents)) { if ($('#known')) $('#known').open = true; } if (items.some(i => !i.amount_cents)) throw Error('Every item needs an amount, like 12.50.');
       const [tax, fees, discount] = ['tax', 'fees', 'discount'].map(n => signed(fd.get(n)));
       if ([tax, fees, discount].some(Number.isNaN)) throw Error('Enter tax, tips and discounts as amounts, like 3.91.');
-      await api(id ? 'PUT' : 'POST', 'receipts/' + (id || 'manual'), {merchant: fd.get('merchant'), date: fd.get('date'), tax_cents: tax, fees_cents: Math.abs(fees), discount_cents: Math.abs(discount), ...(x.credit_cents ? {credit_cents: x.credit_cents, count_credit: fd.get('countcredit') === 'on'} : {}), account_id: fd.get('account') || null, items: items.map(({k, name, amount_cents, category_id}) => ({k, name, amount_cents, category_id}))}, b0);
+      await api(id ? 'PUT' : 'POST', 'receipts/' + (id || 'manual'), {merchant: fd.get('merchant'), date: fd.get('date'), tax_cents: tax, fees_cents: Math.abs(fees), discount_cents: Math.abs(discount), ...(x.credit_cents ? {credit_cents: x.credit_cents, count_credit: fd.get('countcredit') === 'on'} : {}), account_id: fd.get('account') || null, items: items.map(({k, name, amount_cents, category_id, off_cents}) => ({k, name, amount_cents, category_id, ...(off_cents ? {off_cents} : {})}))}, b0);
       if (x.credit_cents) S.user.settings.count_gift_cards = fd.get('countcredit') === 'on';
       const m = String(fd.get('date')).slice(0, 7);
       if (m !== month) {  // filed under another month, such as an online order from weeks ago: say where it went
@@ -984,6 +985,8 @@ function reviewReceipt(x, id, b0, photos, del) {
     const v = n => signed(f.elements[n].value) || 0;
     const left = items.filter(i => !i.category_id).length, add = items.reduce((t, i) => t + (i.amount_cents || 0), 0) + v('tax') + Math.abs(v('fees')) - Math.abs(v('discount'));
     const fresh = focus ? items.filter(i => !i.known).length : 0;
+    const tied = items.reduce((t, i) => t + (i.off_cents || 0), 0);
+    $('#offnote').textContent = tied ? `Discounts include ${exact(tied)} of savings printed under items. Each comes off its own item's category.` : '';
     $('#unsure').textContent = left ? `${left} item${left === 1 ? ' needs' : 's need'} a category` : '';
     $('#allgood').textContent = !focus || left ? '' : fresh ? `${fresh} item${fresh === 1 ? '' : 's'} to check` : x.duplicate ? '' : '✓ Nothing new here. Check the date and total, then save.';
     const off = x.total_cents ? add - x.total_cents : 0;
@@ -994,7 +997,7 @@ function reviewReceipt(x, id, b0, photos, del) {
     const row = (i, n) => {
       const live = id => !i.category_id && id && data.categories.find(c => c.id === id && !c.archived), g = live(i.guess), g2 = live(i.guess2);
       return `<div class="line ${i.category_id ? '' : 'ask'}" data-n="${n}"><div class="l1"><input name="n" maxlength="80" aria-label="Item" autocomplete="off" value="${esc(i.name)}"><input name="a" inputmode="decimal" aria-label="Amount" autocomplete="off" value="${i.amount_cents ? (i.amount_cents / 100).toFixed(2) : ''}"><button type="button" class="iconbtn" data-rm aria-label="Remove ${esc(i.name)}">${icon('x')}</button></div>
-        ${i.means && norm(i.means) !== norm(i.name) ? `<span class="sub">${esc(i.means)}</span>` : ''}
+        ${i.means && norm(i.means) !== norm(i.name) ? `<span class="sub">${esc(i.means)}</span>` : ''}${i.off_cents ? `<span class="sub">Savings −${exact(i.off_cents)}, in Discounts</span>` : ''}
         <div class="l2"><select name="c" aria-label="Category for ${esc(i.name)}"><option value="">Choose a category…</option>${catOptions(i.category_id, ok)}</select>${g ? `<button type="button" class="mini" data-guess>${esc(catName(g.id).name)}?</button>${g2 ? `<button type="button" class="mini" data-guess2>${esc(catName(g2.id).name)}?</button>` : ''}` : i.by === 'memory' ? '<span class="sub">Remembered</span>' : focus && i.by === 'ai' ? '<span class="sub">New</span>' : ''}</div></div>`;
     };
     const all = items.map((i, n) => [i, n]), look = all.filter(([i]) => !i.known), known = all.filter(([i]) => i.known);
@@ -1006,7 +1009,11 @@ function reviewReceipt(x, id, b0, photos, del) {
   const pick = (n, c) => { Object.assign(items[n], {category_id: c || null, by: null}); const y = $('#sheet').scrollTop; draw(); $('#sheet').scrollTop = y; };
   $('#lines').onclick = e => {
     const n = +e.target.closest('[data-n]')?.dataset.n;
-    if (e.target.closest('[data-rm]')) { items.splice(n, 1); draw(); }
+    if (e.target.closest('[data-rm]')) {
+      const off = items[n].off_cents || 0, d = f.elements.discount;
+      if (off) d.value = (Math.max(0, (signed(d.value) || 0) - off) / 100).toFixed(2);
+      items.splice(n, 1); draw();
+    }
     else if (e.target.closest('[data-guess]')) pick(n, items[n].guess);
     else if (e.target.closest('[data-guess2]')) pick(n, items[n].guess2);
   };

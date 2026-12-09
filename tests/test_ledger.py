@@ -1248,17 +1248,30 @@ class Receipts(Base):
 
     def test_costco_savings_lines(self):
         """Costco prints each instant saving under its item, the minus after the amount. Models list them as items,
-        negative or with the minus lost, and may or may not also give them as the discount: never ask for a category."""
+        negative or with the minus lost, and may or may not also give them as the discount: never ask for a category.
+        Items keep their printed price; the saving is in the discounts, and comes off that item's own category."""
         u = self.user("cora")
         lines = [{"name": "KS BUTTER 4PK", "amount": 13.49}, {"name": "TPD/1234567", "amount": -3.0}, {"name": "BOUNTY 12RL", "amount": 24.99},
-                 {"name": "/1695735", "amount": 5.0}, {"name": "MILK", "amount": 4.0}, {"name": "STORE COUPON", "amount": -1.0}]
+                 {"name": "/1695735", "amount": 5.0}, {"name": "MILK", "amount": 4.0}, {"name": "STORE COUPON", "amount": -1.0}]  # as a real receipt was read
         for discounts in (0, 9.0, 8.5):
             FakeOllama.reply["read"] = lambda b, d=discounts: {"merchant": "COSTCO WHOLESALE", "date": "", "tax": 1.5, "tip_and_fees": 0, "discounts": d,
                                                                  "subtotal": 33.48, "total": 34.98, "items": lines}
-            _, x = self.scan(u)
-            self.assertEqual([(i["name"], i["amount_cents"]) for i in x["items"]], [("KS BUTTER 4PK", 1049), ("BOUNTY 12RL", 1999), ("MILK", 400)], discounts)
-            self.assertEqual((x["discount_cents"], x["tax_cents"], x["extra_cents"]), (100, 150, 50), discounts)  # the coupon is for the whole receipt
-            self.assertIn("$8.00 in all", x["checks"][0])
+            id_, x = self.scan(u)
+            self.assertEqual([(i["name"], i["amount_cents"], i.get("off_cents")) for i in x["items"]],
+                             [("KS BUTTER 4PK", 1349, 300), ("BOUNTY 12RL", 2499, 500), ("MILK", 400, None)], discounts)
+            self.assertEqual((x["discount_cents"], x["tax_cents"], x["extra_cents"]), (900, 150, -750), discounts)
+            self.assertNotIn("checks", x)
+        # saved: each saving comes off its own item's category; the coupon and tax are shared
+        body = {**self.body(x, u.food, u.home, u.food), "tax_cents": 150, "fees_cents": 0, "discount_cents": 900}
+        body["items"] = [{**i, "off_cents": x["items"][n].get("off_cents", 0)} for n, i in enumerate(body["items"])]
+        self.status(u("PUT", "receipts/" + id_, body), 200)
+        spent = lambda: {t["category_id"]: t["amount_cents"] for t in u.month(m=NOW)[1]["transactions"] if t.get("receipt") == id_}
+        self.assertEqual(spent(), {u.food: 1449 + 21, u.home: 1999 + 29})  # 50 of tax less the coupon, in proportion
+        self.assertEqual(self.status(u("GET", "receipts/" + id_), 200)["items"][0]["off_cents"], 300)
+        # discounts changed to less than the savings: everything is shared out in proportion instead
+        self.status(u("PUT", "receipts/" + id_, {**body, "discount_cents": 500}), 200)
+        self.assertEqual(sum(spent().values()), 4248 + 150 - 500)
+        self.assertNotIn("off_cents", self.status(u("GET", "receipts/" + id_), 200)["items"][0])
 
     def test_second_opinion(self):
         u = self.user("kai")
