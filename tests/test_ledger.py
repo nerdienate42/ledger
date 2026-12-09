@@ -1331,7 +1331,7 @@ class Receipts(Base):
         negative or with the minus lost, and may or may not also give them as the discount: never ask for a category."""
         u = self.user("cora")
         lines = [{"name": "KS BUTTER 4PK", "amount": 13.49}, {"name": "TPD/1234567", "amount": -3.0}, {"name": "BOUNTY 12RL", "amount": 24.99},
-                 {"name": "0000356812 / 1695735", "amount": 5.0}, {"name": "MILK", "amount": 4.0}, {"name": "STORE COUPON", "amount": -1.0}]
+                 {"name": "/1695735", "amount": 5.0}, {"name": "MILK", "amount": 4.0}, {"name": "STORE COUPON", "amount": -1.0}]
         for discounts in (0, 9.0, 8.5):
             FakeOllama.reply["read"] = lambda b, d=discounts: {"merchant": "COSTCO WHOLESALE", "date": "", "tax": 1.5, "tip_and_fees": 0, "discounts": d,
                                                                  "subtotal": 33.48, "total": 34.98, "items": lines}
