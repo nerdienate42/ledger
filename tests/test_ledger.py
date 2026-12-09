@@ -23,6 +23,7 @@ import time
 import unittest
 from pathlib import Path
 
+NOW = f"{dt.date.today():%Y-%m}"  # the month that receipts and settings made today land in
 ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -79,8 +80,8 @@ class Client:
     def shared(self):
         return {x["id"]: x for x in self("GET", "state")[1]["shared"]}
 
-    def month(self, bid=""):
-        return self("GET", "month?m=2026-11" + (f"&b={bid}" if bid else ""))
+    def month(self, bid="", m="2026-11"):
+        return self("GET", f"month?m={m}" + (f"&b={bid}" if bid else ""))
 
     def login(self, name, password=None):
         return self("POST", "login", {"username": name, "password": password or name + "-password-1"})
@@ -301,14 +302,14 @@ class History(Base):
     def test_budget_from_income(self):
         u = self.register("inca")
         self.status(u("PUT", "settings", {"budget_cents": 2000}), 200)
-        self.assertNotIn("from_income", u.month()[1]["settings"])
+        self.assertNotIn("from_income", u.month(m=NOW)[1]["settings"])
         self.status(u("PUT", "settings", {"from_income": True}), 200)
-        x = u.month()[1]["settings"]
+        x = u.month(m=NOW)[1]["settings"]
         self.assertEqual((x["from_income"], x["budget_cents"]), (True, 2000))  # the fixed amount is kept, for switching back
         for bad in ("yes", 1, None):
             self.status(u("PUT", "settings", {"from_income": bad}), 400)
         self.status(u("PUT", "settings", {"from_income": False}), 200)
-        self.assertIs(u.month()[1]["settings"]["from_income"], False)
+        self.assertIs(u.month(m=NOW)[1]["settings"]["from_income"], False)
 
     def test_past_months_keep_their_budget(self):
         u, cat = self.start("una")
@@ -881,17 +882,17 @@ class Receipts(Base):
         self.assertEqual((x["status"], x["merchant"], x["date_sure"], x["extra_cents"]), ("review", "Corner Mart", False, 75))
         self.assertEqual([(i["category_id"], i["guess"]) for i in x["items"]], [(u.food, None), (None, u.home), (None, None)])
         self.assertEqual([b["model"] for b in FakeOllama.seen], ["eyes:7b", "words:3b"])
-        self.assertEqual(u.month()[1]["transactions"], [])  # nothing until confirmed
-        self.assertEqual([r["status"] for r in u.month()[1]["receipts"]], ["review"])
+        self.assertEqual(u.month(m=NOW)[1]["transactions"], [])  # nothing until confirmed
+        self.assertEqual([r["status"] for r in u.month(m=NOW)[1]["receipts"]], ["review"])
         r, img = u.raw("GET", f"/api/receipts/{id_}/image/0")
         self.assertEqual((r.getheader("Content-Type").split(";")[0], img), ("image/jpeg", base64.b64decode(self.JPEG)))
         self.status(u("PUT", "receipts/" + id_, self.body(x, u.food, None, u.home)), 400)  # unsure items must be chosen
         self.status(u("PUT", "receipts/" + id_, self.body(x, u.food, u.home, u.home)), 200)
-        tx = {t["category_id"]: t for t in u.month()[1]["transactions"]}
+        tx = {t["category_id"]: t for t in u.month(m=NOW)[1]["transactions"]}
         self.assertEqual((tx[u.food]["amount_cents"], tx[u.home]["amount_cents"]), (420, 1155))  # tax shared, adds up to 15.75
         self.assertEqual([i["name"] for i in tx[u.home]["items"]], ["PAPER TWL", "XQZ 9"])
         self.assertEqual(u("GET", "search?q=xqz")[1]["count"], 1)
-        self.assertEqual(u.month()[1]["receipts"], [])
+        self.assertEqual(u.month(m=NOW)[1]["receipts"], [])
         self.assertEqual(u.raw("GET", f"/api/receipts/{id_}/image/0")[0].status, 200)  # kept for a while
 
     def test_accounts_on_receipts(self):
@@ -929,7 +930,7 @@ class Receipts(Base):
         self.status(u("PUT", "receipts/" + id2, self.body(x, u.food, u.home, u.home)), 200)
         x = u("GET", "receipts/" + id2)[1]
         self.status(u("PUT", "receipts/" + id2, self.body(x, u.home, u.home, u.food)), 200)
-        tx = {t["category_id"]: t["amount_cents"] for t in u.month()[1]["transactions"] if t["receipt"] == id2}
+        tx = {t["category_id"]: t["amount_cents"] for t in u.month(m=NOW)[1]["transactions"] if t["receipt"] == id2}
         self.assertEqual(sum(tx.values()), 1575)
         _, x = self.scan(u)
         self.assertEqual([i["category_id"] for i in x["items"]], [u.home, u.home, u.food])
@@ -1066,7 +1067,7 @@ class Receipts(Base):
                 self.assertEqual((got["status"], got["images"], len(got["items"])), ("review", 0, 3))
                 self.status(u("GET", "receipts/" + failed), 404)
                 self.status(u("POST", f"receipts/{waiting}/scan"), 400)
-                self.assertEqual(len(u.month()[1]["transactions"]), 2)
+                self.assertEqual(len(u.month(m=NOW)[1]["transactions"]), 2)
             finally:
                 p.terminate()
                 p.wait()
@@ -1195,14 +1196,14 @@ class Receipts(Base):
         # saved as three amounts, shared out between categories, and shown again as three
         body = {k: v for k, v in self.body(x, u.food, u.home, u.food).items() if k != "extra_cents"}
         self.status(u("PUT", "receipts/" + x["id"], {**body, "tax_cents": 120, "fees_cents": 500, "discount_cents": 200}), 200)
-        self.assertEqual(sum(t["amount_cents"] for t in u.month()[1]["transactions"]), 1500 + 120 + 500 - 200)
+        self.assertEqual(sum(t["amount_cents"] for t in u.month(m=NOW)[1]["transactions"]), 1500 + 120 + 500 - 200)
         y = u("GET", "receipts/" + x["id"])[1]
         self.assertEqual((y["tax_cents"], y["fees_cents"], y["discount_cents"], y["extra_cents"]), (120, 500, 200, 420))
         for bad in ({"fees_cents": -1}, {"discount_cents": -5}, {"tax_cents": "1"}, {"tax_cents": 10**12}):
             self.status(u("PUT", "receipts/" + x["id"], {**body, "tax_cents": 0, **bad}), 400)
         # a negative tax, on a return
         self.status(u("PUT", "receipts/" + x["id"], {**body, "tax_cents": -50}), 200)
-        self.assertEqual(sum(t["amount_cents"] for t in u.month()[1]["transactions"]), 1450)
+        self.assertEqual(sum(t["amount_cents"] for t in u.month(m=NOW)[1]["transactions"]), 1450)
         # one combined amount, as sent before, still works
         self.status(u("PUT", "receipts/" + x["id"], {**body, "extra_cents": 75}), 200)
         y = u("GET", "receipts/" + x["id"])[1]
@@ -1213,7 +1214,7 @@ class Receipts(Base):
         FakeOllama.reply["read"] = lambda b: {**self.RECEIPT, "kind": "online order", "gift_cards_and_credits": 5}
         id_, x = self.scan(u)
         self.assertEqual(x["credit_cents"], 500)
-        spent = lambda: sum(t["amount_cents"] for t in u.month()[1]["transactions"])
+        spent = lambda: sum(t["amount_cents"] for t in u.month(m=NOW)[1]["transactions"])
         body = self.body(x, u.food, u.home, u.food)
         # only what was charged: the gift card part is shared out between the categories
         self.status(u("PUT", "receipts/" + id_, {**body, "credit_cents": 500, "count_credit": False}), 200)
@@ -1244,6 +1245,20 @@ class Receipts(Base):
 
     def models(self, **kw):
         self.status(self.admin("PUT", "scanning", {"url": self.url, "model": "eyes:7b", "text_model": "words:3b", **kw}), 200)
+
+    def test_costco_savings_lines(self):
+        """Costco prints each instant saving under its item, the minus after the amount. Models list them as items,
+        negative or with the minus lost, and may or may not also give them as the discount: never ask for a category."""
+        u = self.user("cora")
+        lines = [{"name": "KS BUTTER 4PK", "amount": 13.49}, {"name": "TPD/1234567", "amount": -3.0}, {"name": "BOUNTY 12RL", "amount": 24.99},
+                 {"name": "/1695735", "amount": 5.0}, {"name": "MILK", "amount": 4.0}, {"name": "STORE COUPON", "amount": -1.0}]
+        for discounts in (0, 9.0, 8.5):
+            FakeOllama.reply["read"] = lambda b, d=discounts: {"merchant": "COSTCO WHOLESALE", "date": "", "tax": 1.5, "tip_and_fees": 0, "discounts": d,
+                                                                 "subtotal": 33.48, "total": 34.98, "items": lines}
+            _, x = self.scan(u)
+            self.assertEqual([(i["name"], i["amount_cents"]) for i in x["items"]], [("KS BUTTER 4PK", 1049), ("BOUNTY 12RL", 1999), ("MILK", 400)], discounts)
+            self.assertEqual((x["discount_cents"], x["tax_cents"], x["extra_cents"]), (100, 150, 50), discounts)  # the coupon is for the whole receipt
+            self.assertIn("$8.00 in all", x["checks"][0])
 
     def test_second_opinion(self):
         u = self.user("kai")
@@ -1395,14 +1410,14 @@ class Receipts(Base):
         u = self.user("fay")
         id_, x = self.scan(u)
         self.status(u("PUT", "receipts/" + id_, self.body(x, u.food, u.home, u.home)), 200)
-        tx = u.month()[1]["transactions"][0]["id"]
+        tx = u.month(m=NOW)[1]["transactions"][0]["id"]
         self.status(u("DELETE", "transactions/" + tx), 400)
         self.status(u("DELETE", "receipts/" + id_), 200)
-        self.assertEqual(u.month()[1]["transactions"], [])
+        self.assertEqual(u.month(m=NOW)[1]["transactions"], [])
         self.assertEqual([(i["table"], i["amount_cents"]) for i in u("GET", "trash")[1]["items"]], [("receipts", 1575)])
         self.status(u("POST", "restore/transactions/" + tx), 400)
         self.status(u("POST", "restore/receipts/" + id_), 200)
-        self.assertEqual(len(u.month()[1]["transactions"]), 2)
+        self.assertEqual(len(u.month(m=NOW)[1]["transactions"]), 2)
         self.status(u("DELETE", "receipts/" + id_), 200)
         self.status(u("DELETE", "trash"), 200)
         self.assertEqual(self.db("SELECT count(*) FROM receipts WHERE id=?", id_), [(0,)])
@@ -1421,9 +1436,9 @@ class Receipts(Base):
         s = self.new_shared(u, a)
         FakeOllama.reply["sort"] = lambda b: {"items": []}
         sid, x = self.scan(u, s)
-        cat = u.month(s)[1]["categories"][0]["id"]
+        cat = u.month(s, NOW)[1]["categories"][0]["id"]
         self.status(a("PUT", f"receipts/{sid}?b={s}", self.body(x, cat, cat, cat)), 200)
-        self.assertEqual([t["by"] for t in a.month(s)[1]["transactions"] if t.get("receipt")], ["Gil"])
+        self.assertEqual([t["by"] for t in a.month(s, NOW)[1]["transactions"] if t.get("receipt")], ["Gil"])
         self.assertEqual((len(u("GET", f"memory?b={s}")[1]["items"]), a("GET", "memory")[1]["items"]), (3, []))
 
     def test_splitting_and_matching(self):

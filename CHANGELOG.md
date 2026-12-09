@@ -2,6 +2,12 @@
 
 Newest first. Every build is a git tag; "released" means it went to production.
 
+## Build 45 (fix on beta, for v0.4.0)
+No database change.
+
+- Fixed: Costco's instant savings lines (such as `0000402843 /867221 2.00-A`, or `TPD/1234567 3.00-`) could be read as items of their own, asking for a category, and then counted again as a discount. Each is now taken off the item printed above it, however the AI listed it (with or without its minus sign, and whether or not it also reported the total savings). Other coupon and savings lines listed as items become a discount on the whole receipt. The review screen says how much was taken off.
+- Tests no longer assume it's November 2026.
+
 ## v0.4.0-beta.2 (build 39), released 2026-11-28
 No database change.
 
