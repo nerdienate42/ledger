@@ -5,7 +5,8 @@ Newest first. Every build is a git tag; "released" means it went to production.
 ## v0.4.0-beta.5 (build 49), released 2026-12-09
 No database change. Everything in beta.4 below, and:
 
-- Fixed: pressing Try again on a receipt straight after it failed could be ignored, then show "Reading was interrupted". The release checks caught it as a test that sometimes failed.
+- Fixed: a receipt could wrongly show "Reading was interrupted": when Try again was pressed straight after it failed (the new scan was ignored), or when the app checked on it at the moment its scan started or finished. The release checks caught these as tests that sometimes failed.
+- Tests that sometimes failed on a busy server now wait properly (the request log, and two-factor codes near the end of their 30 seconds).
 
 ## v0.4.0-beta.4 (build 48), not released (a release check failed; see beta.5)
 
