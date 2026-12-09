@@ -2,6 +2,12 @@
 
 Newest first. Every build is a git tag; "released" means it went to production.
 
+## Build 46 (development, towards v0.5.0)
+Merges build 45 from beta: the same Costco fix as build 44 below, released on its own for v0.4.0. Nothing else changes.
+
+## Build 45 (fix on beta, for v0.4.0)
+The Costco savings fix (build 44) and the tests' date fix (build 41), on their own for production before v0.5.0.
+
 ## Build 44 (development, towards v0.5.0)
 No database change.
 
