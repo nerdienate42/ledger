@@ -845,6 +845,27 @@ function pieces(c) {
     return t;
   });
 }
+// JPEG for sending, made in the background by the browser (toBlob doesn't hold up the page the way toDataURL does)
+const jpeg = c => new Promise((ok, no) => c.toBlob(b => {
+  if (!b) return no(Error("That photo couldn't be prepared. Try another."));
+  const r = new FileReader(); r.onload = () => ok(r.result.split(',')[1]); r.onerror = () => no(Error("That photo couldn't be prepared.")); r.readAsDataURL(b);
+}, 'image/jpeg', .85));
+// Receipts on their way to the server, shown in the Receipts card until it has them
+// (one that couldn't be sent stays, to try again, until it's sent or removed; only in this page, not saved anywhere)
+let sending = [];
+async function sendReceipt(parts, extra, b0, job = {b: b0, kind: extra.kind || '', parts, extra}) {
+  job.failed = ''; if (!sending.includes(job)) sending.push(job);
+  if (tab === 'overview' && b0 === bid) render();
+  try {
+    await api('POST', 'receipts', {images: (await Promise.all(parts)).flat(), ...extra}, b0);
+    sending = sending.filter(x => x !== job);
+    if (b0 === bid) { toast(extra.kind === 'pump' ? 'Reading the pump' : 'Reading your receipt'); await load(); }
+  } catch (e) {  // nothing changed on the server, which may be out of reach: just show it can be tried again
+    job.failed = e.message;
+    toast(`Couldn't send the ${extra.kind === 'pump' ? 'photo' : 'receipt'}. ${e.message}`, () => sendReceipt(parts, extra, b0, job), 'Try again');
+    if (tab === 'overview' && b0 === bid) render();
+  }
+}
 function scanSheet(kind = '') {
   if (!S.scanning) {
     sheet('Set up scanning first', `<p>To read photos, Ledger needs an AI: an Ollama server on your network, or an online service such as Google Gemini or ChatGPT. ${S.user.is_admin ? "It takes about a minute to connect one." : 'Ask your administrator to set it up in Settings.'}</p><p class="sub">Until then, you can enter a receipt by hand.</p>${S.user.is_admin ? '<button type="button" class="btn" id="goscan">Set up scanning</button>' : ''}<button type="button" class="ghost" id="gohand">Enter by hand</button>`, {});
@@ -860,15 +881,14 @@ function scanSheet(kind = '') {
     label: 'Scan',
     save: async fd => {
       if (!shots.length) throw Error('Add a photo first.');
-      const sent = shots.flatMap(pieces);
-      if (sent.length > MAX_PIECES) throw Error('These screenshots are too long to read together. Remove one, or scan one order at a time.');
-      const b0 = bid, r = await api('POST', 'receipts', {images: sent.map(c => c.toDataURL('image/jpeg', .85).split(',')[1]), ...(pump ? {kind, taken} : {})});
-      $('#sheet').close(); await load();
-      if (b0 === bid) toast(pump ? 'Reading the pump' : 'Reading your receipt');
+      if (shots.reduce((n, x) => n + x.n, 0) > MAX_PIECES) throw Error('These screenshots are too long to read together. Remove one, or scan one order at a time.');
+      // Closes straight away: the photos were prepared as they were added, and they're sent in the background.
+      $('#sheet').close();
+      sendReceipt(shots.map(x => x.parts), pump ? {kind, taken} : {}, bid);
       return true;
     }});
   const draw = () => {
-    $('.shots', f).replaceChildren(...shots.map((c, i) => {
+    $('.shots', f).replaceChildren(...shots.map(({c}, i) => {
       const b = document.createElement('button'); b.type = 'button'; b.className = 'shot'; b.setAttribute('aria-label', `Remove photo ${i + 1}`);
       const t = document.createElement('canvas'); t.height = 220; t.width = Math.round(c.width * 220 / c.height); t.getContext('2d').drawImage(c, 0, 0, t.width, t.height);
       b.append(t, '×'); b.onclick = () => { shots.splice(i, 1); draw(); };
@@ -879,7 +899,13 @@ function scanSheet(kind = '') {
   const addFiles = async files => {
     if (!files.length) return;
     $('.err', f).textContent = '';
-    try { for (const x of [...files].slice(0, most - shots.length)) { shots.push(await shrink(x)); taken = iso(new Date(x.lastModified)); } }
+    try {
+      for (const x of [...files].slice(0, most - shots.length)) {
+        const c = await shrink(x), cut = pieces(c), parts = Promise.all(cut.map(jpeg));
+        parts.catch(() => {});  // reported when it's sent
+        shots.push({c, n: cut.length, parts}); taken = iso(new Date(x.lastModified));
+      }
+    }
     catch (e) { $('.err', f).textContent = e.message; }
     draw();
   };
@@ -891,9 +917,12 @@ function scanSheet(kind = '') {
   document.addEventListener('paste', paste);
 }
 function receiptCard() {
-  if (!data.receipts.length) return '';
+  const going = sending.filter(x => x.b === bid);
+  if (!data.receipts.length && !going.length) return '';
   const text = {reading: 'Reading…', review: 'Ready to review', failed: "Couldn't be read"};
-  return `<section class="card list waiting"><div class="chead"><h2>Receipts</h2></div>${data.receipts.map(x => `<button class="row" data-receipt="${x.id}"><span class="ico">${x.status === 'reading' ? '<span class="spin"></span>' : x.status === 'failed' ? '⚠' : x.kind === 'pump' ? '⛽' : '🧾'}</span><span class="grow"><span class="name">${esc(x.merchant || (x.kind === 'pump' ? 'Gas pump' : 'New receipt'))}</span>${bid ? ` <span class="sub">${esc(x.by)}</span>` : ''}${x.status === 'reading' ? `<span class="prog" data-progress="${x.id}">${bar(x.progress)}<span class="sub">${progressText(x.progress)}</span></span>` : `<br><span class="sub">${text[x.status]}</span>`}</span></button>`).join('')}</section>`;
+  return `<section class="card list waiting"><div class="chead"><h2>Receipts</h2></div>${going.map((x, i) => x.failed
+    ? `<div class="setcat"><button class="row" data-resend="${i}"><span class="ico">⚠</span><span class="grow"><span class="name">${x.kind === 'pump' ? 'Gas pump' : 'New receipt'}</span><br><span class="sub">Couldn't send. Tap to try again</span></span></button><button class="mini danger" data-unsend="${i}">Remove</button></div>`
+    : `<div class="row"><span class="ico"><span class="spin"></span></span><span class="grow"><span class="name">${x.kind === 'pump' ? 'Gas pump' : 'New receipt'}</span><br><span class="sub">Sending…</span></span></div>`).join('')}${data.receipts.map(x => `<button class="row" data-receipt="${x.id}"><span class="ico">${x.status === 'reading' ? '<span class="spin"></span>' : x.status === 'failed' ? '⚠' : x.kind === 'pump' ? '⛽' : '🧾'}</span><span class="grow"><span class="name">${esc(x.merchant || (x.kind === 'pump' ? 'Gas pump' : 'New receipt'))}</span>${bid ? ` <span class="sub">${esc(x.by)}</span>` : ''}${x.status === 'reading' ? `<span class="prog" data-progress="${x.id}">${bar(x.progress)}<span class="sub">${progressText(x.progress)}</span></span>` : `<br><span class="sub">${text[x.status]}</span>`}</span></button>`).join('')}</section>`;
 }
 function progressText(p) {
   if (!p || p.stage === 'queued') return 'Waiting its turn';
@@ -1602,6 +1631,8 @@ $('#app').addEventListener('click', async e => {
   else if (D.shift) { const [y, m] = month.split('-'); month = iso(new Date(y, m - 1 + +D.shift, 1)).slice(0, 7); load(); }
   else if (D.tx) openTx(D.tx);
   else if (D.ovcat) catPurchases(D.ovcat);
+  else if (D.resend) { const x = sending.filter(y => y.b === bid)[D.resend]; if (x) sendReceipt(x.parts, x.extra, x.b, x); }
+  else if (D.unsend) { const x = sending.filter(y => y.b === bid)[D.unsend]; sending = sending.filter(y => y !== x); render(); }
   else if (D.receipt) openReceipt(D.receipt);
   else if (D.account) accountSheet(acct(D.account));
   else if (D.stat) { statView = D.stat; stats = null; render(); loadStats(); }
