@@ -1957,26 +1957,43 @@ def scan_job(bd, id_, config, today, about):
         done_scanning(id_, mine)
 
 
-def start_scan(bd, id_, config, today, about):
+@contextmanager
+def scanning(bd, id_, config, today, about):
+    """Around saving a receipt as "reading": its scan is marked as running before that is saved, so nobody sees it
+    reading with no scan behind it (which shows as interrupted), and starts once it is. Already running: nothing new."""
     with SCAN_LOCK:
-        if id_ in SCANNING:
-            return
-        SCANNING[id_] = {"stage": "queued", "since": time.monotonic(), "n": 0, "of": 0, "took": {},
-                         "kind": about.get("kind", ""), "stages": stages_for(about.get("kind"), config)}
-    threading.Thread(target=scan_job, args=(bd, id_, config, today, about), daemon=True).start()
+        mine = None if id_ in SCANNING else {"stage": "queued", "since": time.monotonic(), "n": 0, "of": 0, "took": {},
+                                             "kind": about.get("kind", ""), "stages": stages_for(about.get("kind"), config)}
+        if mine:
+            SCANNING[id_] = mine
+    try:
+        yield
+    except BaseException:
+        if mine:
+            done_scanning(id_, mine)
+        raise
+    if mine:
+        threading.Thread(target=scan_job, args=(bd, id_, config, today, about), daemon=True).start()
 
 
-def receipt_out(r, x):
+def scans_now():
+    with SCAN_LOCK:
+        return set(SCANNING)
+
+
+def receipt_out(r, x, before):
+    """before: the scans running before r was read. Reading, with no scan running either then or now: it was cut off,
+    e.g. the server restarted. (A scan finishing between the two is in before; one starting is in SCANNING.)"""
     status = r["status"]
-    if status == "reading" and r["id"] not in SCANNING:  # e.g. the server restarted
+    if status == "reading" and r["id"] not in before and r["id"] not in scans_now():
         status, x = "failed", {**x, "error": "Reading was interrupted."}
     return {"id": r["id"], "status": status, "created": r["created"], **x}
 
 
 def pending_receipts(c, bd):
-    times = scan_times(c)
+    times, before = scan_times(c), scans_now()
     return [{**{k: x.get(k) for k in ("id", "status", "created", "merchant", "by", "kind")}, "progress": progress_out(x["id"], times)} for x in (
-        receipt_out(r, open_json(bd["dek"], r["data"], aad("receipts", bd, r["id"]))) for r in c.execute(
+        receipt_out(r, open_json(bd["dek"], r["data"], aad("receipts", bd, r["id"])), before) for r in c.execute(
             "SELECT * FROM receipts WHERE budget_id=? AND deleted IS NULL AND status<>'saved' ORDER BY created", (bd["id"],)).fetchall())]
 
 
@@ -2189,15 +2206,14 @@ def route_receipts(h, c, u, bd, method, path, b, today):
             except (TypeError, ValueError):
                 taken = today
             about.update(kind="pump", taken=(taken if today - dt.timedelta(days=730) <= taken <= today else today).isoformat())
-        with writing(c):
+        id_ = new_id()
+        with scanning(bd, id_, config, today, about), writing(c):
             if c.execute("SELECT count(*) FROM receipts WHERE budget_id=? AND deleted IS NULL AND status<>'saved'", (bd["id"],)).fetchone()[0] >= 20:
                 raise Bad("Review or delete some waiting receipts first.")
-            id_ = new_id()
             c.execute("INSERT INTO receipts(id,budget_id,status,created,data) VALUES(?,?,'reading',?,?)",
                       (id_, bd["id"], int(time.time()), seal_json(bd["dek"], about, aad("receipts", bd, id_))))
             for n, raw in enumerate(images):
                 c.execute("INSERT INTO receipt_images VALUES(?,?,?)", (id_, n, seal(bd["dek"], raw, f"image:{bd['id']}:{id_}:{n}")))
-        start_scan(bd, id_, config, today, about)
         return {"id": id_}
     if (method, path) == ("GET", "/api/receipts"):
         return {"receipts": pending_receipts(c, bd)}
@@ -2217,10 +2233,11 @@ def route_receipts(h, c, u, bd, method, path, b, today):
     if not m:
         raise Bad("Not found.", 404)
     id_, what, n = m.groups()
+    before = scans_now()
     r, x = receipt_row(c, bd, id_)
     if (method, what) == ("GET", None):
         count = c.execute("SELECT count(*) FROM receipt_images WHERE receipt_id=?", (id_,)).fetchone()[0]
-        return {**receipt_out(r, x), "images": count, "progress": progress_out(id_, scan_times(c))}
+        return {**receipt_out(r, x, before), "images": count, "progress": progress_out(id_, scan_times(c))}
     if (method, what) == ("GET", "image") and n:
         i = c.execute("SELECT data FROM receipt_images WHERE receipt_id=? AND n=?", (id_, int(n))).fetchone()
         if not i:
@@ -2236,8 +2253,8 @@ def route_receipts(h, c, u, bd, method, path, b, today):
                 raise Bad("That receipt is already saved.")
             if not c.execute("SELECT 1 FROM receipt_images WHERE receipt_id=?", (id_,)).fetchone():
                 raise Bad("The photo has been erased.")
-            put_receipt(c, bd, id_, "reading", about_of(x))
-        start_scan(bd, id_, config, today, about_of(x))
+            with scanning(bd, id_, config, today, about_of(x)):
+                put_receipt(c, bd, id_, "reading", about_of(x))
         return {"ok": True}
     if (method, what) == ("PUT", None):
         with writing(c):
