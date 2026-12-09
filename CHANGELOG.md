@@ -2,6 +2,18 @@
 
 Newest first. Every build is a git tag; "released" means it went to production.
 
+## Build 50 (development, towards v0.5.0)
+Merges beta.4 and beta.5 from beta. Development already had their changes: build 47 (savings in Discounts) and the fixes below.
+
+- Fixed: a receipt could wrongly show "Reading was interrupted": when Try again was pressed straight after it failed (the new scan was ignored), or when the app checked on it at the moment its scan started or finished.
+- Tests that sometimes failed on a busy server now wait properly (the request log, and two-factor codes near the end of their 30 seconds).
+
+## v0.4.0-beta.5 (build 49), released 2026-12-09
+Build 47's savings change and the fixes in build 50, on their own for v0.4.0.
+
+## v0.4.0-beta.4 (build 48), not released
+Build 47's savings change for v0.4.0; a release check failed, so beta.5 replaced it.
+
 ## Build 47 (development, towards v0.5.0)
 No database change.
 
