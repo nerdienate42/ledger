@@ -2,7 +2,7 @@
 
 Newest first. Every build is a git tag; "released" means it went to production.
 
-## v0.4.1 (build 52)
+## v0.4.1 (build 52), released 2026-12-30
 No database change. Fixes for new installs, and for scanning:
 
 - A new server's first account needs a setup code, so a stranger who finds the server before you can't make themselves administrator. The installer prints it; it's also in the log, or run `sudo ledger setup-code`. Servers that already have accounts aren't affected.
