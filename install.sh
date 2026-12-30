@@ -9,7 +9,7 @@
 #
 # Ledger answers plain HTTP on port 8080. For HTTPS, put your own proxy (Caddy, nginx...) in front: docs/reverse-proxy.md.
 #
-# Afterwards, `ledger` manages it: ledger status, ledger update. Re-running this script repairs settings
+# Afterwards, `ledger` manages it: sudo ledger status, sudo ledger update. Re-running this script repairs settings
 # without touching data.
 set -euo pipefail
 
@@ -141,12 +141,12 @@ LEDGER_REPO=$REPO
 LEDGER_APP=/opt/ledger/app
 EOF
 	[ "$SKIP" = 1 ] && printf 'LEDGER_APP=%s\nLEDGER_DB=%s/ledger.db\nLEDGER_USER=%s\nLEDGER_SYSTEMCTL=none\n' "$APP" "$DATA" "$APPUSER" >> "$CONF"
-	chmod 644 "$CONF"
 else
 	say "Keeping the existing settings in $CONF."
 	PORT=$(sed -n 's/^LEDGER_PORT=//p' "$CONF" | tail -n 1); PORT=${PORT:-8080}
 	BIND=$(sed -n 's/^LEDGER_BIND=//p' "$CONF" | tail -n 1); BIND=${BIND:-127.0.0.1}
 fi
+chmod 600 "$CONF"  # it can hold the proxy's shared secret; also for installs made before v0.4.1
 mkdir -p "$DATA"
 chmod 700 "$DATA"
 [ "$SKIP" = 1 ] || chown "$APPUSER:$APPUSER" "$DATA"
@@ -242,5 +242,6 @@ url="http://${ip:-this-server}"
 [ "$PORT" = 80 ] || url="$url:$PORT"
 echo "  Open: $url"
 echo "  This is plain HTTP. For HTTPS, put your own proxy in front: see docs/reverse-proxy.md."
-echo "  Create the first account straight away: it becomes the administrator."
-echo "  Manage it with: ledger status, sudo ledger update"
+code=$(ledger setup-code 2>/dev/null | sed -n 's/^Setup code for the first account: //p')
+echo "  Create the first account: it becomes the administrator. It asks for this setup code: ${code:-run sudo ledger setup-code}"
+echo "  Manage it with: sudo ledger status, sudo ledger update"

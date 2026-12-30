@@ -74,7 +74,7 @@ curl -fsSL https://raw.githubusercontent.com/nerdienate42/ledger/main/install.sh
 
 It installs what Ledger needs, sets it up as a service, and starts it on port 8080. Running it again later repairs the installation without touching your data. For options (another port, your domain, following beta releases), see the [install guide](docs/install.md).
 
-**2. Create your account.** Open the address the installer prints, such as `http://192.168.1.50:8080`. The first account becomes the administrator, so create it straight away. Ledger then asks for your monthly budget and the categories you spend on. You can change all of it later.
+**2. Create your account.** Open the address the installer prints, such as `http://192.168.1.50:8080`. The first account becomes the administrator, and asks for the setup code the installer printed (`sudo ledger setup-code` shows it again). Ledger then asks for your monthly budget and the categories you spend on. You can change all of it later.
 
 **3. Add it to your phone.** Open Ledger in your phone's browser and add it to your home screen. On an iPhone or iPad that's Share, then Add to Home Screen. It opens full screen, like an app.
 
@@ -92,7 +92,7 @@ When a new release is out, Ledger tells the administrator on the Overview. Updat
 sudo ledger update
 ```
 
-Every update backs up your data first. If the new version doesn't start, Ledger goes back to the old one by itself. `ledger status` shows what's running, and the [install guide](docs/install.md) has the rest, including automatic updates and how to follow beta releases.
+Every update backs up your data first. If the new version doesn't start, Ledger goes back to the old one by itself. `sudo ledger status` shows what's running, and the [install guide](docs/install.md) has the rest, including automatic updates and how to follow beta releases.
 
 ## Your data
 
@@ -117,4 +117,4 @@ More detail: [Security and privacy](docs/security.md) · [Backups and logs](docs
 
 ## License
 
-Ledger is free software under the [GNU Affero General Public License v3.0](LICENSE) (AGPL-3.0-only). You're free to use it, change it and share it. If you run a changed version for other people, offer them its source too.
+Ledger is free software under the [GNU Affero General Public License v3.0](LICENSE) (AGPL-3.0-only). You're free to use it, change it and share it. If you run a changed version for other people, offer them its source too. Settings links to a download of the code that's running, which makes that easy.
