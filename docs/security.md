@@ -62,7 +62,7 @@ Deleted transactions, recurring items and shared budgets can be restored for 30 
 
 ## Reporting a problem
 
-If you find a security problem, please report it privately to the maintainer rather than in a public issue.
+If you find a security problem, please report it privately rather than in a public issue: see [SECURITY.md](../SECURITY.md).
 
 ## Credits
 

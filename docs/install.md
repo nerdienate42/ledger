@@ -10,7 +10,7 @@ As root, or with sudo:
 curl -fsSL https://raw.githubusercontent.com/nerdienate42/ledger/main/install.sh | sudo bash
 ```
 
-Then open the address it prints and **create the first account straight away**: the first account becomes the administrator.
+Then open the address it prints and create the first account, which becomes the administrator. It asks for the **setup code** the installer prints, so nobody else can claim a new server; `sudo ledger setup-code` shows it again.
 
 The script:
 
@@ -53,7 +53,7 @@ These are written to /etc/ledger/ledger.env. Re-running the script keeps that fi
 Releases are git tags: `vX.Y.Z` on the main channel, plus `vX.Y.Z-beta.N` on the beta channel (see [release-policy.md](release-policy.md)). Once a day, the server checks for a newer one.
 
 - **In the app**: Settings > Admin > Updates shows the version, the newest release and when it last checked. *Check now* and *Update to …* do what they say. The overview also tells the administrator when an update is available.
-- **On the server**: `ledger status`, `sudo ledger check`, `sudo ledger update`.
+- **On the server**: `sudo ledger status`, `sudo ledger check`, `sudo ledger update`.
 
 ### Main or beta
 Every release runs as a beta first (`v0.4.0-beta.1`, `-beta.2`, …) and later becomes a main release (`v0.4.0`). The administrator chooses which to follow in Settings > Admin > Updates > Channel, or with `sudo ledger channel beta` / `sudo ledger channel main`.
@@ -73,6 +73,7 @@ The app itself never runs git or changes its own files. A request from Settings 
 
 - `sudo ledger restore` lists backups; `sudo ledger restore FILE` replaces all data with one, after saving the current data.
 - `sudo ledger reset-password USERNAME` gives a temporary password, for accounts with encryption off.
+- `sudo ledger setup-code` shows the code that creating the first account needs.
 - Backups are on the same disk as the data. Copy /var/lib/ledger/backups somewhere else too, or set `LEDGER_BACKUP_DIR` in /etc/ledger/ledger.env to a mounted network share.
 
 ## Settings

@@ -9,6 +9,7 @@
   ledger channel [main|beta]     show or change which releases to follow
   ledger restore [FILE]          list backups, or replace all data with one
   ledger reset-password USER     a temporary password, for accounts with encryption off
+  ledger setup-code              the code that creating the first account needs
 
 Releases are git tags: vX.Y.Z on the main channel, and also vX.Y.Z-beta.N on the beta channel.
 """
@@ -37,6 +38,8 @@ def config():
             k, sep, v = line.strip().partition("=")
             if sep and not k.startswith("#"):
                 c[k.strip()] = v.strip().strip('"')
+    except PermissionError:  # the settings can hold a secret, so only root reads them
+        sys.exit("Run this with sudo.")
     except OSError:
         sys.exit(f"Ledger isn't installed here ({CONF} is missing). Use install.sh first.")
     return c
@@ -220,6 +223,20 @@ def switch_to(tag):
     (Path(C["LEDGER_APP"]) / "VERSION").write_text(tag + "\n")
 
 
+def refresh_command():
+    """This command is a copy of the release's ops/ledger: bring it up to date too, for new commands and fixes."""
+    new, me = Path(C["LEDGER_APP"]) / "ops/ledger", Path(__file__).resolve()
+    try:
+        if me == new.resolve() or me.read_bytes() == new.read_bytes():
+            return
+        tmp = me.with_name(".ledger.new")
+        tmp.write_bytes(new.read_bytes())
+        tmp.chmod(0o755)
+        tmp.replace(me)  # at once, so it's never half written
+    except OSError as e:
+        say(f"Ledger itself is up to date, but its `ledger` command couldn't be replaced: {e}")
+
+
 def update(target=None, yes=False):
     # A lock file root owns; the data folder's would be the app user's to point elsewhere.
     with open("/run/lock/ledger-update.lock" if os.geteuid() == 0 else state_path().with_name("update.lock"), "w") as lock:
@@ -252,6 +269,8 @@ def update(target=None, yes=False):
         except subprocess.CalledProcessError:
             ok = False
         if ok:
+            if not old or not TAG.fullmatch(old) or key(target) > key(old):  # going back keeps the newer one
+                refresh_command()
             save_state(status="idle", message=f"Updated to {target}", updated=int(time.time()))
             say(f"Ledger is now {target}. Backup from before the update: {saved}")
             return True
@@ -309,7 +328,7 @@ def as_app(*args):
 
 def main(argv):
     cmd, rest = (argv[0] if argv else "status"), argv[1:]
-    if (cmd in ("update", "restore", "reset-password", "requested", "check", "switch") or cmd == "channel" and rest) and os.geteuid() != 0 and C["LEDGER_SYSTEMCTL"] == "systemctl":
+    if (cmd in ("update", "restore", "reset-password", "setup-code", "requested", "check", "switch") or cmd == "channel" and rest) and os.geteuid() != 0 and C["LEDGER_SYSTEMCTL"] == "systemctl":
         sys.exit("Run this with sudo.")
     if cmd == "status":
         try:
@@ -371,6 +390,8 @@ def main(argv):
             return as_app("restore", rest[0])
         finally:
             systemctl("start", C["LEDGER_SERVICE"])
+    if cmd == "setup-code":
+        return as_app("setup-code")
     if cmd == "reset-password" and rest:
         return as_app("reset-password", rest[0])
     say(__doc__.strip())
