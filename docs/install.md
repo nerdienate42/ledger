@@ -48,10 +48,6 @@ curl -fsSL https://raw.githubusercontent.com/nerdienate42/ledger/main/install.sh
 
 These are written to /etc/ledger/ledger.env. Re-running the script keeps that file, so change it there afterwards.
 
-### While the repository is private
-
-`curl` and `git clone` need access to a private repository. Until it's public, either copy install.sh to the server and pass `--repo` with an address this server can read (for example `git@github.com:nerdienate42/ledger.git` with a deploy key in root's ~/.ssh), or clone it yourself and run `sudo bash install.sh --repo <that address>`.
-
 ## Updates
 
 Releases are git tags: `vX.Y.Z` on the main channel, plus `vX.Y.Z-beta.N` on the beta channel (see [release-policy.md](release-policy.md)). Once a day, the server checks for a newer one.
