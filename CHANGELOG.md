@@ -7,7 +7,8 @@ No database change. Fixes for new installs, and for scanning:
 
 - A new server's first account needs a setup code, so a stranger who finds the server before you can't make themselves administrator. The installer prints it; it's also in the log, or run `sudo ledger setup-code`. Servers that already have accounts aren't affected.
 - The source download in Settings now includes every file, including passkeys.py.
-- install.sh makes /etc/ledger/ledger.env readable only by root, since it can hold the proxy's shared secret. If you installed v0.4.0, run the installer again to do the same. `ledger status` now needs sudo.
+- install.sh makes /etc/ledger/ledger.env readable only by root, since it can hold the proxy's shared secret. `ledger status` now needs sudo.
+- Updating Ledger now updates the `ledger` command too. Before, it stayed at the version first installed. **If you installed v0.4.0, run the installer again once** to get the new command and make the settings file private; your data and settings are kept.
 - Pressing Scan no longer holds the screen while the photo uploads: it's sent in the background, and the Receipts card shows "Sending…". If it can't be sent, the card keeps it to try again, as long as Ledger stays open.
 - A receipt could, very rarely, show "Reading was interrupted" for a moment as its scan finished.
 

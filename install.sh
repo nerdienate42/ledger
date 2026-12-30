@@ -154,6 +154,7 @@ chmod 700 "$DATA"
 # ---------- the command, and the release
 install -D -m 755 "$APP/ops/ledger" "$BIN/ledger"
 release=$(LEDGER_CONF=$CONF python3 -I "$BIN/ledger" switch ${VERSION_WANTED:+"$VERSION_WANTED"}) || fail "Couldn't find a release to install."
+install -m 755 "$APP/ops/ledger" "$BIN/ledger"  # that release's own
 say "Installed $release."
 chmod -R go+rX "$APP"
 
