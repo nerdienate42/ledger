@@ -1,97 +1,113 @@
 # Ledger
-An open-source personal budgeting app. Python + SQLite, no build step.
-Needs `python3-cryptography`. For HTTPS, a reverse proxy such as Caddy.
 
-## Install
-On a Debian 12+ or Ubuntu 22.04+ server:
+**A simple, private budget for you and your household, on a server you own.**
+
+Ledger is a budgeting app you run yourself. Set a monthly spending budget, sort what you spend into categories, and see at a glance how much is left. Snap a photo of a receipt and Ledger can fill in the items for you. It works in any browser, looks at home on a phone, and you can add it to your home screen like an app.
+
+There are no subscriptions, no ads, no bank logins and no tracking. Your budget lives in one small database on your own machine, and it goes nowhere you didn't send it.
+
+## What it does
+
+### Budgeting
+- **A monthly spending budget**: a fixed amount, or whatever income comes in that month.
+- **Categories and sub-categories**, each with its own budget if you want one, and progress bars that show how you're doing.
+- **Temporary categories** for a trip or a one-off project. They disappear after the month you choose, and stay in the months you used them.
+- **Changes don't rewrite history**: raise a budget from next month, and past months keep the budget they had.
+- **Merge categories** when two turn out to be the same thing.
+
+### Tracking spending
+- **Quick to add**: expenses and income, with a note, a date and the card or account you paid with.
+- **Recurring transactions** (rent, subscriptions, paychecks) add themselves, with an Upcoming list so nothing surprises you.
+- **Payment accounts**: see what you spent on each card, bank account or cash.
+- **Search and filters** across everything you've recorded.
+- **Undo** a deletion, or restore it from Recently deleted for 30 days.
+
+### Receipt scanning (optional)
+- **Photograph a receipt** and Ledger reads the store, the date and every item, then splits them across your categories, tax and discounts included.
+- **Screenshots of online orders** work too: Amazon, delivery apps, order confirmation emails.
+- **Gas pumps**: take a photo of the pump's display after filling up.
+- **It learns**: once you've put an item in a category, it remembers for next time, so reviewing gets quicker.
+- **You always check before anything is saved.** Entering a receipt by hand works without any AI at all.
+- Scanning uses AI models on your own [Ollama](https://ollama.com) server, so receipts stay on your network. See [Receipt scanning](docs/receipts.md).
+
+### Seeing where it goes
+- **Overview**: what's left this month, income, what you saved, and every category at a glance.
+- **Stats**: trends month by month, spending by category, store, item and day of the week, your largest purchases, and spending on each account.
+
+### Sharing
+- **Everyone gets their own private budget.** Invite family or roommates with a link.
+- **Shared budgets** for things you pay for together, alongside each person's own.
+
+### Privacy and security
+- **Encryption, if you want it**: each person can encrypt their budget so only their password (or recovery code) can open it, not even the server's administrator.
+- **Passkeys**: sign in with Face ID, Touch ID, Windows Hello or your phone's screen lock instead of a password.
+- **App lock**: ask for Face ID or the password whenever Ledger is opened on a device.
+- **Two-factor sign-in** with an authenticator app, for anyone who wants it, or required for everyone.
+- **Security alerts** when a new device signs in or a password changes.
+
+### Looking after itself
+- **Daily backups**, checked and kept for 30 days, with a warning if they ever stop.
+- **One-tap updates** from Settings. Ledger backs up first, and goes back by itself if an update doesn't start.
+- **Notifications** on your phone when a receipt is ready to review.
+- **Light and dark mode**, and a layout made for phones first that still feels right on a tablet or laptop.
+
+## What you need
+
+- **A small Debian 12+ or Ubuntu 22.04+ machine with systemd**: a virtual machine, a container (such as a Proxmox LXC), or a spare computer. Ledger is light: 512 MB of memory is plenty, and it needs only a little disk space, plus room for your receipt photos and backups.
+- **Optional, for HTTPS and your own web address**: a domain name and a reverse proxy such as [Caddy](https://caddyserver.com). Ledger works without one on your home network. You'll want one for passkeys, Face ID and notifications, and before letting it be reached from outside your home.
+- **Optional, for receipt scanning**: an [Ollama](https://ollama.com) server, ideally on a computer with a graphics card.
+
+## Setting it up
+
+**1. Install.** On the server, run:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/nerdienate42/ledger/main/install.sh | sudo bash
 ```
 
-Then open the address it prints (port 8080) and create the first account, which becomes the administrator. Updates come from Settings > Admin or `sudo ledger update`, following main or beta releases. Ledger doesn't install a proxy; for HTTPS, put your own in front, such as Caddy ([docs/reverse-proxy.md](docs/reverse-proxy.md)). Options are in [docs/install.md](docs/install.md).
+It installs what Ledger needs, sets it up as a service, and starts it on port 8080. Running it again later repairs the installation without touching your data. For options (another port, your domain, following beta releases), see the [install guide](docs/install.md).
 
-## This server
-The development server runs two instances side by side, set up by hand rather than with install.sh. Each serves plain HTTP itself; HTTPS for production comes from the owner's reverse proxy on another machine, which points at port 80.
+**2. Create your account.** Open the address the installer prints, such as `http://192.168.1.50:8080`. The first account becomes the administrator, so create it straight away. Ledger then asks for your monthly budget and the categories you spend on. You can change all of it later.
 
-| | Production | Development |
-|---|---|---|
-| Address | http://HOST (port 80), and the domain through the owner's proxy | http://HOST:8082 |
-| Settings | /etc/ledger/ledger.env | /etc/ledger/ledger-dev.env |
-| Code | /opt/ledger/prod -> releases/<tag> | /opt/ledger/dev (git) |
-| Data | /var/lib/ledger-prod | /var/lib/ledger-dev |
-| Service / user | ledger@prod / ledger-prod | ledger@dev / ledger-dev |
+**3. Add it to your phone.** Open Ledger in your phone's browser and add it to your home screen. On an iPhone or iPad that's Share, then Add to Home Screen. It opens full screen, like an app.
 
-## Working on Ledger
-Changes move from `development` (the development instance) to `beta` (production here) to `main` (published). See [docs/release-policy.md](docs/release-policy.md) for branches, version numbers and fixes.
+**4. Invite people.** In Settings > Admin > People, *Invite someone* makes a link to send them. To share a budget, open Settings > Sharing.
 
-- Work happens in /opt/ledger/dev, normally on `development` or a feature branch from it. `systemctl restart ledger@dev` after changing server.py; static files are live. The development instance runs whatever is checked out there.
-- Tests: `python3 -m unittest discover -s tests`.
-- Release to production: `ledger-deploy --check TAG`, then `ledger-deploy TAG`, for a `vX.Y.Z-beta.N` tag on `beta`.
-- Promote to main (the owner's decision): `ledger-promote TAG`.
-- The commands are installed from ops/ with `sudo ops/install-tools`, so a branch checked out for development never changes how releases work.
-- Schema changes: append to MIGRATIONS in server.py.
-- Reset dev: `systemctl stop ledger@dev; rm /var/lib/ledger-dev/ledger.db*; systemctl start ledger@dev`
+**5. Give it HTTPS (recommended).** Point a reverse proxy at Ledger and tell Ledger your domain. The [reverse proxy guide](docs/reverse-proxy.md) has a ready-made Caddy setup, and covers nginx and Cloudflare.
 
-## Receipt scanning
-Optional. The administrator enters an Ollama address in Settings and picks a vision model to read photos, and optionally another model to choose categories. Photos go from the browser to Ledger to Ollama, and are erased after 60 days; the items stay. Without Ollama, receipts can be entered by hand. Nothing is saved until someone reviews it.
+**6. Set up receipt scanning (optional).** Install [Ollama](https://ollama.com) on a machine with a graphics card, and let it accept connections from your network (`OLLAMA_HOST=0.0.0.0`). Then in Ledger, open Settings > Receipts and press *Set up scanning*, enter Ollama's address, and press Install on the recommended models. Ledger asks Ollama to download them. See [Receipt scanning](docs/receipts.md).
 
-Tested with made-up receipts and pumps: qwen3.5:9b to read, ministral-3:8b to choose categories, and qwen3.5:9b as the second opinion worked best. With a second opinion, items are only filled in where both models agree. Ollama must accept connections from this server (OLLAMA_HOST=0.0.0.0).
+## Keeping it up to date
 
-Settings can ask Ollama to download models. It only does so when the administrator presses Install.
+When a new release is out, Ledger tells the administrator on the Overview. Update from Settings > Admin > Updates, or on the server with:
 
-Screenshots of online orders work too: an order's page on a website or in an app, or a confirmation email. Ledger records the site (such as Amazon) as the store and the day the order was placed, and leaves out recommended products, refunded items and anything listed only as savings. A screenshot of several orders, such as an order history, is turned away; scan one order at a time. Long screenshots are sent in overlapping pieces, because vision models misread or fail on very tall images. Where part of an order was paid with a gift card, store credit or points, the review screen asks whether that part counts as spending, starting with each person's last choice.
+```sh
+sudo ledger update
+```
 
-## Sessions and alerts
-A sign-in lasts 30 days at most, and ends sooner if the device isn't used for 14 days. A long-lived cookie with a random id marks each browser, so the first sign-in from a new one can trigger a security alert; only its hash is stored.
+Every update backs up your data first. If the new version doesn't start, Ledger goes back to the old one by itself. `ledger status` shows what's running, and the [install guide](docs/install.md) has the rest, including automatic updates and how to follow beta releases.
 
-## App lock
-Optional per device, in Settings > General: ask for Face ID, Touch ID or the password every time Ledger opens, or after 1, 5 or 15 minutes away. The server enforces it: a locked device gets no budget data, however the page is reloaded, until it unlocks with one of the account's passkeys or the password. When Ledger is put away with "every time" on, the page is covered at once, so the phone's app switcher doesn't show it. The last-active times are kept in memory, so after a restart every device with app lock starts locked.
+## Your data
 
-## Two-factor sign-in
-Optional per person (Settings > General), or required for everyone (Settings > Admin). The secret and backup codes are sealed with the account's data key. A recovery code also turns it off; the administrator can turn it off for someone, but still can't sign in as them. After 10 failed sign-ins in a day, an account makes each further try wait, doubling from a minute up to an hour, wherever it comes from. The QR code is drawn by qrcode-generator 1.4.4 (MIT).
+- **It stays on your server.** Ledger doesn't track you or report back to anyone. It only reaches out to:
+  - GitHub, once a day, to check for a new release;
+  - your Ollama server, if you set up scanning;
+  - your phone's notification service, if you turn notifications on. Messages are encrypted, so Apple or Google can't read them.
+- **Backups** are made every day in `/var/lib/ledger/backups`. They're on the same disk as your data, so copy them somewhere else too, such as a NAS. `sudo ledger restore` brings one back.
+- **Forgot a password?** If encryption is off, the administrator can run `sudo ledger reset-password USERNAME`. If it's on, only your recovery code can get you back in. That's the point of encryption, so keep the code somewhere safe.
 
-## Passkeys (Face ID and Touch ID)
-Optional per person, in Settings > General. A passkey signs in without the password: Face ID, Touch ID, Windows Hello, an Android screen lock or a security key confirms it's you, so it counts as two factors and no authenticator code is asked for. They're saved in the device's password manager (iCloud Keychain on Apple devices), so they reach a person's other devices too.
+More detail: [Security and privacy](docs/security.md) · [Backups and logs](docs/backups-and-logs.md)
 
-- Passkeys belong to a web address, so Ledger must be opened at its domain name with HTTPS, such as https://ledger.example.com. They don't work at an IP address, and one made at one address doesn't work at another.
-- For accounts with encryption on, the passkey also unlocks the data, using the WebAuthn PRF extension: the passkey gives Ledger a secret, which seals a copy of the account's data key. That needs iOS or iPadOS 18, a current Mac, or a recent Chrome or password manager; elsewhere Ledger says it can't, and the password still works. Turning encryption on removes passkeys that can't unlock.
-- Only the public key is stored, and the sealed data key for encrypted accounts. No attestation is checked, so any passkey provider works.
-- Adding one needs the current password, and sends a security alert. Removing one in Ledger doesn't delete it from the device's passwords.
+## Documentation
 
-## Notifications
-Optional, per device, in Settings > General. They use Web Push, so the page must be HTTPS with a certificate the device trusts (your own domain, or Ledger's certificate installed on the device), and this server needs to reach the internet. On iPhones and iPads, Ledger must be added to the home screen. Messages are encrypted for the device; Apple, Google, Mozilla or Microsoft carry them without being able to read them, but can see that a message was sent and from which internet address.
-
-## Backups
-Ledger backs itself up every day, checks each copy, and keeps 30 days in a `backups` folder beside the database (/var/lib/ledger-prod/backups). It also makes a copy before upgrading the database or restoring. Settings shows the status, and warns the administrator if backups stop.
-
-- `ledger-restore prod` lists backups; `ledger-restore prod FILE` restores one, after saving the current data. Everyone is signed out, and passwords and memberships return to how they were.
-- LEDGER_BACKUP_DIR moves them, for example to a mounted NAS; LEDGER_BACKUP_DAYS changes how long they're kept (0 turns them off). Set these in /etc/ledger/ledger.env.
-- Backups on the same disk don't survive losing the disk, so keep a copy elsewhere.
-- Deleted transactions, recurring items and shared budgets can be restored in the app for 30 days, then are erased.
-- Data from deleted accounts stays in backups until they expire. Unencrypted accounts can be read from a backup.
-
-## Security
-- No proxy is bundled, and none is needed: Ledger serves plain HTTP itself. For HTTPS, put a reverse proxy in front (docs/reverse-proxy.md); Ledger only believes forwarded addresses and HTTPS from a proxy on the same machine or at LEDGER_PROXY_IP.
-- LEDGER_PROXY_ONLY=1 makes Ledger answer only its proxy (and its own machine), and LEDGER_PROXY_SECRET has the proxy prove itself with a header too (docs/reverse-proxy.md). Ledger won't start with settings that would lock everyone out.
-- Cookies ignore ports, so two instances at one address see each other's cookies; each only reads its own names (ledger-prod, ledger-dev). A separate domain name per instance keeps them fully apart.
-- Each account has a random AES-256-GCM data key, wrapped by password and recovery code (scrypt) and by session tokens. Amounts, dates, notes, categories, payment accounts, receipts and settings are encrypted; names, usernames and the month of each transaction are not.
-- No one can reset a password without the recovery code.
-- A shared budget has its own key, handed over inside the invitation link. Removing a member ends their access through the app, but does not change the key.
-- HTTPS is off by default and can be required at first setup or in Settings. Plain-HTTP sessions use a separate cookie and are revoked when HTTPS becomes required.
-- Encryption is each person's choice (off by default). When off, the data key is stored beside the data, so treat the database as readable. Turning it back on doesn't protect older backups.
-- `ledger-reset-password prod NAME` resets an account that has encryption off.
-
-## Logs
-Ledger writes to the system journal: `journalctl -u ledger@prod` here, or `journalctl -u ledger` on installed servers.
-
-- A line per request: method, path, status, time taken, size and the visitor's address. Never query strings (which hold searches), request bodies or cookies. Health checks are only logged when slow or failing.
-- When a request takes longer than LEDGER_SLOW seconds (10 by default), what every thread is doing at that moment, so a stuck request shows what it's waiting for.
-- Receipt scans, notifications and backups: how long they took and how they ended. Errors with their full details.
-- LEDGER_LOG=slow keeps only slow requests and errors; LEDGER_LOG=off turns this log off.
-
-## Behind your own domain
-To reach Ledger at your own domain through Caddy, nginx or Cloudflare, see [docs/reverse-proxy.md](docs/reverse-proxy.md). In short: point the proxy at port 80, put the domain and the proxy's address in /etc/ledger/ledger.env, and restart.
+- [Install guide](docs/install.md): options, updates, main and beta releases, uninstalling
+- [Reverse proxy](docs/reverse-proxy.md): HTTPS and your own domain with Caddy, nginx or Cloudflare
+- [Receipt scanning](docs/receipts.md): setting up Ollama, which models work best, and what Ledger can read
+- [Security and privacy](docs/security.md): encryption, passkeys, app lock, two-factor sign-in, notifications
+- [Backups and logs](docs/backups-and-logs.md)
+- [Development](docs/development.md): working on Ledger, tests, and how releases are made
+- [Changelog](CHANGELOG.md)
 
 ## License
-AGPL-3.0-only, see LICENSE. Anyone who runs a modified version for others must offer them its source; Settings links to /source.tar.gz, which is built from the running code.
+
+Ledger is free software under the [GNU Affero General Public License v3.0](LICENSE) (AGPL-3.0-only). You're free to use it, change it and share it. If you run a changed version for other people, offer them its source too. Ledger makes that easy: Settings links to a download of the exact code that's running.
