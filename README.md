@@ -21,15 +21,12 @@ I built it for myself with Claude in November and thought I'd share it with whoe
 - **A monthly spending budget**: a fixed amount, or whatever income comes in that month.
 - **Categories and sub-categories**, each with its own budget if you want one, and progress bars that show how you're doing.
 - **Temporary categories** for a trip or a one-off project. They disappear after the month you choose, and stay in the months you used them.
-- **Changes don't rewrite history**: raise a budget from next month, and past months keep the budget they had.
-- **Merge categories** when two turn out to be the same thing.
 
 ### Tracking spending
 - **Quick to add**: expenses and income, with a note, a date and the card or account you paid with.
 - **Recurring transactions** (rent, subscriptions, paychecks) add themselves, with an Upcoming list so nothing surprises you.
 - **Payment accounts**: see what you spent on each card, bank account or cash.
 - **Search and filters** across everything you've recorded.
-- **Undo** a deletion, or restore it from Recently deleted for 30 days.
 
 ### Receipt scanning (optional)
 - **Photograph a receipt** and Ledger reads the store, the date and every item, then splits them across your categories, tax and discounts included.
@@ -52,7 +49,6 @@ I built it for myself with Claude in November and thought I'd share it with whoe
 - **Passkeys**: sign in with Face ID, Touch ID, Windows Hello or your phone's screen lock instead of a password.
 - **App lock**: ask for Face ID or the password whenever Ledger is opened on a device.
 - **Two-factor sign-in** with an authenticator app, for anyone who wants it, or required for everyone.
-- **Security alerts** when a new device signs in or a password changes.
 
 ### Looking after itself
 - **Daily backups**, checked and kept for 30 days, with a warning if they ever stop.
