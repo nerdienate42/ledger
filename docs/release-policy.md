@@ -27,7 +27,7 @@ ledger-deploy --check v0.4.0-beta.1
 ledger-deploy v0.4.0-beta.1
 ```
 - **Tags:** `vX.Y.Z-beta.N`, counting up from 1 for each beta of the same version.
-- **`ledger-deploy` checks it.** It only releases tags on `beta`, runs the tests first, backs up the production database, and goes back to the previous release if the new one doesn't start. Going back to an earlier release that ran here before is also allowed.
+- **`ledger-deploy` checks it.** It only releases tags on `beta` (including a main release once `main` is merged into `beta`), runs the tests first, backs up the production database, and goes back to the previous release if the new one doesn't start. Going back to an earlier release that ran here before is also allowed.
 
 ## Promoting to main
 **This is the owner's decision.** There's no minimum time on beta: promote when you're confident it works the way you want. A few weeks of daily use without new problems, including at least one month-end, is a good sign, but it's guidance, not a rule.

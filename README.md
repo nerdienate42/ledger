@@ -6,6 +6,8 @@ Ledger is a budgeting app you run yourself. Set a monthly spending budget, sort 
 
 There are no subscriptions, no ads, no bank logins and no tracking. Your budget lives in one small database on your own machine, and it goes nowhere you didn't send it.
 
+I built it for myself with Claude in November and thought I'd share it with whoever might find it useful. I know there are tons of free and paid budgeting apps, but I was never really impressed with the ones I tried so I decided to make that worked for me. It's free and fully open-source!
+
 <p align="center">
   <img src="docs/images/overview.png" width="31%" alt="The Overview on a phone: what's left to spend this month, income, and a progress bar for each category">
   <img src="docs/images/review.png" width="31%" alt="Reviewing a scanned receipt: the store, date and account, and each item with its category">
@@ -20,15 +22,12 @@ There are no subscriptions, no ads, no bank logins and no tracking. Your budget 
 - **Categories and sub-categories**, each with its own budget if you want one, and progress bars that show how you're doing.
 - **Temporary categories** for a trip or a one-off project. They disappear after the month you choose, and stay in the months you used them.
 - **Your own order**: drag categories into the order you like.
-- **Changes don't rewrite history**: raise a budget from next month, and past months keep the budget they had.
-- **Merge categories** when two turn out to be the same thing.
 
 ### Tracking spending
 - **Quick to add**: expenses and income, with a note, a date and the card or account you paid with.
 - **Recurring transactions** (rent, subscriptions, paychecks) add themselves, with an Upcoming list so nothing surprises you.
 - **Payment accounts**: see what you spent on each card, bank account or cash.
 - **Search and filters** across everything you've recorded.
-- **Undo** a deletion, or restore it from Recently deleted for 30 days.
 
 ### Receipt scanning (optional)
 - **Photograph a receipt** and Ledger reads the store, the date and every item, then splits them across your categories, tax and discounts included.
@@ -51,7 +50,6 @@ There are no subscriptions, no ads, no bank logins and no tracking. Your budget 
 - **Passkeys**: sign in with Face ID, Touch ID, Windows Hello or your phone's screen lock instead of a password.
 - **App lock**: ask for Face ID or the password whenever Ledger is opened on a device.
 - **Two-factor sign-in** with an authenticator app, for anyone who wants it, or required for everyone.
-- **Security alerts** when a new device signs in or a password changes.
 
 ### Looking after itself
 - **Daily backups**, checked and kept for 30 days, with a warning if they ever stop.
