@@ -2,6 +2,25 @@
 
 Newest first. Every build is a git tag; "released" means it went to production.
 
+## v0.5.0-beta.1 (build 54), released 2027-01-01
+No database change. Covers builds 41 to 54, below. New since v0.4.1:
+
+- Scanning can use an online AI instead of Ollama: Google Gemini, OpenAI, or another service that accepts OpenAI's requests.
+- Tap a category on the Overview to see what was bought in it that month.
+- Put categories in your own order: Budget, then Reorder.
+- Categories without a budget show their share of the month's budget.
+- The lock screen asks for Face ID or Touch ID by itself, and its button is within reach of a thumb.
+- A scanned receipt's account is chosen while reviewing it, filled in from the card's digits.
+
+### Build 54
+From a review before release:
+
+- An online AI's API key is never passed on if the service redirects somewhere else.
+- Reordering keeps up with a quick flick, instead of moving one place.
+- Choosing another AI while Ledger is still connecting to the first no longer shows the first one's models.
+- Tapping the biometrics button repeatedly no longer starts several requests at once.
+- Long model lists, such as OpenRouter's, are no longer cut short at 400.
+
 ## Build 53 (development, towards v0.5.0)
 No database change. Merges v0.4.1 from main. Most of its fixes came from here; new to development:
 

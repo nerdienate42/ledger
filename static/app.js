@@ -214,6 +214,7 @@ function lockView() {
     asking?.abort(); asking = new AbortController();
     const {signal} = asking;
     await pending;  // the browser allows one request at a time: let the cancelled one finish
+    if (signal.aborted) return;  // tapped again meanwhile: that one goes ahead
     $('.err', f).textContent = '';
     let done;
     pending = new Promise(r => done = r);
@@ -1169,6 +1170,7 @@ async function scanningSheet() {
     try {
       const prov = f.elements.provider.value, cloud = prov !== 'ollama';
       const r = await api('POST', 'scanning/models', {provider: prov, url: f.elements.url.value, key: f.elements.key.value}), eyes = r.models.filter(m => m.vision !== false);
+      if (!f.isConnected || f.elements.provider.value !== prov) return;  // closed, or another AI chosen meanwhile
       if (prov === 'ollama' || prov === 'other') f.elements.url.value = r.url;
       const gone = cur => cur && !r.models.some(m => m.name === cur);
       const opts = (l, cur) => (gone(cur) ? `<option value="${esc(cur)}" selected>${esc(cur)} (not on the server)</option>` : '') + l.map(m => `<option ${m.name === cur ? 'selected' : ''}>${esc(m.name)}</option>`).join('');
@@ -1470,10 +1472,11 @@ function reorderSheet() {
       if (prev && y < mid(prev)) prev.before(item);
       else if (next && y > mid(next)) next.after(item);
     };
-    const edge = () => {  // held near the top or bottom of the sheet: scroll it, faster closer to the edge
+    const edge = () => {  // follow the finger; held near the top or bottom of the sheet: scroll it, faster closer to the edge
       if (!on) return;
       const r = box.getBoundingClientRect(), up = r.top + 70 - y, down = y - (r.bottom - 70);
-      if (up > 0 || down > 0) { box.scrollTop += up > 0 ? -Math.min(up, 70) / 4 : Math.min(down, 70) / 4; place(); }
+      if (up > 0 || down > 0) { box.scrollTop += up > 0 ? -Math.min(up, 70) / 4 : Math.min(down, 70) / 4; }
+      place();  // every frame, so it catches up after a quick flick
       requestAnimationFrame(edge);
     };
     const id = e.pointerId, go = ev => { if (ev.pointerId === id) { y = ev.clientY; place(); } };

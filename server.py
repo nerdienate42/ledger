@@ -67,7 +67,7 @@ def check_proxy_settings():
         sys.exit("LEDGER_PROXY_ONLY needs LEDGER_PROXY_IP, the proxy's address. For a proxy on this machine, set LEDGER_BIND=127.0.0.1 instead.")
 UPDATES = Path(os.environ.get("LEDGER_UPDATES") or Path(DB).resolve().parent / "update.json")  # written by the `ledger` command
 HOSTS |= {h for h in re.split(r"[ ,]+", os.environ.get("LEDGER_DOMAIN", "").lower()) if h}
-VERSION, BUILD = "0.5.0", 53  # VERSION: the release being worked towards; BUILD: up by one for every build handed over
+VERSION, BUILD = "0.5.0", 54  # VERSION: the release being worked towards; BUILD: up by one for every build handed over
 SESSION_DAYS = 30  # at most, however often it's used
 IDLE_DAYS = 14  # a device unused this long signs in again
 TRUST_DAYS = 30  # "don't ask for a code on this device"
