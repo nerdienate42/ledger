@@ -25,6 +25,7 @@ import sys
 import tarfile
 import threading
 import time
+import traceback
 from contextlib import closing, contextmanager
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -34,6 +35,7 @@ from urllib.parse import parse_qsl
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+import passkeys
 import push
 import receipts
 import twofactor
@@ -45,15 +47,34 @@ DB = os.environ.get("LEDGER_DB", str(ROOT / "dev.db"))
 HOSTS = set(os.environ.get("LEDGER_HOSTS", "localhost,ledger,ledger.local,ledger.lan").split(","))
 HTTPS_PORT = os.environ.get("LEDGER_HTTPS_PORT", "443")
 PROXY_IP = os.environ.get("LEDGER_PROXY_IP", "")  # an outer reverse proxy, if any
+BIND = os.environ.get("LEDGER_BIND", "127.0.0.1")  # 0.0.0.0 when another machine's proxy connects directly
+# Only serve the proxy: anyone else reaching Ledger directly, by IP address, gets a page pointing to its web address.
+PROXY_ONLY = os.environ.get("LEDGER_PROXY_ONLY", "") == "1"
+# Optional: the proxy also sends this in X-Ledger-Proxy, so its address alone isn't enough to be believed.
+PROXY_SECRET = os.environ.get("LEDGER_PROXY_SECRET", "")
+
+
+def check_proxy_settings():
+    """Settings that would lock everyone out, or trust no one they meant to, stop Ledger from starting."""
+    if PROXY_IP:
+        try:
+            ipaddress.ip_address(PROXY_IP)
+        except ValueError:
+            sys.exit(f"LEDGER_PROXY_IP should be the proxy's IP address, like 192.168.1.10, not {PROXY_IP!r}.")
+    if PROXY_SECRET and len(PROXY_SECRET) < 16:
+        sys.exit("LEDGER_PROXY_SECRET should be at least 16 characters; a random one: python3 -c 'import secrets; print(secrets.token_urlsafe(24))'")
+    if PROXY_ONLY and not PROXY_IP and BIND not in ("127.0.0.1", "::1", "localhost"):
+        sys.exit("LEDGER_PROXY_ONLY needs LEDGER_PROXY_IP, the proxy's address. For a proxy on this machine, set LEDGER_BIND=127.0.0.1 instead.")
+UPDATES = Path(os.environ.get("LEDGER_UPDATES") or Path(DB).resolve().parent / "update.json")  # written by the `ledger` command
 HOSTS |= {h for h in re.split(r"[ ,]+", os.environ.get("LEDGER_DOMAIN", "").lower()) if h}
-VERSION, BUILD = "0.3.4", 22  # bump BUILD for every build handed over for review
+VERSION, BUILD = "0.4.0", 49  # VERSION: the release being worked towards; BUILD: up by one for every build handed over
 SESSION_DAYS = 30  # at most, however often it's used
 IDLE_DAYS = 14  # a device unused this long signs in again
 TRUST_DAYS = 30  # "don't ask for a code on this device"
 ACCOUNT_FREE_FAILS, ACCOUNT_MAX_WAIT = 10, 3600  # per account, from anywhere: then waits double from a minute up to an hour
 INVITE_DAYS = 7
 TRASH_DAYS = 30
-PHOTO_DAYS = 14  # receipt photos; the items read from them are kept
+PHOTO_DAYS = 60  # receipt photos; the items read from them are kept
 MAX_UPLOAD = 12_000_000
 MAX_CENTS = 10**11
 BACKUPS = Path(os.environ.get("LEDGER_BACKUP_DIR") or Path(DB).resolve().parent / "backups")
@@ -61,6 +82,44 @@ BACKUP_DAYS = int(os.environ.get("LEDGER_BACKUP_DAYS") or 30)  # 0 turns daily b
 
 
 # ---------- database ----------
+# ---------- logs, to the system journal (journalctl -u ledger) ----------
+# requests: a line per request; slow: only slow requests and errors; off. Never query strings (searches), bodies or cookies.
+LOG = os.environ.get("LEDGER_LOG", "requests")
+SLOW = float(os.environ.get("LEDGER_SLOW", "10"))  # seconds before a request is reported as stuck, with what every thread is doing
+ACTIVE, ACTIVE_LOCK = {}, threading.Lock()  # thread id -> request in progress
+
+
+def log(*parts):
+    if LOG != "off":
+        print(*parts, flush=True)
+
+
+def thread_dump():
+    """What every thread is doing, to find what a stuck request is waiting for."""
+    names = {t.ident: t.name for t in threading.enumerate()}
+    with ACTIVE_LOCK:
+        doing = {k: f"{v['method']} {v['path']}" for k, v in ACTIVE.items()}
+    out = []
+    for tid, frame in sys._current_frames().items():
+        if tid == threading.get_ident():
+            continue
+        out.append(f"--- thread {names.get(tid, tid)}{' handling ' + doing[tid] if tid in doing else ''}\n" + "".join(traceback.format_stack(frame)[-20:]))
+    return "\n".join(out)
+
+
+def watchdog():
+    while True:
+        time.sleep(2)
+        now = time.monotonic()
+        with ACTIVE_LOCK:
+            stuck = [v for v in ACTIVE.values() if not v["reported"] and now - v["start"] > SLOW]
+            for v in stuck:
+                v["reported"] = True
+        for v in stuck:
+            if LOG != "off":
+                print(f"SLOW: {v['method']} {v['path']} from {v['ip']} still running after {now - v['start']:.0f}s. Every thread:\n{thread_dump()}", flush=True)
+
+
 def connect():
     c = sqlite3.connect(DB, timeout=10, isolation_level=None)
     c.row_factory = sqlite3.Row
@@ -171,8 +230,20 @@ def m10(c):
     c.execute("CREATE TABLE throttle(key BLOB PRIMARY KEY, fails INTEGER NOT NULL, last INTEGER NOT NULL)")
 
 
+def m11(c):
+    # Passkeys. key is the public key; wrapped is the account's data key sealed with what the passkey gives
+    # back (PRF), so it can unlock an encrypted account. Without PRF, it can only sign in to an unencrypted one.
+    c.execute("""CREATE TABLE passkeys(id BLOB PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                 key BLOB NOT NULL, count INTEGER NOT NULL, wrapped BLOB, name TEXT NOT NULL, created INTEGER NOT NULL, used INTEGER)""")
+
+
+def m12(c):
+    # App lock, chosen per device: lock after this many seconds away (0: whenever Ledger is closed or put away).
+    c.execute("ALTER TABLE devices ADD COLUMN lock_after INTEGER")
+
+
 # Append new migrations; never edit one that has been deployed.
-MIGRATIONS = [m1, m2, m3, m4, m5, m6, m7, m8, m9, m10]
+MIGRATIONS = [m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12]
 
 
 def init_db():
@@ -203,6 +274,10 @@ def empty_expired_trash(c):
 def trash_loop():
     while True:
         time.sleep(3600)
+        with LOCK_GUARD:  # app lock's last-active times: sessions idle for a day are locked anyway
+            for k in [k for k, v in SEEN.items() if v < time.time() - 86400]:
+                SEEN.pop(k)
+                LOCKED.discard(k)
         try:
             with closing(connect()) as c:
                 empty_expired_trash(c)
@@ -266,9 +341,11 @@ def daily_backup():
         with closing(connect()) as c:
             if not c.execute("SELECT 1 FROM users").fetchone():
                 return
-        snapshot()
+        began = time.monotonic()
+        made = snapshot()
         prune()
         backup_error = None
+        log(f"Backup made in {time.monotonic() - began:.1f}s: {made}")
     except Exception as e:
         backup_error = str(e) or repr(e)
         print("Backup failed:", backup_error, file=sys.stderr, flush=True)
@@ -463,6 +540,7 @@ def limit_keys(ip, name):
 def start_session(h, c, uid, dek):
     token = secrets.token_urlsafe(32)
     now = int(time.time())
+    unlock_session(sha("id:" + token))
     c.execute("INSERT INTO sessions(hash,user_id,wrapped,expires,https,used) VALUES(?,?,?,?,?,?)",
               (sha("id:" + token), uid, seal(sha("key:" + token), dek, "session:" + uid), now + SESSION_DAYS * 86400, int(h.https()), now))
     return token
@@ -666,6 +744,154 @@ def login_code(h, c, b):
     return {"ok": True}
 
 
+# ---------- passkeys ----------
+CHALLENGES, CHALLENGE_LOCK = {}, threading.Lock()  # challenge -> what it's for, until it's used or expires
+
+
+def passkey_site(h):
+    """(site, origin) for this request. Passkeys belong to a name, never an IP address, and need HTTPS or localhost."""
+    host = h.headers.get("Host", "").strip().lower()
+    name = re.sub(r":\d+$", "", host).strip("[]")
+    try:
+        ipaddress.ip_address(name)
+        is_ip = True
+    except ValueError:
+        is_ip = False
+    if is_ip or not name:
+        raise Bad("Passkeys need Ledger's web address, such as ledger.example.com, not an IP address.")
+    if not h.https() and name != "localhost":
+        raise Bad("Passkeys need a secure connection (HTTPS).")
+    return name, ("https://" if h.https() else "http://") + host
+
+
+def new_challenge(what):
+    raw = passkeys.b64u(os.urandom(32))
+    with CHALLENGE_LOCK:
+        now = time.time()
+        for k in [k for k, v in CHALLENGES.items() if v["until"] < now]:
+            CHALLENGES.pop(k)
+        if len(CHALLENGES) > 1000:
+            raise Bad("Too many sign-ins at once. Try again in a minute.", 429)
+        CHALLENGES[raw] = {**what, "until": now + 300}
+    return raw
+
+
+def take_challenge(client_json, kind, **match):
+    """The challenge the browser signed, used once."""
+    try:
+        got = json.loads(client_json).get("challenge")
+    except (ValueError, AttributeError):
+        got = None
+    with CHALLENGE_LOCK:
+        x = CHALLENGES.pop(got, None) if isinstance(got, str) else None
+    if not x or x["until"] < time.time() or x["kind"] != kind or any(x.get(k) != v for k, v in match.items()):
+        raise Bad("That took too long, or was already used. Try again.", 410)
+    return got, x
+
+
+def prf_key(b):
+    raw = passkeys.unb64u(b["prf"]) if isinstance(b.get("prf"), str) else None
+    return hashlib.sha256(b"Ledger passkey key" + raw).digest() if raw and len(raw) == 32 else None
+
+
+def passkey_list(c, uid):
+    return [{"id": passkeys.b64u(r["id"]), "name": r["name"], "created": r["created"], "used": r["used"], "unlocks": r["wrapped"] is not None}
+            for r in c.execute("SELECT * FROM passkeys WHERE user_id=? ORDER BY created", (uid,))]
+
+
+def route_passkeys(h, c, u, method, path, b):
+    uid = u["id"]
+    if (method, path) == ("GET", "/api/passkeys"):
+        return {"passkeys": passkey_list(c, uid)}
+    if (method, path) == ("POST", "/api/passkeys/new"):
+        recheck(h, c, u, secret(b, "current"))
+        site, origin = passkey_site(h)
+        have = [passkeys.b64u(r[0]) for r in c.execute("SELECT id FROM passkeys WHERE user_id=?", (uid,))]
+        if len(have) >= 20:
+            raise Bad("That's the most passkeys an account can have. Remove one first.")
+        return {"options": {
+            "challenge": new_challenge({"kind": "create", "uid": uid, "site": site, "origin": origin}),
+            "rp": {"id": site, "name": "Ledger"},
+            "user": {"id": passkeys.b64u(uid.encode()), "name": u["username"], "displayName": u["name"]},
+            "pubKeyCredParams": [{"type": "public-key", "alg": a} for a in passkeys.ALGORITHMS],
+            "authenticatorSelection": {"residentKey": "required", "requireResidentKey": True, "userVerification": "required"},
+            "attestation": "none", "timeout": 120000,
+            "excludeCredentials": [{"type": "public-key", "id": x} for x in have],
+            "extensions": {"credProps": True, "prf": {"eval": {"first": passkeys.b64u(passkeys.PRF_INPUT)}}}}}
+    if (method, path) == ("POST", "/api/passkeys"):
+        if not isinstance(b.get("attestation"), str) or not isinstance(b.get("client"), str):
+            raise Bad("Invalid request.")
+        client = passkeys.unb64u(b["client"])
+        _, x = take_challenge(client, "create", uid=uid)
+        try:
+            got = passkeys.check_created(passkeys.unb64u(b["attestation"], 16384), client, json.loads(client)["challenge"], x["origin"], x["site"])
+        except (passkeys.Invalid, ValueError, KeyError):
+            raise Bad("That passkey couldn't be added. Try again.")
+        key = prf_key(b)
+        if u["encrypted"] and not key:
+            raise Bad("This device can't use a passkey to unlock encrypted data. On an iPhone or iPad, that needs iOS 18 or later; "
+                      "elsewhere, try Safari, Chrome or a password manager such as iCloud Keychain.")
+        name = got["provider"] or device_name(self_agent(h))
+        with writing(c):
+            if c.execute("SELECT 1 FROM passkeys WHERE id=?", (got["id"],)).fetchone():
+                raise Bad("That passkey is already added.")
+            c.execute("INSERT INTO passkeys(id,user_id,key,count,wrapped,name,created) VALUES(?,?,?,?,?,?,?)",
+                      (got["id"], uid, got["key"], got["count"], key and seal(key, u["dek"], f"passkey:{uid}:{passkeys.b64u(got['id'])}"), name, int(time.time())))
+        if u["settings"].get("signin_alerts", True):
+            alert(uid, "A passkey was added to Ledger", f"{name} can now sign in to your account, added on {device_name(self_agent(h))}.")
+        return {"passkeys": passkey_list(c, uid)}
+    m = re.fullmatch(r"/api/passkeys/([A-Za-z0-9_-]{16,1400})", path)
+    if m and method == "DELETE":
+        with writing(c):
+            if not c.execute("DELETE FROM passkeys WHERE id=? AND user_id=?", (passkeys.unb64u(m[1]), uid)).rowcount:
+                raise Bad("Not found.", 404)
+        return {"passkeys": passkey_list(c, uid)}
+    raise Bad("Not found.", 404)
+
+
+def passkey_start(h):
+    site, origin = passkey_site(h)
+    return {"options": {"challenge": new_challenge({"kind": "get", "site": site, "origin": origin}), "rpId": site,
+                        "userVerification": "required", "timeout": 120000, "allowCredentials": [],
+                        "extensions": {"prf": {"eval": {"first": passkeys.b64u(passkeys.PRF_INPUT)}}}}}
+
+
+def passkey_signin(h, c, b):
+    keys = limit_keys(h.ip(), "passkey")
+    LIMIT.attempt(*keys)
+    if not all(isinstance(b.get(k), str) for k in ("id", "authenticator", "client", "signature")):
+        raise Bad("Invalid request.")
+    client = passkeys.unb64u(b["client"])
+    challenge, x = take_challenge(client, "get")
+    r = c.execute("SELECT p.*, u.username, u.open_key FROM passkeys p JOIN users u ON u.id=p.user_id WHERE p.id=?", (passkeys.unb64u(b["id"]),)).fetchone()
+    if not r:
+        raise Bad("This passkey isn't on this Ledger any more. Sign in with your password, then add it again.", 403)
+    try:
+        count = passkeys.check_used(r["key"], passkeys.unb64u(b["authenticator"]), client, passkeys.unb64u(b["signature"]), challenge, x["origin"], x["site"])
+    except passkeys.Invalid:
+        raise Bad("That passkey couldn't be checked. Try again.", 403)
+    if count and r["count"] and count <= r["count"]:  # a copied security key; synced passkeys always say 0
+        raise Bad("That passkey looks like a copy, so it can't be used. Sign in with your password.", 403)
+    key, dek = prf_key(b), None
+    if key and r["wrapped"]:
+        try:
+            dek = unseal(key, r["wrapped"], f"passkey:{r['user_id']}:{b['id']}")
+        except InvalidTag:
+            dek = None
+    dek = dek or r["open_key"]
+    if not dek:
+        raise Bad("This passkey can't unlock your encrypted data on this device. Sign in with your password.", 403)
+    account_check(c, r["username"])
+    LIMIT.clear(*keys)
+    with writing(c):
+        c.execute("UPDATE passkeys SET count=?,used=? WHERE id=?", (count, int(time.time()), r["id"]))
+        if key and not r["wrapped"] and r["open_key"]:  # learned to unlock, for if encryption is turned on later
+            c.execute("UPDATE passkeys SET wrapped=? WHERE id=?", (seal(key, dek, f"passkey:{r['user_id']}:{b['id']}"), r["id"]))
+        h.set_token = start_session(h, c, r["user_id"], dek)
+        check_device(h, c, r["user_id"], dek)
+    return {"ok": True}
+
+
 def require_2fa(c):
     r = c.execute("SELECT value FROM config WHERE key='require_2fa'").fetchone()
     return bool(r and r["value"] == "1")
@@ -802,6 +1028,7 @@ def set_encryption(h, c, u, b):
     rsalt, rwrapped = wrap(norm_recovery(code), u["id"], "recovery", dek)
     with writing(c):
         c.execute("UPDATE users SET open_key=NULL,rsalt=?,rwrapped=? WHERE id=?", (rsalt, rwrapped, u["id"]))
+        c.execute("DELETE FROM passkeys WHERE user_id=? AND wrapped IS NULL", (u["id"],))  # they couldn't unlock the data
     c.execute("PRAGMA wal_checkpoint(TRUNCATE)")  # don't leave the key in the write-ahead log
     return {"recovery": code}
 
@@ -818,8 +1045,86 @@ def session_user(h, c):
     if (r["used"] or 0) < time.time() - 3600:  # at most hourly, to keep writes rare
         c.execute("UPDATE sessions SET used=? WHERE hash=?", (int(time.time()), sha("id:" + token)))
     dek = unseal(sha("key:" + token), r["wrapped"], "session:" + r["id"])
+    device = h.device_id()
+    d = device and c.execute("SELECT lock_after FROM devices WHERE user_id=? AND hash=?", (r["id"], sha("device:" + device))).fetchone()
     return {"id": r["id"], "username": r["username"], "name": r["name"], "is_admin": bool(r["is_admin"]), "encrypted": bool(r["encrypted"]), "totp_on": bool(r["totp_on"]), "dek": dek,
-            "settings": open_json(dek, r["settings"], "settings:" + r["id"])}
+            "settings": open_json(dek, r["settings"], "settings:" + r["id"]), "session": sha("id:" + token), "lock_after": d["lock_after"] if d else None}
+
+
+# ---------- app lock ----------
+# When each session last did something, and which were locked on purpose. In memory: after a restart, every session
+# with app lock on starts locked, which is the safe way round.
+SEEN, LOCKED, LOCK_GUARD = {}, set(), threading.Lock()
+LOCK_CHOICES = (0, 60, 300, 900)
+IDLE_LOCK = 900  # with "every time", also after this long untouched, in case closing the app didn't reach the server
+
+
+def unlock_session(key):
+    with LOCK_GUARD:
+        LOCKED.discard(key)
+        SEEN[key] = time.time()
+
+
+def is_locked(u):
+    if u["lock_after"] is None:
+        return False
+    with LOCK_GUARD:
+        seen = SEEN.get(u["session"])
+        return u["session"] in LOCKED or seen is None or time.time() - seen > (u["lock_after"] or IDLE_LOCK)
+
+
+def route_lock(h, c, u, method, path, b):
+    if (method, path) == ("POST", "/api/lock"):  # the app was put away
+        if u["lock_after"] is not None:
+            with LOCK_GUARD:
+                LOCKED.add(u["session"])
+        return {"ok": True}
+    if (method, path) == ("PUT", "/api/lock"):
+        after = b.get("after")
+        if after is not None and (type(after) is not int or after not in LOCK_CHOICES):
+            raise Bad("Invalid request.")
+        device = h.device_id()
+        with writing(c):
+            if not device or not c.execute("UPDATE devices SET lock_after=? WHERE user_id=? AND hash=?", (after, u["id"], sha("device:" + device))).rowcount:
+                raise Bad("Sign out and in again on this device first.")
+        unlock_session(u["session"])
+        return {"ok": True}
+    if (method, path) == ("POST", "/api/unlock"):
+        try:
+            recheck(h, c, u, secret(b, "password"))
+        except Bad as e:
+            raise Bad("That password is wrong.", 403) if e.code == 403 else e
+        unlock_session(u["session"])
+        return {"ok": True}
+    if (method, path) == ("POST", "/api/unlock/start"):
+        site, origin = passkey_site(h)
+        ids = [passkeys.b64u(r[0]) for r in c.execute("SELECT id FROM passkeys WHERE user_id=?", (u["id"],))]
+        if not ids:
+            raise Bad("This account has no passkeys. Unlock with your password.")
+        return {"options": {"challenge": new_challenge({"kind": "unlock", "uid": u["id"], "site": site, "origin": origin}), "rpId": site,
+                            "userVerification": "required", "timeout": 120000, "allowCredentials": [{"type": "public-key", "id": x} for x in ids]}}
+    if (method, path) == ("POST", "/api/unlock/passkey"):
+        keys = limit_keys(h.ip(), "unlock:" + u["id"])
+        LIMIT.attempt(*keys)
+        if not all(isinstance(b.get(k), str) for k in ("id", "authenticator", "client", "signature")):
+            raise Bad("Invalid request.")
+        client = passkeys.unb64u(b["client"])
+        challenge, x = take_challenge(client, "unlock", uid=u["id"])
+        r = c.execute("SELECT * FROM passkeys WHERE id=? AND user_id=?", (passkeys.unb64u(b["id"]), u["id"])).fetchone()
+        if not r:
+            raise Bad("That passkey isn't one of yours on this Ledger.", 403)
+        try:
+            count = passkeys.check_used(r["key"], passkeys.unb64u(b["authenticator"]), client, passkeys.unb64u(b["signature"]), challenge, x["origin"], x["site"])
+        except passkeys.Invalid:
+            raise Bad("That passkey couldn't be checked. Try again.", 403)
+        if count and r["count"] and count <= r["count"]:
+            raise Bad("That passkey looks like a copy, so it can't be used. Unlock with your password.", 403)
+        with writing(c):
+            c.execute("UPDATE passkeys SET count=?,used=? WHERE id=?", (count, int(time.time()), r["id"]))
+        LIMIT.clear(*keys)
+        unlock_session(u["session"])
+        return {"ok": True}
+    raise Bad("Not found.", 404)
 
 
 # ---------- budget data ----------
@@ -933,6 +1238,34 @@ def route_shared(c, u, method, path, b):
     raise Bad("Not found.", 404)
 
 
+# ---------- updates ----------
+# Installs made with install.sh have a `ledger` command, run by root, that checks GitHub and updates. It writes
+# what it finds to UPDATES; the app only reads that, and asks for a check or an update by leaving a request file.
+def update_state():
+    try:
+        x = json.loads(UPDATES.read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(x, dict):
+        return None
+    out = {k: x.get(k) for k in ("current", "latest", "channel", "checked", "status", "message", "auto")}
+    out["available"] = bool(x.get("latest") and x.get("latest") != x.get("current") and x.get("newer"))
+    out["requested"] = (UPDATES.parent / "update-request").exists()
+    return out
+
+
+def request_update(action, channel=None):
+    if action == "channel" and channel in ("main", "beta"):
+        action = "channel " + channel
+    elif action not in ("check", "update"):
+        raise Bad("Invalid request.")
+    if not update_state():
+        raise Bad("Updates on this server are managed another way.", 404)
+    tmp = UPDATES.parent / "update-request.tmp"
+    tmp.write_text(action + "\n")
+    os.replace(tmp, UPDATES.parent / "update-request")  # the `ledger` command acts on this, as root
+
+
 def https_required(c):
     r = c.execute("SELECT value FROM config WHERE key='https_required'").fetchone()
     return bool(r and r["value"] == "1")
@@ -948,7 +1281,7 @@ def source_archive():
     """This exact version's source, which the AGPL entitles users to."""
     out = io.BytesIO()
     with tarfile.open(fileobj=out, mode="w:gz") as t:
-        for f in ("server.py", "receipts.py", "push.py", "twofactor.py", "static", "ops", "tests", "README.md", "CHANGELOG.md", "LICENSE"):
+        for f in ("server.py", "receipts.py", "push.py", "twofactor.py", "static", "ops", "tests", "docs", "README.md", "CHANGELOG.md", "LICENSE"):
             t.add(ROOT / f, "ledger/" + f, filter=lambda i: i if i.isdir() or i.isfile() else None)
     return out.getvalue()
 
@@ -1040,6 +1373,35 @@ def parse_cat(b, parent):
             "limits": {ALWAYS: cents(b.get("limit_cents", 0))}, "parent": parent, "archived": False}
 
 
+def parse_until(b, this, parent=None):
+    """The last month of a temporary category, such as a trip's; None for an ordinary one."""
+    v = b.get("until")
+    if v in (None, ""):
+        return None
+    if parent:
+        raise Bad("Only a main category can be temporary. Its sub-categories end with it.")
+    if not isinstance(v, str) or not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", v):
+        raise Bad("Choose the month it ends after.")
+    if v < this:
+        raise Bad("A temporary category ends this month or later.")
+    return v
+
+
+def end_temporary(c, bd, today):
+    """Temporary categories whose last month is over are archived from the month after, with their sub-categories.
+    They stay in the months they were used, and can be brought back by giving them a later end."""
+    this, cats = today.isoformat()[:7], list_rows(c, bd, "categories")
+    done = {x["id"]: x["until"] for x in cats if x.get("until") and x["until"] < this and not x["archived"] and not x["parent"]}
+    if not done:
+        return
+    now = time.time()
+    with writing(c):
+        for x in cats:
+            until = done.get(x["id"]) or done.get(x["parent"])
+            if until and not x["archived"]:
+                put_cat(c, bd, {**x, "archived": True, "archived_at": now, "archived_m": next_month(until), "ended": True}, x["id"])
+
+
 def add_cat(c, u, b, today):
     parent = b.get("parent")
     if parent is not None:
@@ -1047,7 +1409,8 @@ def add_cat(c, u, b, today):
         if p["parent"] or p["archived"]:
             raise Bad("Sub-categories can't be nested further.")
     x, this = parse_cat(b, parent), today.isoformat()[:7]
-    return put_cat(c, u, {**x, "limits": {this: x["limits"][ALWAYS]}, "created_m": this})  # past months didn't have it
+    until = parse_until(b, this, parent)
+    return put_cat(c, u, {**x, "limits": {this: x["limits"][ALWAYS]}, "created_m": this, **({"until": until} if until else {})})  # past months didn't have it
 
 
 # ---------- payment accounts ----------
@@ -1124,7 +1487,7 @@ def parse_tx(c, u, b, current=None, account=None):
 
 def local_today(q):
     """The browser's date (time zones differ), kept within a day of ours."""
-    now = dt.date.today()
+    now = dt.date.fromisoformat(os.environ["LEDGER_TEST_TODAY"]) if os.environ.get("LEDGER_TEST_TODAY") else dt.date.today()  # tests only
     try:
         d = dt.date.fromisoformat(q.get("today", ""))
     except ValueError:
@@ -1352,8 +1715,8 @@ def vapid_key(c):
 
 def notify(c, uid, message):
     """Send to every device this person turned notifications on for. Returns how many accepted it."""
-    sent = 0
-    for d in c.execute("SELECT * FROM push WHERE user_id=?", (uid,)).fetchall():
+    sent, began, devices = 0, time.monotonic(), c.execute("SELECT * FROM push WHERE user_id=?", (uid,)).fetchall()
+    for d in devices:
         try:
             ok = push.send(d["endpoint"], d["p256dh"], d["auth"], vapid_key(c), message)
         except Exception as e:
@@ -1362,6 +1725,8 @@ def notify(c, uid, message):
         sent += ok is True
         if ok is None:  # that browser unsubscribed
             c.execute("DELETE FROM push WHERE endpoint=?", (d["endpoint"],))
+    if devices:
+        log(f"Notification: {sent} of {len(devices)} device{'s' if len(devices) != 1 else ''} accepted it, in {time.monotonic() - began:.1f}s")
     return sent
 
 
@@ -1477,13 +1842,22 @@ def about_of(x):
     return {k: x[k] for k in ("by", "by_id", "kind", "taken", "account_id") if k in x}
 
 
+def done_scanning(id_, mine):
+    """This scan's mark goes, unless a newer scan of the same receipt has already taken its place."""
+    with SCAN_LOCK:
+        if SCANNING.get(id_) is mine:
+            SCANNING.pop(id_)
+
+
 def scan_job(bd, id_, config, today, about):
     """Runs in the background, holding the budget's key only until it finishes."""
+    with SCAN_LOCK:
+        mine = SCANNING.get(id_)
     try:
         with OLLAMA_SLOT, closing(connect()) as c:
             images = [unseal(bd["dek"], x["data"], f"image:{bd['id']}:{id_}:{x['n']}") for x in
                       c.execute("SELECT n,data FROM receipt_images WHERE receipt_id=? ORDER BY n", (id_,)).fetchall()]
-            progress = track(id_)
+            progress, began = track(id_), time.monotonic()
             try:
                 if not images:
                     raise receipts.ScanError("The photo has been erased.")
@@ -1513,9 +1887,10 @@ def scan_job(bd, id_, config, today, about):
                 return
             except receipts.ScanError as e:
                 status, data = "failed", {"error": str(e)}
-            except Exception as e:
-                print("Scan failed:", repr(e), file=sys.stderr, flush=True)
+            except Exception:
+                print(f"Scan {id_} failed:\n{traceback.format_exc()}", file=sys.stderr, flush=True)
                 status, data = "failed", {"error": "Something went wrong reading the receipt."}
+            log(f"Scan {id_}: {status} after {time.monotonic() - began:.0f}s" + (f" ({data.get('error')})" if status == "failed" else f", {len(data.get('items', ()))} items"))
             with writing(c):
                 r = c.execute("SELECT data FROM receipts WHERE id=? AND deleted IS NULL AND status='reading'", (id_,)).fetchone()
                 if r:
@@ -1526,35 +1901,53 @@ def scan_job(bd, id_, config, today, about):
                             if i.get(k) and i[k] not in live:
                                 i[k] = None
                     put_receipt(c, bd, id_, status, {**about_of(old), **data})
+                # In the same step as the result, so "Try again" straight after a failure starts a new scan
+                done_scanning(id_, mine)
             if r:
                 notify_scan(c, bd, id_, status, data, about)
-    except Exception as e:
-        print("Scan failed:", repr(e), file=sys.stderr, flush=True)
+    except Exception:
+        print(f"Scan {id_} failed:\n{traceback.format_exc()}", file=sys.stderr, flush=True)
     finally:
-        with SCAN_LOCK:
-            SCANNING.pop(id_, None)
+        done_scanning(id_, mine)
 
 
-def start_scan(bd, id_, config, today, about):
+@contextmanager
+def scanning(bd, id_, config, today, about):
+    """Around saving a receipt as "reading": its scan is marked as running before that is saved, so nobody sees it
+    reading with no scan behind it (which shows as interrupted), and starts once it is. Already running: nothing new."""
     with SCAN_LOCK:
-        if id_ in SCANNING:
-            return
-        SCANNING[id_] = {"stage": "queued", "since": time.monotonic(), "n": 0, "of": 0, "took": {},
-                         "kind": about.get("kind", ""), "stages": stages_for(about.get("kind"), config)}
-    threading.Thread(target=scan_job, args=(bd, id_, config, today, about), daemon=True).start()
+        mine = None if id_ in SCANNING else {"stage": "queued", "since": time.monotonic(), "n": 0, "of": 0, "took": {},
+                                             "kind": about.get("kind", ""), "stages": stages_for(about.get("kind"), config)}
+        if mine:
+            SCANNING[id_] = mine
+    try:
+        yield
+    except BaseException:
+        if mine:
+            done_scanning(id_, mine)
+        raise
+    if mine:
+        threading.Thread(target=scan_job, args=(bd, id_, config, today, about), daemon=True).start()
 
 
-def receipt_out(r, x):
+def scans_now():
+    with SCAN_LOCK:
+        return set(SCANNING)
+
+
+def receipt_out(r, x, before):
+    """before: the scans running before r was read. Reading, with no scan running either then or now: it was cut off,
+    e.g. the server restarted. (A scan finishing between the two is in before; one starting is in SCANNING.)"""
     status = r["status"]
-    if status == "reading" and r["id"] not in SCANNING:  # e.g. the server restarted
+    if status == "reading" and r["id"] not in before and r["id"] not in scans_now():
         status, x = "failed", {**x, "error": "Reading was interrupted."}
     return {"id": r["id"], "status": status, "created": r["created"], **x}
 
 
 def pending_receipts(c, bd):
-    times = scan_times(c)
+    times, before = scan_times(c), scans_now()
     return [{**{k: x.get(k) for k in ("id", "status", "created", "merchant", "by", "kind")}, "progress": progress_out(x["id"], times)} for x in (
-        receipt_out(r, open_json(bd["dek"], r["data"], aad("receipts", bd, r["id"]))) for r in c.execute(
+        receipt_out(r, open_json(bd["dek"], r["data"], aad("receipts", bd, r["id"])), before) for r in c.execute(
             "SELECT * FROM receipts WHERE budget_id=? AND deleted IS NULL AND status<>'saved' ORDER BY created", (bd["id"],)).fetchall())]
 
 
@@ -1705,21 +2098,39 @@ def save_receipt(c, bd, u, id_, b):
         a = x.get("amount_cents")
         if type(a) is not int or not 0 < abs(a) <= MAX_CENTS:
             raise Bad("Enter a valid amount for every item.")
-        items.append({"k": x["k"] if type(x.get("k")) is int else -1, "name": text(x.get("name"), 80, True), "amount_cents": a, "category_id": x["category_id"]})
-    extra = b.get("extra_cents", 0)
-    if type(extra) is not int or abs(extra) > MAX_CENTS:
+        off = x.get("off_cents", 0)  # a saving printed under the item, which is part of the discounts
+        items.append({"k": x["k"] if type(x.get("k")) is int else -1, "name": text(x.get("name"), 80, True), "amount_cents": a, "category_id": x["category_id"],
+                      **({"off_cents": off} if type(off) is int and 0 < off < a else {})})
+    credit, count = b.get("credit_cents", old.get("credit_cents", 0)), b.get("count_credit", old.get("count_credit", True))
+    if type(credit) is not int or not 0 <= credit <= MAX_CENTS or type(count) is not bool:
         raise Bad("Enter a valid amount.")
+    if any(k in b for k in ("tax_cents", "fees_cents", "discount_cents")):
+        part = {k: b.get(k, 0) for k in ("tax_cents", "fees_cents", "discount_cents")}
+        # Tax can be negative on a return; fees and discounts are amounts, so the sign is in the sum.
+        if any(type(v) is not int or abs(v) > MAX_CENTS for v in part.values()) or part["fees_cents"] < 0 or part["discount_cents"] < 0:
+            raise Bad("Enter tax, tips and discounts as amounts, like 3.91.")
+        extra = part["tax_cents"] + part["fees_cents"] - part["discount_cents"]
+    else:  # one combined amount, as before build 30
+        extra, part = b.get("extra_cents", 0), {}
+        if type(extra) is not int or abs(extra) > MAX_CENTS:
+            raise Bad("Enter a valid amount.")
+    if sum(x.get("off_cents", 0) for x in items) > part.get("discount_cents", 0):
+        for x in items:  # the discounts were changed to less than the items' savings: share them all out instead
+            x.pop("off_cents", None)
     store = text(b.get("merchant"), 60)
     try:
         date = dt.date.fromisoformat(b["date"]).isoformat()
     except (KeyError, TypeError, ValueError):
         raise Bad("Choose a valid date.")
     try:
-        totals = receipts.split(items, extra)
+        # Paid partly with a gift card or store credit: the person chooses whether that part counts as spending.
+        totals = receipts.split(items, extra - (0 if count else credit))
     except receipts.ScanError as e:
         raise Bad(str(e))
     if any(not 0 < v <= MAX_CENTS for v in totals.values()):
-        raise Bad("Each category's items must add up to more than zero.")
+        raise Bad("Each category's items must add up to more than zero." if count or not credit else "Without the gift card part, each category must still add up to more than zero.")
+    if credit and u["settings"].get("count_gift_cards", True) != count:  # the next receipt starts with the same choice
+        save_settings(c, {"id": u["id"], "dek": u["dek"], "shared": False, "settings": u["settings"]}, count_gift_cards=count)
     learn(c, bd, store, items)
     for k, x in enumerate(items):
         x["k"] = k
@@ -1727,7 +2138,8 @@ def save_receipt(c, bd, u, id_, b):
     by = {"by": old["by"], "by_id": old["by_id"], "account_id": account}
     pump = {k: old[k] for k in ("kind", "fuel") if k in old}
     tx = write_receipt_tx(c, bd, id_, {"merchant": store, "date": date, "items": items, **by, **pump}, totals, old.get("tx", ()))
-    put_receipt(c, bd, id_, "saved", {"merchant": store, "date": date, "items": items, "extra_cents": extra, "tx": tx, **by, **pump})
+    gift = {"credit_cents": credit, "count_credit": count} if credit else {}
+    put_receipt(c, bd, id_, "saved", {"merchant": store, "date": date, "items": items, "extra_cents": extra, **part, "tx": tx, **by, **pump, **gift})
 
 
 def route_receipts(h, c, u, bd, method, path, b, today):
@@ -1748,15 +2160,14 @@ def route_receipts(h, c, u, bd, method, path, b, today):
             except (TypeError, ValueError):
                 taken = today
             about.update(kind="pump", taken=(taken if today - dt.timedelta(days=730) <= taken <= today else today).isoformat())
-        with writing(c):
+        id_ = new_id()
+        with scanning(bd, id_, config, today, about), writing(c):
             if c.execute("SELECT count(*) FROM receipts WHERE budget_id=? AND deleted IS NULL AND status<>'saved'", (bd["id"],)).fetchone()[0] >= 20:
                 raise Bad("Review or delete some waiting receipts first.")
-            id_ = new_id()
             c.execute("INSERT INTO receipts(id,budget_id,status,created,data) VALUES(?,?,'reading',?,?)",
                       (id_, bd["id"], int(time.time()), seal_json(bd["dek"], about, aad("receipts", bd, id_))))
             for n, raw in enumerate(images):
                 c.execute("INSERT INTO receipt_images VALUES(?,?,?)", (id_, n, seal(bd["dek"], raw, f"image:{bd['id']}:{id_}:{n}")))
-        start_scan(bd, id_, config, today, about)
         return {"id": id_}
     if (method, path) == ("GET", "/api/receipts"):
         return {"receipts": pending_receipts(c, bd)}
@@ -1776,10 +2187,11 @@ def route_receipts(h, c, u, bd, method, path, b, today):
     if not m:
         raise Bad("Not found.", 404)
     id_, what, n = m.groups()
+    before = scans_now()
     r, x = receipt_row(c, bd, id_)
     if (method, what) == ("GET", None):
         count = c.execute("SELECT count(*) FROM receipt_images WHERE receipt_id=?", (id_,)).fetchone()[0]
-        return {**receipt_out(r, x), "images": count, "progress": progress_out(id_, scan_times(c))}
+        return {**receipt_out(r, x, before), "images": count, "progress": progress_out(id_, scan_times(c))}
     if (method, what) == ("GET", "image") and n:
         i = c.execute("SELECT data FROM receipt_images WHERE receipt_id=? AND n=?", (id_, int(n))).fetchone()
         if not i:
@@ -1795,8 +2207,8 @@ def route_receipts(h, c, u, bd, method, path, b, today):
                 raise Bad("That receipt is already saved.")
             if not c.execute("SELECT 1 FROM receipt_images WHERE receipt_id=?", (id_,)).fetchone():
                 raise Bad("The photo has been erased.")
-            put_receipt(c, bd, id_, "reading", about_of(x))
-        start_scan(bd, id_, config, today, about_of(x))
+            with scanning(bd, id_, config, today, about_of(x)):
+                put_receipt(c, bd, id_, "reading", about_of(x))
         return {"ok": True}
     if (method, what) == ("PUT", None):
         with writing(c):
@@ -1895,24 +2307,55 @@ def route(h, c, method, path, q, b):
         return login_code(h, c, b)
     if key == ("POST", "/api/recover"):
         return recover(h, c, b)
+    if key == ("POST", "/api/passkeys/signin/start"):
+        return passkey_start(h)
+    if key == ("POST", "/api/passkeys/signin"):
+        try:
+            return passkey_signin(h, c, b)
+        except passkeys.Invalid:
+            raise Bad("Invalid request.")
 
     u = session_user(h, c)
+    locked = bool(u) and is_locked(u)
+    if locked and key == ("GET", "/api/state"):  # only enough to show the lock screen
+        return {"env": ENV, "version": f"{version()} (build {BUILD})" if (ROOT / "VERSION").exists() else f"v{VERSION} (build {BUILD})",
+                "first_run": False, "https": h.https(), "https_required": https_required(c),
+                "user": {"locked": True, "name": u["name"], "username": u["username"], "lock_after": u["lock_after"],
+                         "passkeys": c.execute("SELECT count(*) FROM passkeys WHERE user_id=?", (u["id"],)).fetchone()[0]}}
+    # While locked, only locking, unlocking and signing out. Not changing the lock setting, which would get around it.
+    if locked and key not in (("POST", "/api/unlock"), ("POST", "/api/unlock/start"), ("POST", "/api/unlock/passkey"), ("POST", "/api/logout"), ("POST", "/api/lock")):
+        raise Bad("Ledger is locked. Unlock it to carry on.", 423)
+    if u and not locked:
+        with LOCK_GUARD:
+            SEEN[u["session"]] = time.time()
     if key == ("GET", "/api/state"):
-        return {"env": ENV, "version": f"v{VERSION} (build {BUILD})",
+        return {"env": ENV, "version": f"{version()} (build {BUILD})" if (ROOT / "VERSION").exists() else f"v{VERSION} (build {BUILD})",
                 "first_run": not c.execute("SELECT 1 FROM users").fetchone(),
                 "https_required": https_required(c), "https": h.https(), "https_port": HTTPS_PORT,
                 "backup": backup_state() if u and u["is_admin"] else None,
+                "updates": update_state() if u and u["is_admin"] else None,
                 "shared": shared_budgets(c, u) if u else [],
                 "scanning": bool(u and scan_config(c)),
                 "require_2fa": require_2fa(c),
-                "user": u and {**{k: u[k] for k in ("id", "username", "name", "is_admin", "encrypted", "totp_on", "settings")},
+                "user": u and {**{k: u[k] for k in ("id", "username", "name", "is_admin", "encrypted", "totp_on", "settings", "lock_after")},
+                               "passkeys": c.execute("SELECT count(*) FROM passkeys WHERE user_id=?", (u["id"],)).fetchone()[0],
                                "must_2fa": require_2fa(c) and not u["totp_on"]}}
     if not u:
         raise Bad("Please sign in.", 401)
     if require_2fa(c) and not u["totp_on"] and path not in ("/api/logout", "/api/2fa/start", "/api/2fa/confirm"):
         raise Bad("Set up two-factor sign-in first.", 428)
+    if path == "/api/lock" or path.startswith("/api/unlock"):
+        try:
+            return route_lock(h, c, u, method, path, b)
+        except passkeys.Invalid:
+            raise Bad("Invalid request.")
     if path.startswith("/api/2fa/"):
         return route_2fa(h, c, u, method, path, b)
+    if path == "/api/passkeys" or path.startswith("/api/passkeys/"):
+        try:
+            return route_passkeys(h, c, u, method, path, b)
+        except passkeys.Invalid:
+            raise Bad("Invalid request.")
 
     if key == ("POST", "/api/logout"):
         with writing(c):
@@ -1990,6 +2433,15 @@ def route(h, c, method, path, q, b):
     if path.startswith("/api/shared"):
         with writing(c):
             return route_shared(c, u, method, path, b)
+    if path == "/api/updates":
+        if not u["is_admin"]:
+            raise Bad("Only the administrator can do that.", 403)
+        if method == "POST":
+            request_update(b.get("action"), b.get("channel"))
+        state = update_state()
+        if not state:
+            raise Bad("Updates on this server are managed another way.", 404)
+        return state
     if path == "/api/backup":
         if not u["is_admin"]:
             raise Bad("Only the administrator can do that.", 403)
@@ -2023,6 +2475,7 @@ def route(h, c, method, path, q, b):
         return route_scanning(c, method, path, b)
 
     bd, today = open_budget(c, u, q.get("b")), local_today(q)
+    end_temporary(c, bd, today)
     if path.startswith("/api/receipts"):
         return route_receipts(h, c, u, bd, method, path, b, today)
     if key == ("GET", "/api/memory"):
@@ -2050,6 +2503,12 @@ def route(h, c, method, path, q, b):
                 "recurring": [{**x, "next": next_date(x)} for x in list_rows(c, bd, "recurring")],
                 "transactions": sorted(txs[::-1], key=lambda t: t["date"], reverse=True)}
     if key == ("PUT", "/api/settings"):
+        if "from_income" in b:  # the budget is each month's income, rather than a fixed amount (which is kept)
+            if type(b["from_income"]) is not bool:
+                raise Bad("Invalid request.")
+            with writing(c):
+                save_settings(c, open_budget(c, session_user(h, c), q.get("b")), from_income=b["from_income"])
+            return {"ok": True}
         with writing(c):
             bd = open_budget(c, session_user(h, c), q.get("b"))
             h = history(bd["settings"], "budgets", "budget_cents")
@@ -2157,8 +2616,17 @@ def route(h, c, method, path, q, b):
                     skip_missed(c, bd, rule, id_, today)
             elif method == "PUT":
                 new, h = parse_cat(b, old["parent"]), history(old, "limits", "limit_cents")
-                put_cat(c, bd, {**old, **new, "archived": old["archived"],
-                                "limits": change_amount(h, new["limits"][ALWAYS], b.get("when", "now"), today)}, id_)
+                x = {**old, **new, "archived": old["archived"], "limits": change_amount(h, new["limits"][ALWAYS], b.get("when", "now"), today)}
+                if "until" in b:
+                    this = today.isoformat()[:7]
+                    until = old.get("until") if b["until"] == old.get("until") else parse_until(b, this, old["parent"])
+                    x = {k: v for k, v in x.items() if k != "until"} | ({"until": until} if until else {})
+                    if old.get("ended") and (until is None or until >= this):  # brought back: so are the sub-categories it took with it
+                        x = {k: v for k, v in x.items() if k not in ("archived_at", "archived_m", "ended")} | {"archived": False}
+                        for k in list_rows(c, bd, "categories"):
+                            if k["parent"] == id_ and k.get("ended"):
+                                put_cat(c, bd, {**{f: v for f, v in k.items() if f not in ("archived_at", "archived_m", "ended")}, "archived": False}, k["id"])
+                put_cat(c, bd, x, id_)
             else:  # archive, so past transactions keep their category
                 now = time.time()
                 for x in list_rows(c, bd, "categories"):
@@ -2189,12 +2657,38 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         """No request log: addresses would record searches and who uses what, in the clear."""
 
-    def ip(self):  # Only Caddy on this machine can reach us; it sets X-Forwarded-For.
+    def via_proxy(self):
+        """Whether the connection is from a proxy we trust to report the visitor: a proxy on this machine, or
+        LEDGER_PROXY_IP when that proxy connects directly (with LEDGER_PROXY_SECRET, if set). Anyone else could
+        make those headers up."""
+        peer = self.client_address[0].removeprefix("::ffff:")
+        if peer in ("127.0.0.1", "::1"):
+            return True
+        if not PROXY_IP or peer != PROXY_IP:
+            return False
+        return not PROXY_SECRET or hmac.compare_digest(self.headers.get("X-Ledger-Proxy", "").encode(), PROXY_SECRET.encode())
+
+    def turned_away(self):
+        """With LEDGER_PROXY_ONLY, a visit that didn't come through the proxy: point it to the web address."""
+        if not PROXY_ONLY or self.via_proxy():
+            return False
+        domain = next((h for h in re.split(r"[ ,]+", os.environ.get("LEDGER_DOMAIN", "")) if h), "")
+        where = f'<a href="https://{domain}/">https://{domain}</a>' if domain else "its web address"
+        page = (f'<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Ledger</title>'
+                f'<body style="font:17px/1.5 system-ui,sans-serif;max-width:32em;margin:15vh auto;padding:0 20px">'
+                f'<h1 style="font-size:1.4em">Open Ledger at its web address</h1><p>This server only answers through its secure address: {where}.</p>').encode()
+        self.close_connection = True  # the body, if any, isn't read
+        self.send(403, page, "text/html")
+        return True
+
+    def ip(self):
+        if not self.via_proxy():
+            return self.client_address[0].removeprefix("::ffff:")
         hops = [x.strip() for x in self.headers.get("X-Forwarded-For", self.client_address[0]).split(",")]
         return hops[-2] if len(hops) > 1 and hops[-1] == PROXY_IP else hops[-1]
 
-    def https(self):  # Caddy overwrites this header
-        return self.headers.get("X-Forwarded-Proto") == "https"
+    def https(self):  # the proxy sets this; from anyone else it doesn't count
+        return self.via_proxy() and self.headers.get("X-Forwarded-Proto") == "https"
 
     def cookie(self):  # separate names, so a plain-HTTP login can never stand in for a secure one
         return ("__Host-" if self.https() else "") + f"ledger-{ENV}"
@@ -2207,6 +2701,7 @@ class Handler(BaseHTTPRequestHandler):
             raise Bad("HTTPS is required. Reload the page.", 403)
         host = re.sub(r":\d+$", "", self.headers.get("Host", ""))
         self.send_response(307)
+        self.sent = (307, 0)
         self.send_header("Location", f"https://{host}{'' if HTTPS_PORT == '443' else ':' + HTTPS_PORT}/")
         self.send_header("Content-Length", "0")
         self.send_header("Cache-Control", "no-store")
@@ -2239,6 +2734,7 @@ class Handler(BaseHTTPRequestHandler):
             return host in HOSTS
 
     def send(self, code, body, ctype="application/json", cache="no-store"):
+        self.sent = (code, len(body))
         self.send_response(code)
         for k, v in {"Content-Type": ctype + "; charset=utf-8", "Content-Length": str(len(body)),
                      "Cache-Control": cache, "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer",
@@ -2256,8 +2752,24 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def handle_any(self):
-        self.set_token, self.new_device, read = None, None, False
+        self.set_token, self.new_device, read, self.sent = None, None, False, None
         path, _, qs = self.path.partition("?")
+        start, me = time.monotonic(), threading.get_ident()
+        peer = self.client_address[0].removeprefix("::ffff:")
+        with ACTIVE_LOCK:
+            ACTIVE[me] = {"start": start, "method": self.command, "path": path[:200], "ip": peer, "reported": False}
+        try:
+            if not self.turned_away():
+                self.handle_request(path, qs, read)
+        finally:
+            with ACTIVE_LOCK:
+                slow = ACTIVE.pop(me, {}).get("reported")
+            took = time.monotonic() - start
+            code, size = self.sent or ("-", 0)
+            if LOG == "requests" and path != "/api/health" or slow or took > SLOW or code == 500 or (code != 200 and path == "/api/health"):
+                log(f"{self.command} {path[:200]} {code} {took * 1000:.0f}ms {size / 1024:.1f}KB {self.ip() if self.headers else peer}{' SLOW' if slow or took > SLOW else ''}")
+
+    def handle_request(self, path, qs, read):
         try:
             body, n = {}, self.headers.get("Content-Length") or "0"
             # An unread body would be taken for the next request, perhaps another person's, on this shared connection.
@@ -2302,7 +2814,7 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             return
         except Exception as e:
-            print("Request failed:", repr(e), file=sys.stderr, flush=True)
+            print(f"Request failed: {self.command} {path[:200]}\n{traceback.format_exc()}", file=sys.stderr, flush=True)
             out, code = {"error": "Something went wrong on the server."}, 500
             self.close_connection = True
         self.send(code, json.dumps(out).encode())
@@ -2326,9 +2838,12 @@ if __name__ == "__main__":
         else:
             restore(sys.argv[2])
         sys.exit()
+    check_proxy_settings()
     init_db()
     threading.Thread(target=trash_loop, daemon=True).start()
     if BACKUP_DAYS:
         threading.Thread(target=backup_loop, daemon=True).start()
-    print(f"Ledger [{ENV}] on 127.0.0.1:{PORT}, db {DB}", flush=True)
-    ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
+    threading.Thread(target=watchdog, daemon=True, name="watchdog").start()
+    print(f"Ledger [{ENV}] {version()} on {BIND}:{PORT}, db {DB}, log {LOG}"
+          + (f", proxy {PROXY_IP or 'on this machine'}{' only' if PROXY_ONLY else ''}{' with secret' if PROXY_SECRET else ''}" if PROXY_IP or PROXY_ONLY else ""), flush=True)
+    ThreadingHTTPServer((BIND, PORT), Handler).serve_forever()

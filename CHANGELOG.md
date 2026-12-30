@@ -2,6 +2,93 @@
 
 Newest first. Every build is a git tag; "released" means it went to production.
 
+## v0.4.0-beta.5 (build 49), released 2026-12-09
+No database change. Everything in beta.4 below, and:
+
+- Fixed: a receipt could wrongly show "Reading was interrupted": when Try again was pressed straight after it failed (the new scan was ignored), or when the app checked on it at the moment its scan started or finished. The release checks caught these as tests that sometimes failed.
+- Tests that sometimes failed on a busy server now wait properly (the request log, and two-factor codes near the end of their 30 seconds).
+
+## v0.4.0-beta.4 (build 48), not released (a release check failed; see beta.5)
+
+- Savings printed under items (Costco's) now show in the Discounts box on the review screen, and each item keeps its printed price, with "Savings −$2.00, in Discounts" under it, so the screen matches the paper receipt. When saved, each saving still comes off its own item's category. Removing an item takes its saving out of Discounts too; lowering Discounts below those savings shares all discounts out in proportion instead.
+- The note about those savings is no longer an orange warning at the top: it's a plain line under the Discounts box.
+
+## v0.4.0-beta.3 (build 45), released 2026-12-09
+No database change.
+
+- Fixed: Costco's instant savings lines (such as `0000402843 /867221 2.00-A`, or `TPD/1234567 3.00-`) could be read as items of their own, asking for a category, and then counted again as a discount. Each is now taken off the item printed above it, however the AI listed it (with or without its minus sign, and whether or not it also reported the total savings). Other coupon and savings lines listed as items become a discount on the whole receipt. The review screen says how much was taken off.
+- Tests no longer assume it's November 2026.
+
+## v0.4.0-beta.2 (build 39), released 2026-11-28
+No database change.
+
+- Temporary categories, for a trip or anything one-off: tick Temporary when adding or editing a category, and choose its last month. After that month it disappears from new months and from the lists to choose from, and stays in the months it was used, in Stats too. Its sub-categories end with it. Recently ended ones are listed on the Budget page, to extend if a trip runs long.
+
+## v0.4.0-beta.1 (build 38), released 2026-11-28
+Covers builds 23 to 38, below. **Changes the database:** adds a passkeys table and an app lock setting per device. Going back to v0.3.4 means restoring the backup ledger-deploy makes just before upgrading.
+
+### Build 38
+- Fixed before release: a locked device could switch app lock off and so unlock itself. Only locking, unlocking and signing out are allowed while locked.
+- The `ledger` command, run as root by updates, now does everything in the data folder as Ledger's own user, so a file link planted there can't reach root's files. ledger-deploy doesn't follow links either.
+- App lock's record of recent activity forgets sessions idle for a day.
+
+## v0.4.0 (build 37)
+- App lock (optional, per device): Face ID, Touch ID or the password every time Ledger opens, or after 1, 5 or 15 minutes away. Enforced by the server, which gives a locked device nothing until it unlocks. Settings > General.
+
+## v0.4.0 (build 36)
+- Income now shows what's left over: the Overview's Income card says how much was saved this month (or how much more was spent than came in), and Stats can chart Saved (income − spending) by month, with months below zero in red.
+- Optional: the spending budget can be this month's income instead of a fixed amount (Budget page). It grows as income is recorded; the fixed amount is kept for switching back. Off by default.
+
+## v0.4.0 (build 35)
+- A receipt split across categories is one row in Activity and Recent, with its full total and its categories ("Groceries + Home"). Budgets still count each category's share. Filtered to a category, it shows that share, and what the whole receipt came to. Search counts it once.
+
+## v0.4.0 (build 34)
+- Tapping a saved receipt shows it to read: store, date, account, each item with its category, tax, tips and discounts, any gift card left out, the total and the photo. Edit opens the editor; Delete can be undone.
+
+## v0.4.0 (build 33)
+- This server: each instance has its own settings file, /etc/ledger/ledger.env for production and /etc/ledger/ledger-dev.env for development, chosen by a systemd drop-in (ops/ledger@prod.conf, ops/ledger@dev.conf). The shared proxy.env is gone. ledger-deploy and ledger-restore read the new names.
+
+## v0.4.0 (build 32)
+- Proxy only (optional, off by default): with LEDGER_PROXY_ONLY=1, Ledger only answers its reverse proxy and its own machine; anyone opening its IP address directly is pointed to the web address. LEDGER_PROXY_SECRET adds a shared secret the proxy sends in a header. Settings that would lock everyone out stop Ledger from starting. install.sh --proxy-only sets it up.
+
+## v0.4.0 (build 31)
+- No proxy is bundled or needed: Ledger serves HTTP itself, and works with a reverse proxy for HTTPS (Caddy, nginx, Cloudflare...) on the same machine or another. This server's own Caddy is retired: development listens on port 8082 itself, and production moves to port 80 with this release. Ledger's own certificate authority is no longer used, and "Require HTTPS" is only offered once Ledger is reached through an HTTPS proxy.
+- Logs in the system journal: a line per request (never searches, bodies or cookies), what every thread is doing when a request is slow, and timings for scans, notifications and backups. LEDGER_LOG and LEDGER_SLOW adjust them.
+- ledger-deploy no longer manages Caddy, and checks production on the port in its settings.
+
+## v0.4.0 (build 30)
+- Receipts have separate Tax, Tips and fees, and Discounts fields instead of one. Scans fill them in separately; when the printed subtotal and total correct a misread, the fees or discounts are corrected, not the tax.
+- Receipt photos are kept for 60 days instead of 14.
+
+## v0.4.0 (build 29)
+- Passkeys: sign in with Face ID, Touch ID or another device's screen lock instead of the password, set up in Settings > General. They count as two-factor sign-in. For encrypted accounts, the passkey unlocks the data too (iOS 18 or later on iPhones). They need Ledger's web address with HTTPS, so they can be tried on production once it's there.
+
+## v0.4.0 (build 28)
+- Fixed: a quantity line such as "3 @ 7.99" could be read as an extra item, and then hidden as a discount so the receipt still seemed to add up. Quantity lines are never items now, and a total is never balanced by inventing a discount when an item could explain the difference.
+- Store numbers such as "#112" are left out of store names.
+- Saving a receipt dated in another month, such as an online order from weeks ago, says which month it went to, with a button to show it.
+- Notices use the screen's width instead of wrapping early.
+
+## v0.4.0 (build 27)
+- When part of a receipt was paid with a gift card, store credit or points, a checkbox chooses whether that part counts as spending. It starts with your last choice, and can be changed later on the saved receipt.
+
+## v0.4.0 (build 26)
+- Screenshots of online orders, such as Amazon order pages, delivery apps and order emails, are read properly: the site as the store, the order date, quantities, and no recommended or refunded items. A screenshot of several orders asks for one at a time.
+- Long screenshots are sent in overlapping pieces. Before, a tall phone screenshot could fail or crash the model.
+- Tax, fees and discounts are worked out from the printed subtotal and total when the items match the subtotal.
+
+## v0.4.0 (build 25)
+- An installer: one command sets up Ledger and what it needs on Debian or Ubuntu, from GitHub. Ledger listens on port 8080; a proxy for HTTPS is left to you. See docs/install.md.
+- The administrator chooses main or beta releases, in Settings > Admin > Updates or with `sudo ledger channel`.
+- Updates from GitHub: the server checks daily, and the administrator updates from Settings > Admin or with `sudo ledger update`. Each update is backed up first, and goes back by itself if the new version doesn't start. Automatic updates are optional.
+- The `ledger` command: status, check, update, restore, reset-password.
+- LEDGER_BIND chooses the address Ledger listens on; a proxy at LEDGER_PROXY_IP is trusted only for its forwarded headers.
+
+## v0.4.0 (build 23, in development)
+- A release workflow: development, then beta (production), then main. See docs/release-policy.md.
+- Production shows its beta release name, such as "v0.4.0-beta.1 (build 23)".
+- The source download includes the docs.
+
 ## v0.3.4 (build 22)
 - Two-factor sign-in with an authenticator app, optional for each person, with backup codes and "don't ask again on this device for 30 days". The administrator can require it for everyone, and turn it off for someone who's lost their phone.
 - Failed sign-ins are also limited per account, from any address, and the limit survives restarts.

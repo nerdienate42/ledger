@@ -109,7 +109,7 @@ dialog[open]{animation:in .16s ease-out}
 @media(prefers-reduced-motion:reduce){dialog[open]{animation:none}}
 .dtop{display:flex;justify-content:space-between;align-items:center;margin:-8px -10px 0 0}
 .dtop h2{font-size:18px}
-#toast{position:fixed;left:50%;bottom:calc(32px + env(safe-area-inset-bottom));transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:10px 18px;border-radius:10px;opacity:0;transition:opacity .2s;pointer-events:none;z-index:9}
+#toast{position:fixed;left:50%;bottom:calc(32px + env(safe-area-inset-bottom));transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:10px 18px;border-radius:10px;width:max-content;max-width:calc(100vw - 32px);opacity:0;transition:opacity .2s;pointer-events:none;z-index:9}
 #toast.on{opacity:1}
 /* sign in and setup */
 .center{min-height:100dvh;display:grid;place-items:center;padding:24px 16px}
@@ -163,6 +163,7 @@ dialog[open]{animation:in .16s ease-out}
 a{color:var(--accent)}a.btn{color:#fff;text-decoration:none}
 .setrow>span>.mini{margin-left:4px}
 .notice.card.pad{display:flex;justify-content:space-between;align-items:center;padding:8px 20px;margin-bottom:16px;border-color:var(--over)}
+.notice.card.pad.info{border-color:var(--line);background:var(--soft)}
 /* undo */
 #toast.has{pointer-events:auto;display:flex;align-items:center;gap:16px;padding:4px 8px 4px 18px}
 #toast button{color:inherit;font-weight:650;text-decoration:underline;min-height:44px;padding:0 10px}
@@ -236,6 +237,7 @@ dialog.wide{max-width:620px}
 .l2{display:flex;gap:8px;align-items:center;padding-right:8px}.l2 select{flex:1}
 .l1 input,.l2 select{min-height:44px}
 .extra{grid-template-columns:minmax(0,1fr) 110px;align-items:center}.extra input{text-align:right}
+.thirds{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;align-items:end}.thirds input{text-align:right}
 /* receipt progress */
 .prog{display:grid;gap:6px;margin-top:6px}.row .prog .meter{margin:0}
 .meter.work i{transition:width .8s linear;background-image:linear-gradient(90deg,transparent,rgb(255 255 255/.35),transparent);background-size:200% 100%;animation:sweep 1.8s linear infinite}
@@ -326,3 +328,6 @@ h1,h2,p,summary,.sub,label{overflow-wrap:anywhere}
 .code.backups{font-size:17px;line-height:1.9;columns:2;text-align:left}
 h1.h2{font-size:21px}
 .panel .setrow{flex-wrap:wrap}
+
+.receiptview{border-top:1px solid var(--line);padding-top:4px}.receiptview .setrow{align-items:flex-start;padding:6px 0}.receiptview .num{white-space:nowrap}.receiptview.totals .strong{font-size:1.1em;border-top:1px solid var(--line);margin-top:4px;padding-top:10px}
+.bar i.neg,:root[data-theme=dark] .bar i.neg{background:var(--over)}

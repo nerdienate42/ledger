@@ -1,0 +1,25 @@
+#!/bin/bash
+# ledger-promote [--check] <beta tag>: make a beta that has run in production the new main release.
+# Only for the person who decides it's ready (docs/release-policy.md). It merges that exact commit into main
+# and tags it with the plain version: v0.4.0-beta.3 becomes v0.4.0. Nothing is pushed anywhere.
+set -euo pipefail
+check=""; if [ "${1:-}" = "--check" ]; then check=1; shift; fi
+tag=${1:?usage: ledger-promote [--check] <beta tag>}; B=${LEDGER_BASE:-/opt/ledger}; repo=$B/dev
+[[ "$tag" =~ ^(v[0-9]+\.[0-9]+\.[0-9]+)-beta\.[0-9]+$ ]] || { echo "Promote a beta release, tagged like v0.4.0-beta.1"; exit 1; }
+plain=${BASH_REMATCH[1]}
+git -C "$repo" rev-parse -q --verify "refs/tags/$tag^{commit}" >/dev/null || { echo "No such tag: $tag"; exit 1; }
+git -C "$repo" merge-base --is-ancestor "$tag" beta || { echo "$tag isn't on beta"; exit 1; }
+[ -f "$B/releases/$tag/.released" ] || { echo "$tag hasn't run in production yet; release it with ledger-deploy first"; exit 1; }
+! git -C "$repo" rev-parse -q --verify "refs/tags/$plain" >/dev/null || { echo "$plain already exists"; exit 1; }
+git -C "$repo" merge-base --is-ancestor main "$tag" || { echo "main has changes that $tag doesn't; main should only ever receive beta"; exit 1; }
+echo "$tag ran in production from $(cat "$B/releases/$tag/.released")."
+if [ -n "$check" ]; then echo "$tag can become $plain on main"; exit 0; fi
+# A separate checkout, so work in progress in the development copy is never touched.
+tmp=$(mktemp -d)
+# shellcheck disable=SC2317  # run by the trap
+cleanup() { git -C "$repo" worktree remove --force "$tmp" 2>/dev/null || true; }
+trap cleanup EXIT
+git -C "$repo" worktree add -q "$tmp" main
+git -C "$tmp" merge -q --no-ff -m "Release $plain (from $tag)" "$tag"
+git -C "$tmp" tag "$plain"
+echo "main is now $plain"

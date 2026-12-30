@@ -9,6 +9,19 @@ You'll want this for:
 - **Passkeys** such as Face ID, which need a domain name
 - **Reaching Ledger away from home**, if you choose to (read [Before you open it to the internet](#before-you-open-it-to-the-internet) first)
 
+## If you installed with install.sh
+Ledger listens on **port 8080**: wherever this guide says port 80, use 8080, and restart with `sudo systemctl restart ledger`. `LEDGER_DOMAIN` already holds the server's own name; add your domain to it with a comma.
+
+**Caddy on the same machine as Ledger** is the simplest way to get HTTPS. Install Caddy (https://caddyserver.com/docs/install, or `sudo apt install caddy` on Debian 12+ and Ubuntu 24.04+), then put this in `/etc/caddy/Caddyfile`:
+```
+budget.example.com {
+	reverse_proxy 127.0.0.1:8080
+}
+```
+The domain must point at this machine, and ports 80 and 443 must be reachable from the internet for the certificate. Nothing else is needed: Ledger trusts a proxy on its own machine. In `/etc/ledger/ledger.env`, add the domain to `LEDGER_DOMAIN`, and set `LEDGER_BIND=127.0.0.1` so Ledger can only be reached through Caddy. Then `sudo systemctl restart ledger caddy`.
+
+The rest of this guide covers a proxy on another machine.
+
 ## How the pieces fit
 
 ```
@@ -59,14 +72,14 @@ server {
 Use your own domain and Ledger's address. Your proxy must pass on the original host name (Caddy does this by default), and allow uploads of at least 12 MB for receipt photos.
 
 ### 3. Tell Ledger about your proxy
-On Ledger's server, create `/etc/ledger/proxy.env`, using your own domain, and your proxy's address **as Ledger sees it** (its address on your network):
+On Ledger's server, add to its settings in `/etc/ledger/ledger.env`, using your own domain, and your proxy's address **as Ledger sees it** (its address on your network):
 ```
 LEDGER_DOMAIN=budget.example.com
 LEDGER_PROXY_IP=192.168.1.10
 ```
 Several names can go in `LEDGER_DOMAIN`, separated by commas. Then restart:
 ```
-sudo systemctl restart caddy ledger@prod
+sudo systemctl restart ledger@prod
 ```
 Restarting also includes the development instance, if you run one: add `ledger@dev`.
 
@@ -81,6 +94,38 @@ The address in the "Peer Address" column is your proxy.
 2. Open `http://budget.example.com`. It should send you to the `https://` address.
 3. Sign in. You'll need to even if you're signed in at the old address: browsers treat each address as a separate site.
 4. In Settings > General, Notifications should offer **Turn on** rather than saying HTTPS is needed. On an iPhone or iPad, add Ledger to the home screen first, from Safari's Share menu.
+
+## Only through the proxy
+Optional. Once the domain works, you can make Ledger answer only your proxy, so nobody on your network can skip it by opening Ledger's IP address: no plain-HTTP passwords on the network, and whatever your proxy adds (HTTPS, access rules, fail2ban) always applies. Add to Ledger's settings in `/etc/ledger/ledger.env`, then restart Ledger:
+```
+LEDGER_PROXY_ONLY=1
+```
+Visits that don't come from `LEDGER_PROXY_IP`, or from Ledger's own machine, then get a short page pointing to `https://` and the first name in `LEDGER_DOMAIN`. Updates and health checks run on the machine itself, so they keep working. Ledger won't start with `LEDGER_PROXY_ONLY` but no `LEDGER_PROXY_IP`, so it can't lock everyone out by mistake. (A proxy on the same machine doesn't need this: set `LEDGER_BIND=127.0.0.1` and nothing else can reach Ledger at all.)
+
+Before turning it on:
+- **Give the proxy a fixed address**, for example a DHCP reservation. If its address changes, Ledger turns it away too.
+- **If the proxy is down, so is Ledger.** To get in without it, remove the line over SSH and restart Ledger.
+
+### A shared secret
+The proxy's address is a good check on a home network, but another machine could pretend to have it. For more, have the proxy also send a secret. Make one (at least 16 characters):
+```
+python3 -c 'import secrets; print(secrets.token_urlsafe(24))'
+```
+Put it in Ledger's settings as `LEDGER_PROXY_SECRET=...` and restart Ledger, and have the proxy send it.
+
+**Caddy:**
+```
+budget.example.com {
+	reverse_proxy 192.168.1.20:80 {
+		header_up X-Ledger-Proxy "the-secret"
+	}
+}
+```
+**nginx**, inside `location /`:
+```
+proxy_set_header X-Ledger-Proxy "the-secret";
+```
+Change the proxy first, then Ledger: until both have it, Ledger treats the proxy as a stranger. With a secret set, a request from the proxy's address without it isn't believed about the visitor's address or HTTPS, and with `LEDGER_PROXY_ONLY` it's turned away. The secret crosses your network as plain HTTP between the proxy and Ledger, so it stops other machines from posing as the proxy, not someone already reading your network's traffic.
 
 ## Using Cloudflare
 If your DNS record is **proxied** (orange cloud), visitors connect to Cloudflare, and Cloudflare connects to your proxy. Two extra things to know:
@@ -151,12 +196,13 @@ fail2ban-regex /var/log/caddy/ledger-signin.log ledger
 
 | What you see | Why | Fix |
 |---|---|---|
-| `{"error": "Unknown host name. Add it to LEDGER_HOSTS."}` | Ledger doesn't know the domain | Add it to `LEDGER_DOMAIN` in `/etc/ledger/proxy.env`, and restart |
+| `{"error": "Unknown host name. Add it to LEDGER_HOSTS."}` | Ledger doesn't know the domain | Add it to `LEDGER_DOMAIN` in `/etc/ledger/ledger.env`, and restart |
 | The page keeps reloading, or "too many redirects" | Settings > Admin > Require HTTPS is on, but Ledger thinks the connection is plain HTTP, because `LEDGER_PROXY_IP` is missing or wrong | Set `LEDGER_PROXY_IP` to your proxy's address as Ledger sees it, and restart |
 | Notifications say HTTPS is needed, at the domain | Same cause | Same fix |
 | Signing in seems to work, then you're signed out | The proxy changes the host name, or Ledger thinks it's on plain HTTP | Make sure the proxy passes on the original host name; check `LEDGER_PROXY_IP` |
 | Everyone is locked out after a few wrong passwords | Ledger sees every visitor as the proxy | Set `LEDGER_PROXY_IP`; behind Cloudflare, also make your proxy trust Cloudflare |
 | Receipt photos fail to upload | The proxy limits upload size | Allow at least 12 MB (nginx: `client_max_body_size 15m`) |
+| "Open Ledger at its web address" at the domain | `LEDGER_PROXY_ONLY` is on, and the proxy isn't recognized: its address isn't `LEDGER_PROXY_IP` (did it change?), or the secret doesn't match | Check `journalctl -u ledger`: refused visits are logged with their address. Fix `LEDGER_PROXY_IP` or the secret, and restart |
 | `502 Bad Gateway` from the proxy | It can't reach Ledger | Check Ledger's address and that port 80 is reachable from the proxy: `curl http://192.168.1.20/api/health` |
 
 To check what Ledger thinks of a connection, open `https://budget.example.com/api/state` in a browser. `"https": true` means the proxy is set up right.
