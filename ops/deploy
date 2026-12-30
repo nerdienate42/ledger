@@ -1,7 +1,8 @@
 #!/bin/bash
 # ledger-deploy [--check] <tag>: release a tested beta to this server's production instance.
 # --check runs the checks only and never touches production.
-# Production runs the beta branch (docs/release-policy.md). New releases must be tagged vX.Y.Z-beta.N on beta;
+# Production runs the beta branch (docs/release-policy.md). New releases must be tagged vX.Y.Z-beta.N on beta,
+# or be a main release (vX.Y.Z) that beta has too;
 # going back to an earlier release that ran here before is also allowed.
 # Ledger serves HTTP itself, on the port in /etc/ledger/ledger.env; any proxy in front of it is set up separately.
 set -euo pipefail
@@ -12,7 +13,8 @@ git -C "$B/dev" rev-parse -q --verify "refs/tags/$tag^{commit}" >/dev/null || { 
 if [ -f "$rel/.released" ]; then
   echo "$tag ran here before; going back to it"
 else
-  [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-beta\.[0-9]+$ ]] || { echo "Releases are tagged like v0.4.0-beta.1"; exit 1; }
+  [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-beta\.[0-9]+)?$ ]] || { echo "Releases are tagged like v0.4.0-beta.1 or v0.4.0"; exit 1; }
+  if [[ "$tag" != *-beta.* ]]; then git -C "$B/dev" merge-base --is-ancestor "$tag" main || { echo "$tag isn't on main"; exit 1; }; fi
   git -C "$B/dev" merge-base --is-ancestor "$tag" beta || { echo "$tag isn't on beta; merge it into beta first"; exit 1; }
 fi
 mkdir -p "$B/releases"
