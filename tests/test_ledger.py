@@ -141,6 +141,14 @@ class Base(unittest.TestCase):
         self.assertEqual(result[0], want, result[1])
         return result[1]
 
+    def on_disk(self):
+        """Everything the database's files hold."""
+        raw = Path(self.path).read_bytes()
+        try:
+            return raw + Path(self.path + "-wal").read_bytes()
+        except FileNotFoundError:  # SQLite removes it when the last connection closes, which can be right now
+            return raw
+
     def category(self, u, bid="", **kw):
         q = f"?b={bid}" if bid else ""
         return self.status(u("POST", "categories" + q, {"name": "Food", "limit_cents": 100, **kw}), 200)["id"]
@@ -213,7 +221,7 @@ class Encryption(Base):
         self.assertTrue(u.me()["encrypted"])
         self.spend(u, self.category(u, name="Zanzibar"), note="Quixotic")
         self.assertEqual(self.db("SELECT open_key FROM users WHERE id=?", u.id), [(None,)])
-        raw = b"".join(Path(self.path + x).read_bytes() for x in ("", "-wal") if os.path.exists(self.path + x))
+        raw = self.on_disk()
         self.assertNotIn(b"Zanzibar", raw)
         self.assertNotIn(b"Quixotic", raw)
         # the administrator can't reset it, but the recovery code can
@@ -1229,7 +1237,7 @@ class Receipts(Base):
             FakeOllama.reply["read"] = lambda b: {**self.RECEIPT, "date": day.replace(year=guess).isoformat() if not (day.month == 2 and day.day == 29) else "", "year_shown": False}
             self.assertEqual(self.scan(u)[1]["date"], day.isoformat())
         FakeOllama.reply["read"] = lambda b: {**self.RECEIPT, "date": (today + dt.timedelta(days=5)).replace(year=today.year).isoformat(), "year_shown": False}
-        self.assertEqual(self.scan(u)[1]["date"], (today + dt.timedelta(days=5)).replace(year=today.year - 1).isoformat())
+        self.assertEqual(self.scan(u)[1]["date"], (soon := today + dt.timedelta(days=5)).replace(year=soon.year - 1).isoformat())
         # a coupon inside the subtotal that wasn't counted: items over both the subtotal and the total by the same amount
         FakeOllama.reply["read"] = lambda b: {**self.RECEIPT, "subtotal": 13.50, "total": 14.25}
         x = self.scan(u)[1]
@@ -1558,7 +1566,7 @@ class Receipts(Base):
         self.status(a("GET", "receipts/" + id_), 404)
         self.status(a("DELETE", "receipts/" + id_), 404)
         self.ready(u, id_)
-        raw = b"".join(Path(self.path + x).read_bytes() for x in ("", "-wal") if os.path.exists(self.path + x))
+        raw = self.on_disk()
         self.assertNotIn(b"SECRETPHOTO", raw)
         self.assertNotIn(b"PAPER TWL", raw)
         FakeOllama.delay = 0
@@ -2139,7 +2147,7 @@ class TwoFactor(Base):
         u = self.register("val", encrypt=True)
         u.name = "val"
         self.turn_on(u)
-        raw = b"".join(Path(self.path + x).read_bytes() for x in ("", "-wal") if os.path.exists(self.path + x))
+        raw = self.on_disk()
         self.assertNotIn(u.secret.encode(), raw)
         self.assertNotIn(base64.b32decode(u.secret + "=" * (-len(u.secret) % 8)), raw)
         c = Client(self.port)

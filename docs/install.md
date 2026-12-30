@@ -48,16 +48,12 @@ curl -fsSL https://raw.githubusercontent.com/nerdienate42/ledger/main/install.sh
 
 These are written to /etc/ledger/ledger.env. Re-running the script keeps that file, so change it there afterwards.
 
-### While the repository is private
-
-`curl` and `git clone` need access to a private repository. Until it's public, either copy install.sh to the server and pass `--repo` with an address this server can read (for example `git@github.com:nerdienate42/ledger.git` with a deploy key in root's ~/.ssh), or clone it yourself and run `sudo bash install.sh --repo <that address>`.
-
 ## Updates
 
 Releases are git tags: `vX.Y.Z` on the main channel, plus `vX.Y.Z-beta.N` on the beta channel (see [release-policy.md](release-policy.md)). Once a day, the server checks for a newer one.
 
 - **In the app**: Settings > Admin > Updates shows the version, the newest release and when it last checked. *Check now* and *Update to …* do what they say. The overview also tells the administrator when an update is available.
-- **On the server**: `ledger status`, `sudo ledger check`, `sudo ledger update`.
+- **On the server**: `sudo ledger status`, `sudo ledger check`, `sudo ledger update`.
 
 ### Main or beta
 Every release runs as a beta first (`v0.4.0-beta.1`, `-beta.2`, …) and later becomes a main release (`v0.4.0`). The administrator chooses which to follow in Settings > Admin > Updates > Channel, or with `sudo ledger channel beta` / `sudo ledger channel main`.

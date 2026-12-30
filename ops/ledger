@@ -38,6 +38,8 @@ def config():
             k, sep, v = line.strip().partition("=")
             if sep and not k.startswith("#"):
                 c[k.strip()] = v.strip().strip('"')
+    except PermissionError:  # the settings can hold a secret, so only root reads them
+        sys.exit("Run this with sudo.")
     except OSError:
         sys.exit(f"Ledger isn't installed here ({CONF} is missing). Use install.sh first.")
     return c
@@ -221,6 +223,20 @@ def switch_to(tag):
     (Path(C["LEDGER_APP"]) / "VERSION").write_text(tag + "\n")
 
 
+def refresh_command():
+    """This command is a copy of the release's ops/ledger: bring it up to date too, for new commands and fixes."""
+    new, me = Path(C["LEDGER_APP"]) / "ops/ledger", Path(__file__).resolve()
+    try:
+        if me == new.resolve() or me.read_bytes() == new.read_bytes():
+            return
+        tmp = me.with_name(".ledger.new")
+        tmp.write_bytes(new.read_bytes())
+        tmp.chmod(0o755)
+        tmp.replace(me)  # at once, so it's never half written
+    except OSError as e:
+        say(f"Ledger itself is up to date, but its `ledger` command couldn't be replaced: {e}")
+
+
 def update(target=None, yes=False):
     # A lock file root owns; the data folder's would be the app user's to point elsewhere.
     with open("/run/lock/ledger-update.lock" if os.geteuid() == 0 else state_path().with_name("update.lock"), "w") as lock:
@@ -253,6 +269,8 @@ def update(target=None, yes=False):
         except subprocess.CalledProcessError:
             ok = False
         if ok:
+            if not old or not TAG.fullmatch(old) or key(target) > key(old):  # going back keeps the newer one
+                refresh_command()
             save_state(status="idle", message=f"Updated to {target}", updated=int(time.time()))
             say(f"Ledger is now {target}. Backup from before the update: {saved}")
             return True

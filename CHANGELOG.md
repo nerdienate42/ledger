@@ -2,6 +2,33 @@
 
 Newest first. Every build is a git tag; "released" means it went to production.
 
+## Build 53 (development, towards v0.5.0)
+No database change. Merges v0.4.1 from main. Most of its fixes came from here; new to development:
+
+- Updating Ledger now updates the `ledger` command too, and `ledger status` says to use sudo instead of claiming Ledger isn't installed.
+- The new README, screenshots and guides in docs/, with this version's features added, and SECURITY.md.
+
+## v0.4.1 (build 52), released 2026-12-30
+No database change. Fixes for new installs, and for scanning:
+
+- A new server's first account needs a setup code, so a stranger who finds the server before you can't make themselves administrator. The installer prints it; it's also in the log, or run `sudo ledger setup-code`. Servers that already have accounts aren't affected.
+- The source download in Settings now includes every file, including passkeys.py.
+- install.sh makes /etc/ledger/ledger.env readable only by root, since it can hold the proxy's shared secret. `ledger status` now needs sudo.
+- Updating Ledger now updates the `ledger` command too. Before, it stayed at the version first installed. **If you installed v0.4.0, run the installer again once** to get the new command and make the settings file private; your data and settings are kept.
+- Pressing Scan no longer holds the screen while the photo uploads: it's sent in the background, and the Receipts card shows "Sending…". If it can't be sent, the card keeps it to try again, as long as Ledger stays open.
+- A receipt could, very rarely, show "Reading was interrupted" for a moment as its scan finished.
+
+## v0.4.0, released 2026-12-30
+The first public release. The app is exactly v0.4.0-beta.5, after three weeks of daily use; the README and docs are new. New since v0.3.4 (each beta and build is below):
+
+- An installer, and updates from Settings or with the `ledger` command.
+- Passkeys (Face ID, Touch ID and others), and app lock.
+- Receipts: screenshots of online orders; separate tax, tips and discounts; savings printed under items; gift cards.
+- Temporary categories, a budget that follows income, and what was saved each month.
+- **Changes the database** when coming from v0.3.4.
+
+Known problem: the source download in Settings leaves out passkeys.py (fixed in v0.4.1).
+
 ## Build 51 (development, towards v0.5.0)
 No database change.
 
