@@ -107,6 +107,7 @@ class Install(unittest.TestCase):
         self.assertIn("Installed v0.4.2.", out)  # newest on main
         p = Path(self.prefix)
         conf = (p / "etc/ledger/ledger.env").read_text()
+        self.assertEqual((p / "etc/ledger/ledger.env").stat().st_mode & 0o777, 0o600)  # it can hold the proxy's secret
         for line in ("LEDGER_DOMAIN=budget.example.com,", "LEDGER_PROXY_IP=192.168.1.10", "LEDGER_CHANNEL=main", "LEDGER_AUTO_UPDATE=0", "LEDGER_BIND=0.0.0.0", "LEDGER_PORT=8080"):
             self.assertIn(line, conf)
         self.assertIn(socket.gethostname(), conf)  # this machine's own name works too
@@ -130,7 +131,11 @@ class Install(unittest.TestCase):
         sys.path.insert(0, str(ROOT / "tests"))
         from test_ledger import Client
         admin = Client(self.port)
-        self.assertEqual(admin("POST", "register", {"username": "owner", "name": "Owner", "password": "owner-password-1"})[0], 200)
+        code, out = self.ledger("setup-code")
+        self.assertEqual(code, 0)
+        setup = out.strip().rpartition(" ")[2]
+        self.assertEqual(admin("POST", "register", {"username": "owner", "name": "Owner", "password": "owner-password-1", "setup": "nope"})[0], 403)
+        self.assertEqual(admin("POST", "register", {"username": "owner", "name": "Owner", "password": "owner-password-1", "setup": setup})[0], 200)
         self.assertEqual(admin("PUT", "settings", {"budget_cents": 12345})[0], 200)
 
         # the daily check, and what the administrator sees
@@ -152,6 +157,8 @@ class Install(unittest.TestCase):
         self.assertIn("went back to v0.4.0", st["message"])
 
         # the administrator asks for an update from the app; the service the request file starts does it
+        command = p / "usr/local/bin/ledger"
+        command.write_text(command.read_text() + "# an older copy\n")
         self.assertEqual(admin("POST", "updates", {"action": "reboot"})[0], 400)
         self.assertEqual(admin("POST", "updates", {"action": "update"})[0], 200)
         self.assertTrue((data / "update-request").exists())
@@ -160,6 +167,8 @@ class Install(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertFalse((data / "update-request").exists())
         self.assertEqual(self.health(), "v0.4.2")
+        self.assertEqual(command.read_bytes(), (p / "opt/ledger/app/ops/ledger").read_bytes())  # the command is updated too
+        self.assertEqual(command.stat().st_mode & 0o777, 0o755)
         self.assertEqual(admin.login("owner", "owner-password-1")[0], 200)
         st = admin("GET", "updates")[1]
         self.assertEqual((st["current"], st["available"], st["status"]), ("v0.4.2", False, "idle"))
@@ -174,6 +183,7 @@ class Install(unittest.TestCase):
         self.assertEqual(self.ledger("requested"), (0, ""))
         conf = (p / "etc/ledger/ledger.env").read_text()
         self.assertEqual(conf.count("LEDGER_CHANNEL="), 1)
+        self.assertEqual((p / "etc/ledger/ledger.env").stat().st_mode & 0o777, 0o600)  # still private
         self.assertIn("LEDGER_CHANNEL=beta", conf)
         self.assertIn("LEDGER_DOMAIN=budget.example.com", conf)  # the rest is kept
         st = admin("GET", "updates")[1]
