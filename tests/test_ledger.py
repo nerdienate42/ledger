@@ -1149,7 +1149,7 @@ class Receipts(Base):
             FakeOllama.reply["read"] = lambda b: {**self.RECEIPT, "date": day.replace(year=guess).isoformat() if not (day.month == 2 and day.day == 29) else "", "year_shown": False}
             self.assertEqual(self.scan(u)[1]["date"], day.isoformat())
         FakeOllama.reply["read"] = lambda b: {**self.RECEIPT, "date": (today + dt.timedelta(days=5)).replace(year=today.year).isoformat(), "year_shown": False}
-        self.assertEqual(self.scan(u)[1]["date"], (today + dt.timedelta(days=5)).replace(year=today.year - 1).isoformat())
+        self.assertEqual(self.scan(u)[1]["date"], (soon := today + dt.timedelta(days=5)).replace(year=soon.year - 1).isoformat())
         # a coupon inside the subtotal that wasn't counted: items over both the subtotal and the total by the same amount
         FakeOllama.reply["read"] = lambda b: {**self.RECEIPT, "subtotal": 13.50, "total": 14.25}
         x = self.scan(u)[1]
@@ -2023,7 +2023,11 @@ class TwoFactor(Base):
         u = self.register("val", encrypt=True)
         u.name = "val"
         self.turn_on(u)
-        raw = b"".join(Path(self.path + x).read_bytes() for x in ("", "-wal") if os.path.exists(self.path + x))
+        raw = Path(self.path).read_bytes()
+        try:
+            raw += Path(self.path + "-wal").read_bytes()
+        except FileNotFoundError:  # SQLite removes it when the last connection closes, which can be right now
+            pass
         self.assertNotIn(u.secret.encode(), raw)
         self.assertNotIn(base64.b32decode(u.secret + "=" * (-len(u.secret) % 8)), raw)
         c = Client(self.port)
