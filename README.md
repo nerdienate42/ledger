@@ -6,7 +6,7 @@ Ledger is a budgeting app you run yourself. Set a monthly spending budget, sort 
 
 There are no subscriptions, no ads, no bank logins and no tracking. Your budget lives in one small database on your own machine, and it goes nowhere you didn't send it.
 
-I built it for myself with Claude in November and thought I'd share it with whoever might find it useful. It's free and fully open-source!
+I built it for myself with Claude in November and thought I'd share it with whoever might find it useful. I know there are tons of free and paid budgeting apps, but I was never really impressed with the ones I tried so I decided to make that worked for me. It's free and fully open-source!
 
 <p align="center">
   <img src="docs/images/overview.png" width="31%" alt="The Overview on a phone: what's left to spend this month, income, and a progress bar for each category">
