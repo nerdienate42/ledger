@@ -882,6 +882,11 @@ class FakeCloud(http.server.BaseHTTPRequestHandler):
         return True
 
     def do_GET(self):
+        if self.path == "/moved/models":  # somewhere else, which must never be told the key
+            self.send_response(302)
+            self.send_header("Location", "/v1/models")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
         if self.path == "/v1/models" and self.allowed():
             self.answer({"data": [{"id": "models/gemini-2.5-flash"}, {"id": "gpt-5-mini"}, {"id": "text-embedding-3-small"}, {"id": "gpt-4o-mini-tts"}]})
 
@@ -1379,6 +1384,8 @@ class Receipts(Base):
         self.assertEqual((got["provider"], got["url"], got["has_key"], "key" in got), ("other", base, True, False))  # the key stays on the server
         self.status(a("POST", "scanning/models", {"provider": "other", "url": base, "key": ""}), 200)  # an empty key keeps the saved one
         self.status(a("PUT", "scanning", {"provider": "other", "url": base, "key": "", "model": "gemini-2.5-flash"}), 200)
+        # sent elsewhere: not followed, so the key stays with the address it was given for
+        self.assertIn("has moved", self.status(a("POST", "scanning/models", {"provider": "other", "url": base.replace("/v1", "/moved"), "key": FakeCloud.key}), 400)["error"])
         # a receipt read and sorted by the service
         u = self.user("cleo")
         id_, x = self.scan(u)

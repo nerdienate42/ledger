@@ -196,6 +196,15 @@ def clean_service(provider, base="", key=""):
     return {"provider": provider, "base": base, "key": key}
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect would take the API key along to wherever it points; the services here never need one."""
+    def redirect_request(self, *a, **k):
+        return None
+
+
+CLOUD = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
+
+
 def cloud_call(svc, path, body=None, timeout=TIMEOUT, on_text=None):
     who = SERVICES[svc["provider"]]["name"]
     headers = {"Content-Type": "application/json", "User-Agent": "Ledger"}
@@ -203,7 +212,7 @@ def cloud_call(svc, path, body=None, timeout=TIMEOUT, on_text=None):
         headers["Authorization"] = "Bearer " + svc["key"]
     req = urllib.request.Request(svc["base"] + path, json.dumps(body).encode() if body is not None else None, headers)
     try:
-        with OPENER.open(req, timeout=timeout) as r:
+        with CLOUD.open(req, timeout=timeout) as r:
             if on_text:
                 return cloud_stream(r, on_text, who)
             out = json.loads(r.read(5_000_000))
@@ -214,6 +223,8 @@ def cloud_call(svc, path, body=None, timeout=TIMEOUT, on_text=None):
             msg = str((err.get("error") or {}).get("message", "") if isinstance(err.get("error"), dict) else err.get("error", ""))[:200]
         except (ValueError, AttributeError):
             msg = ""
+        if e.code in (301, 302, 303, 307, 308):
+            raise ScanError(f"{who} has moved to another address. Check its address in Settings.")
         if e.code in (401, 403):
             raise ScanError(f"{who} refused the API key. Check it in Settings.{' ' + msg if msg else ''}")
         if e.code == 429:
@@ -261,7 +272,7 @@ def cloud_models(svc):
     if not isinstance(found, list):
         raise ScanError("That address didn't answer like an AI service.")
     names = []
-    for m in found[:400]:
+    for m in found[:2000]:
         name = m.get("id") if isinstance(m, dict) else None
         if not isinstance(name, str) or len(name) > 120:
             continue
