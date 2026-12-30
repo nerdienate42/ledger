@@ -1,10 +1,17 @@
-# Ledger
-
-**A simple, private budget for you and your household, on a server you own.**
+<p align="center"><img src="static/icon.svg" width="96" height="96" alt="Ledger's icon"></p>
+<h1 align="center">Ledger</h1>
+<p align="center"><b>A simple, private budget for you and your household, on a server you own.</b></p>
 
 Ledger is a budgeting app you run yourself. Set a monthly spending budget, sort what you spend into categories, and see at a glance how much is left. Snap a photo of a receipt and Ledger can fill in the items for you. It works in any browser, looks at home on a phone, and you can add it to your home screen like an app.
 
 There are no subscriptions, no ads, no bank logins and no tracking. Your budget lives in one small database on your own machine, and it goes nowhere you didn't send it.
+
+<p align="center">
+  <img src="docs/images/overview.png" width="31%" alt="The Overview on a phone: what's left to spend this month, income, and a progress bar for each category">
+  <img src="docs/images/review.png" width="31%" alt="Reviewing a scanned receipt: the store, date and account, and each item with its category">
+  <img src="docs/images/stats.png" width="31%" alt="Statistics: the monthly average, the highest month, and a chart of spending by month">
+</p>
+<p align="center"><img src="docs/images/laptop-dark.png" width="95%" alt="The Overview on a laptop, in dark mode"></p>
 
 ## What it does
 
@@ -110,4 +117,4 @@ More detail: [Security and privacy](docs/security.md) · [Backups and logs](docs
 
 ## License
 
-Ledger is free software under the [GNU Affero General Public License v3.0](LICENSE) (AGPL-3.0-only). You're free to use it, change it and share it. If you run a changed version for other people, offer them its source too. Ledger makes that easy: Settings links to a download of the exact code that's running.
+Ledger is free software under the [GNU Affero General Public License v3.0](LICENSE) (AGPL-3.0-only). You're free to use it, change it and share it. If you run a changed version for other people, offer them its source too.

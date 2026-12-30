@@ -2,6 +2,17 @@
 
 Newest first. Every build is a git tag; "released" means it went to production.
 
+## v0.4.0, released 2026-12-30
+The first public release. The app is exactly v0.4.0-beta.5, after three weeks of daily use; the README and docs are new. New since v0.3.4 (each beta and build is below):
+
+- An installer, and updates from Settings or with the `ledger` command.
+- Passkeys (Face ID, Touch ID and others), and app lock.
+- Receipts: screenshots of online orders; separate tax, tips and discounts; savings printed under items; gift cards.
+- Temporary categories, a budget that follows income, and what was saved each month.
+- **Changes the database** when coming from v0.3.4.
+
+Known problem: the source download in Settings leaves out passkeys.py. The full source is on GitHub.
+
 ## v0.4.0-beta.5 (build 49), released 2026-12-09
 No database change. Everything in beta.4 below, and:
 
