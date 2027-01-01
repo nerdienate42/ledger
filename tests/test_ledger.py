@@ -282,6 +282,26 @@ class Budgets(Base):
         self.assertEqual(u.month()[1]["transactions"], [])
         self.assertEqual(u("GET", "month?m=2026-10")[1]["transactions"][0]["amount_cents"], 9)
 
+    def test_reordering(self):
+        u, other = self.register("ora"), self.register("orin")
+        a, b, c = (self.category(u, name=n) for n in ("A", "B", "C"))
+        a1, a2 = self.category(u, name="A1", parent=a), self.category(u, name="A2", parent=a)
+        names = lambda: [x["name"] for x in u.month()[1]["categories"]]
+        self.assertEqual(names(), ["A", "B", "C", "A1", "A2"])
+        self.status(u("PUT", "categories/order", {"ids": [c, a, a2, a1, b]}), 200)
+        self.assertEqual(names(), ["C", "A", "A2", "A1", "B"])
+        self.category(u, name="D")
+        self.assertEqual(names()[-1], "D")  # added later: last
+        self.status(u("PUT", f"categories/{a}", {"name": "Apples", "limit_cents": 100}), 200)
+        self.assertEqual(names(), ["C", "Apples", "A2", "A1", "B", "D"])  # editing keeps its place
+        self.status(u("PUT", "categories/order", {"ids": [b]}), 200)  # left out: after, in their order
+        self.assertEqual(names(), ["B", "C", "Apples", "A2", "A1", "D"])
+        theirs = self.category(other, name="Theirs")
+        for bad in ([theirs], [b, b], "x", [1], ["0123456789abcdef"]):
+            self.status(u("PUT", "categories/order", {"ids": bad}), 400)
+        self.assertEqual(names(), ["B", "C", "Apples", "A2", "A1", "D"])
+        self.assertEqual([x["name"] for x in other.month()[1]["categories"]], ["Theirs"])
+
     def test_sub_categories_and_removal(self):
         u = self.register("lea")
         cat = self.category(u)
@@ -838,6 +858,56 @@ class FakeOllama(http.server.BaseHTTPRequestHandler):
             pass  # Ledger stopped listening
 
 
+class FakeCloud(http.server.BaseHTTPRequestHandler):
+    """Answers like an OpenAI-compatible service (Gemini, OpenAI, ...), using FakeOllama's replies."""
+    seen, key, busy = [], "sk-test-123", False
+
+    def log_message(self, *a):
+        pass
+
+    def answer(self, obj, code=200):
+        data = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def allowed(self):
+        if self.headers.get("Authorization") != "Bearer " + type(self).key:
+            self.answer({"error": {"message": "API key not valid."}}, 401)
+            return False
+        if type(self).busy:
+            self.answer({"error": {"message": "Quota exceeded."}}, 429)
+            return False
+        return True
+
+    def do_GET(self):
+        if self.path == "/moved/models":  # somewhere else, which must never be told the key
+            self.send_response(302)
+            self.send_header("Location", "/v1/models")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        if self.path == "/v1/models" and self.allowed():
+            self.answer({"data": [{"id": "models/gemini-2.5-flash"}, {"id": "gpt-5-mini"}, {"id": "text-embedding-3-small"}, {"id": "gpt-4o-mini-tts"}]})
+
+    def do_POST(self):
+        b = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path != "/v1/chat/completions" or not self.allowed():
+            return
+        type(self).seen.append(b)
+        parts = b["messages"][0]["content"]
+        like = {"model": b["model"], "messages": [{"content": parts[0]["text"], **({"images": [p["image_url"]["url"] for p in parts[1:]]} if len(parts) > 1 else {})}]}
+        pump = "fuel pump" in parts[0]["text"]
+        got = FakeOllama.reply["pump" if pump else "read" if len(parts) > 1 else "sort"](like)
+        text = "```json\n" + json.dumps(got) + "\n```"  # some services wrap it
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        for i in range(0, len(text), 40):
+            self.wfile.write(b"data: " + json.dumps({"choices": [{"delta": {"content": text[i:i + 40]}}]}).encode() + b"\n\n")
+        self.wfile.write(b"data: [DONE]\n\n")
+
+
 class Receipts(Base):
     JPEG = base64.b64encode(b"\xff\xd8\xff" + b"SECRETPHOTO" * 20).decode()
     RECEIPT = {"merchant": "Corner Mart #1234", "date": "", "discounts": 0, "tax": 0.75, "tip_and_fees": 0, "total": 15.75,
@@ -1295,6 +1365,44 @@ class Receipts(Base):
         self.status(u("PUT", "receipts/" + id_, {**body, "discount_cents": 500}), 200)
         self.assertEqual(sum(spent().values()), 4248 + 150 - 500)
         self.assertNotIn("off_cents", self.status(u("GET", "receipts/" + id_), 200)["items"][0])
+
+    def test_online_service(self):
+        cloud = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeCloud)
+        threading.Thread(target=cloud.serve_forever, daemon=True).start()
+        self.addCleanup(cloud.server_close)
+        self.addCleanup(cloud.shutdown)
+        self.addCleanup(self.models)
+        FakeCloud.seen, FakeCloud.busy = [], False
+        base = f"http://127.0.0.1:{cloud.server_port}/v1"
+        a = self.admin
+        self.assertIn("API key", self.status(a("POST", "scanning/models", {"provider": "gemini", "key": ""}), 400)["error"])
+        self.assertIn("refused the API key", self.status(a("POST", "scanning/models", {"provider": "other", "url": base, "key": "wrong"}), 400)["error"])
+        r = self.status(a("POST", "scanning/models", {"provider": "other", "url": base, "key": FakeCloud.key}), 200)
+        self.assertEqual([m["name"] for m in r["models"]], ["gpt-5-mini", "gemini-2.5-flash"])  # no embeddings or speech
+        self.status(a("PUT", "scanning", {"provider": "other", "url": base, "key": FakeCloud.key, "model": "gemini-2.5-flash"}), 200)
+        got = self.status(a("GET", "scanning"), 200)
+        self.assertEqual((got["provider"], got["url"], got["has_key"], "key" in got), ("other", base, True, False))  # the key stays on the server
+        self.status(a("POST", "scanning/models", {"provider": "other", "url": base, "key": ""}), 200)  # an empty key keeps the saved one
+        self.status(a("PUT", "scanning", {"provider": "other", "url": base, "key": "", "model": "gemini-2.5-flash"}), 200)
+        # sent elsewhere: not followed, so the key stays with the address it was given for
+        self.assertIn("has moved", self.status(a("POST", "scanning/models", {"provider": "other", "url": base.replace("/v1", "/moved"), "key": FakeCloud.key}), 400)["error"])
+        # a receipt read and sorted by the service
+        u = self.user("cleo")
+        id_, x = self.scan(u)
+        self.assertEqual((x["status"], [i["name"] for i in x["items"]]), ("review", ["MILK 1GAL 00412345", "PAPER TWL", "XQZ 9"]))
+        self.assertEqual(x["items"][0]["category_id"], u.food)
+        sent = FakeCloud.seen[0]
+        self.assertEqual((sent["model"], sent["temperature"], sent["response_format"]["type"]), ("gemini-2.5-flash", 0, "json_schema"))
+        self.assertTrue(sent["messages"][0]["content"][1]["image_url"]["url"].startswith("data:image/jpeg;base64,"))
+        FakeCloud.busy = True
+        _, x = self.scan(u)
+        self.assertEqual(x["status"], "failed")
+        self.assertIn("used up its limit", x["error"])
+        FakeCloud.busy = False
+        # switching back to Ollama forgets the key
+        self.models()
+        self.assertEqual(self.status(a("GET", "scanning"), 200)["has_key"], False)
+        self.assertEqual(self.status(a("GET", "scanning"), 200)["provider"], "ollama")
 
     def test_second_opinion(self):
         u = self.user("kai")

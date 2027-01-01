@@ -67,7 +67,7 @@ def check_proxy_settings():
         sys.exit("LEDGER_PROXY_ONLY needs LEDGER_PROXY_IP, the proxy's address. For a proxy on this machine, set LEDGER_BIND=127.0.0.1 instead.")
 UPDATES = Path(os.environ.get("LEDGER_UPDATES") or Path(DB).resolve().parent / "update.json")  # written by the `ledger` command
 HOSTS |= {h for h in re.split(r"[ ,]+", os.environ.get("LEDGER_DOMAIN", "").lower()) if h}
-VERSION, BUILD = "0.4.1", 52  # VERSION: the release being worked towards; BUILD: up by one for every build handed over
+VERSION, BUILD = "0.5.0", 54  # VERSION: the release being worked towards; BUILD: up by one for every build handed over
 SESSION_DAYS = 30  # at most, however often it's used
 IDLE_DAYS = 14  # a device unused this long signs in again
 TRUST_DAYS = 30  # "don't ask for a code on this device"
@@ -1333,8 +1333,23 @@ def opened(table, x):
 def list_rows(c, u, table, where="", args=(), deleted=False):
     if table not in NO_TRASH:
         where += f" AND deleted IS {'NOT ' if deleted else ''}NULL"
-    return [{"id": r["id"], **opened(table, open_json(u["dek"], r["data"], aad(table, u, r["id"])))} for r in c.execute(
+    rows = [{"id": r["id"], **opened(table, open_json(u["dek"], r["data"], aad(table, u, r["id"])))} for r in c.execute(
         f"SELECT * FROM {table} WHERE budget_id=? {where} ORDER BY rowid", (u["id"], *args))]
+    if table == "categories":  # in the order people chose; ones added since come last, oldest first
+        rows.sort(key=lambda x: x.get("pos", 1e9) if isinstance(x.get("pos"), int) else 1e9)
+    return rows
+
+
+def order_categories(c, bd, ids):
+    """Number the categories in the order given. Any left out keep their place after them."""
+    if not isinstance(ids, list) or len(ids) > 2000 or not all(isinstance(x, str) for x in ids) or len(set(ids)) != len(ids):
+        raise Bad("Invalid order.")
+    cats = {x["id"]: x for x in list_rows(c, bd, "categories")}
+    if any(x not in cats for x in ids):
+        raise Bad("A category in that list doesn't exist any more. Reload and try again.")
+    for n, id_ in enumerate(ids + [x for x in cats if x not in ids]):
+        if cats[id_].get("pos") != n:
+            put_cat(c, bd, {**cats[id_], "pos": n}, id_)
 
 
 def put_cat(c, u, obj, id_=None):
@@ -1802,6 +1817,12 @@ def scan_config(c):
     return json.loads(r["value"]) if r else None
 
 
+def scan_target(config):
+    """Where receipts go to be read: an Ollama address, or an online service with its key."""
+    p = config.get("provider", "ollama")
+    return config["url"] if p == "ollama" else {"provider": p, "base": config["url"], "key": config.get("key", "")}
+
+
 def category_choices(c, bd):
     live = {x["id"]: x for x in list_rows(c, bd, "categories") if not x["archived"]}
     return [(x["id"], (live[x["parent"]]["name"] + " > " if x["parent"] in live else "") + x["name"]) for x in live.values()]
@@ -1889,12 +1910,12 @@ def scan_job(bd, id_, config, today, about):
                 learn_from_past(c, bd)
                 status, cats, memory = "review", category_choices(c, bd), list_rows(c, bd, "memory")
                 if about.get("kind") == "pump":
-                    data = receipts.read_pump(config["url"], config["model"], images, dt.date.fromisoformat(about["taken"]), progress)
+                    data = receipts.read_pump(scan_target(config), config["model"], images, dt.date.fromisoformat(about["taken"]), progress)
                     receipts.fuel_category(data, cats, memory)
                 else:
-                    data = receipts.read(config["url"], config["model"], images, today, progress)
+                    data = receipts.read(scan_target(config), config["model"], images, today, progress)
                     try:
-                        receipts.categorize(config["url"], config["text_model"] or config["model"], data, cats, memory, progress, config.get("check_model", ""))
+                        receipts.categorize(scan_target(config), config["text_model"] or config["model"], data, cats, memory, progress, config.get("check_model", ""))
                     except receipts.ScanError as e:
                         data["note"] = f"Categories couldn't be suggested this time. {e}"
                 data["duplicate"] = is_duplicate(c, bd, data)
@@ -2282,11 +2303,24 @@ def pull_job(key):
 
 
 def route_scanning(c, method, path, b):
-    """Administrator only: where Ollama is and which models to use."""
+    """Administrator only: which AI reads receipts (an Ollama server, or an online service) and which models to use."""
+    def service():
+        """The online service asked about; an empty key keeps the one saved for it."""
+        p, saved = b.get("provider"), scan_config(c) or {}
+        key = b.get("key") or ""
+        if not key and saved.get("provider") == p and (p != "other" or saved.get("url") == str(b.get("url") or "").strip().rstrip("/")):
+            key = saved.get("key", "")
+        return receipts.clean_service(p, b.get("url"), key)
     try:
         if (method, path) == ("GET", "/api/scanning"):
-            return {"url": "", "model": "", "text_model": "", "check_model": "", **(scan_config(c) or {})}
+            v = {"provider": "ollama", "url": "", "model": "", "text_model": "", "check_model": "", **(scan_config(c) or {})}
+            v["has_key"] = bool(v.pop("key", ""))  # the key itself never goes back to a browser
+            return v
         if (method, path) == ("POST", "/api/scanning/models"):
+            if b.get("provider", "ollama") != "ollama":
+                svc = service()
+                found = receipts.cloud_models(svc)
+                return {"url": svc["base"], "models": found, "recommended": [], "suggested": receipts.suggest(svc["provider"], [m["name"] for m in found])}
             url = receipts.clean_url(b.get("url"))
             return {"url": url, "models": receipts.models(url), "recommended": receipts.RECOMMENDED}
         if (method, path) == ("GET", "/api/scanning/pulls"):
@@ -2309,12 +2343,16 @@ def route_scanning(c, method, path, b):
                     threading.Thread(target=pull_job, args=(key,), daemon=True).start()
             return {"ok": True}
         if (method, path) == ("PUT", "/api/scanning"):
-            if not b.get("url"):
+            if not b.get("url") and b.get("provider", "ollama") == "ollama":  # turning scanning off
                 with writing(c):
                     c.execute("DELETE FROM config WHERE key='scanning'")
                 return {"ok": True}
-            v = {"url": receipts.clean_url(b["url"]), "model": text(b.get("model"), 120, True), "text_model": text(b.get("text_model"), 120),
-                 "check_model": text(b.get("check_model"), 120)}
+            models = {"model": text(b.get("model"), 120, True), "text_model": text(b.get("text_model"), 120), "check_model": text(b.get("check_model"), 120)}
+            if b.get("provider", "ollama") != "ollama":
+                svc = service()
+                v = {"provider": svc["provider"], "url": svc["base"], "key": svc["key"], **models}
+            else:
+                v = {"url": receipts.clean_url(b["url"]), **models}
             with writing(c):
                 c.execute("INSERT OR REPLACE INTO config VALUES('scanning',?)", (json.dumps(v),))
             return {"ok": True}
@@ -2613,6 +2651,10 @@ def route(h, c, method, path, q, b):
                         put_cat(c, bd, {**x, "archived": False}, x["id"])
         return {"ok": True}
 
+    if (method, path) == ("PUT", "/api/categories/order"):
+        with writing(c):
+            order_categories(c, bd, b.get("ids"))
+        return {"ok": True}
     m = re.fullmatch(r"/api/categories/([0-9a-f]{16})/(merge|usage)", path)
     if m and (method, m[2]) == ("GET", "usage"):
         return category_usage(c, bd, m[1])

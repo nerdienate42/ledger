@@ -2,6 +2,31 @@
 
 Newest first. Every build is a git tag; "released" means it went to production.
 
+## v0.5.0-beta.1 (build 54), released 2027-01-01
+No database change. Covers builds 41 to 54, below. New since v0.4.1:
+
+- Scanning can use an online AI instead of Ollama: Google Gemini, OpenAI, or another service that accepts OpenAI's requests.
+- Tap a category on the Overview to see what was bought in it that month.
+- Put categories in your own order: Budget, then Reorder.
+- Categories without a budget show their share of the month's budget.
+- The lock screen asks for Face ID or Touch ID by itself, and its button is within reach of a thumb.
+- A scanned receipt's account is chosen while reviewing it, filled in from the card's digits.
+
+### Build 54
+From a review before release:
+
+- An online AI's API key is never passed on if the service redirects somewhere else.
+- Reordering keeps up with a quick flick, instead of moving one place.
+- Choosing another AI while Ledger is still connecting to the first no longer shows the first one's models.
+- Tapping the biometrics button repeatedly no longer starts several requests at once.
+- Long model lists, such as OpenRouter's, are no longer cut short at 400.
+
+## Build 53 (development, towards v0.5.0)
+No database change. Merges v0.4.1 from main. Most of its fixes came from here; new to development:
+
+- Updating Ledger now updates the `ledger` command too, and `ledger status` says to use sudo instead of claiming Ledger isn't installed.
+- The new README, screenshots and guides in docs/, with this version's features added, and SECURITY.md.
+
 ## v0.4.1 (build 52), released 2026-12-30
 No database change. Fixes for new installs, and for scanning:
 
@@ -23,22 +48,66 @@ The first public release. The app is exactly v0.4.0-beta.5, after three weeks of
 
 Known problem: the source download in Settings leaves out passkeys.py (fixed in v0.4.1).
 
-## v0.4.0-beta.5 (build 49), released 2026-12-09
-No database change. Everything in beta.4 below, and:
+## Build 51 (development, towards v0.5.0)
+No database change.
 
-- Fixed: a receipt could wrongly show "Reading was interrupted": when Try again was pressed straight after it failed (the new scan was ignored), or when the app checked on it at the moment its scan started or finished. The release checks caught these as tests that sometimes failed.
+- Scanning no longer holds the screen after pressing Scan. Photos are prepared in the background as they're added, the sheet closes straight away, and the photos upload in the background; the Receipts card shows "Sending…" until the server has them. If they can't be sent, the card keeps them ("Couldn't send. Tap to try again", or Remove) until you try again, as long as Ledger stays open.
+- Fixed: a receipt could still, very rarely, show "Reading was interrupted" for a split second as its scan finished (beta.5's fix cleared the scan's mark just before its result was saved). Now the mark stays until the result is saved, and Try again may start a new scan as soon as the old one is finished.
+
+## Build 50 (development, towards v0.5.0)
+Merges beta.4 and beta.5 from beta. Development already had their changes: build 47 (savings in Discounts) and the fixes below.
+
+- Fixed: a receipt could wrongly show "Reading was interrupted": when Try again was pressed straight after it failed (the new scan was ignored), or when the app checked on it at the moment its scan started or finished.
 - Tests that sometimes failed on a busy server now wait properly (the request log, and two-factor codes near the end of their 30 seconds).
 
-## v0.4.0-beta.4 (build 48), not released (a release check failed; see beta.5)
+## v0.4.0-beta.5 (build 49), released 2026-12-09
+Build 47's savings change and the fixes in build 50, on their own for v0.4.0.
+
+## v0.4.0-beta.4 (build 48), not released
+Build 47's savings change for v0.4.0; a release check failed, so beta.5 replaced it.
+
+## Build 47 (development, towards v0.5.0)
+No database change.
 
 - Savings printed under items (Costco's) now show in the Discounts box on the review screen, and each item keeps its printed price, with "Savings −$2.00, in Discounts" under it, so the screen matches the paper receipt. When saved, each saving still comes off its own item's category. Removing an item takes its saving out of Discounts too; lowering Discounts below those savings shares all discounts out in proportion instead.
 - The note about those savings is no longer an orange warning at the top: it's a plain line under the Discounts box.
 
+## Build 46 (development, towards v0.5.0)
+Merges build 45 from beta: the same Costco fix as build 44 below, released on its own for v0.4.0. Nothing else changes.
+
 ## v0.4.0-beta.3 (build 45), released 2026-12-09
+The Costco savings fix (build 44) and the tests' date fix (build 41), on their own for production before v0.5.0.
+
+## Build 44 (development, towards v0.5.0)
 No database change.
 
-- Fixed: Costco's instant savings lines (such as `0000402843 /867221 2.00-A`, or `TPD/1234567 3.00-`) could be read as items of their own, asking for a category, and then counted again as a discount. Each is now taken off the item printed above it, however the AI listed it (with or without its minus sign, and whether or not it also reported the total savings). Other coupon and savings lines listed as items become a discount on the whole receipt. The review screen says how much was taken off.
-- Tests no longer assume it's November 2026.
+- Fixed: Costco's instant savings lines (such as `TPD/1234567 3.00-` or `0000356789 / 1234567 3.00-`) could be read as items of their own, asking for a category. Each is now taken off the item printed above it, however the AI listed it (with or without its minus sign, and whether or not it also reported the total savings). Other coupon and savings lines listed as items become a discount on the whole receipt. The review screen says how much was taken off.
+
+## Build 43 (development, towards v0.5.0)
+No database change.
+
+- Scanning: the account is chosen on the review screen, not before scanning. It's filled in from the card digits on the receipt, or the default account, and says so; change it there if it's wrong. A gas pump uses the default account.
+- Categories can be put in any order: Budget, then Reorder. Drag a category by its handle (or use the arrow keys); its sub-categories move with it, and can be reordered within it. The order is used everywhere, and in a shared budget it's the same for everyone. New categories go at the end.
+
+## Build 42 (development, towards v0.5.0)
+No database change.
+
+- Overview: tap a category to see what was bought in it that month, newest first. Tap a purchase to open it.
+- Overview: a category with no budget of its own now has a gray bar showing its share of the monthly spending budget (or of income, when the budget follows income), such as "10% of your monthly budget".
+- Receipt scanning can use an online AI instead of Ollama: Google Gemini, OpenAI, or another service that accepts OpenAI's requests (OpenRouter, Groq, LM Studio and others). Paste an API key in Settings. Settings warns that photos then leave your network. The key stays on the server.
+
+## Build 41 (development, towards v0.5.0)
+No database change.
+
+- App lock: the lock screen asks for Face ID or Touch ID straight away when Ledger opens or comes back on screen, so there's nothing to tap. If you cancel, or it doesn't recognise you, the button is still there to try again, along with the password.
+- The button is now "Unlock with Biometrics", and on a phone or iPad it sits at the bottom of the screen, within reach of your thumb.
+
+## Build 40 (development)
+No database change.
+
+- A new server's first account needs a setup code, so a stranger who finds the server before you can't make themselves administrator. The installer prints it; it's also in the log, or run `sudo ledger setup-code`. Servers that already have accounts aren't affected.
+- The source download (Settings > About) now includes every file Ledger needs, including passkeys.py, which v0.4.0-beta.1 and beta.2 left out.
+- install.sh makes /etc/ledger/ledger.env readable only by root, since it can hold the proxy's shared secret.
 
 ## v0.4.0-beta.2 (build 39), released 2026-11-28
 No database change.

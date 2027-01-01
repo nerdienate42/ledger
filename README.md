@@ -21,6 +21,7 @@ I built it for myself with Claude in November and thought I'd share it with whoe
 - **A monthly spending budget**: a fixed amount, or whatever income comes in that month.
 - **Categories and sub-categories**, each with its own budget if you want one, and progress bars that show how you're doing.
 - **Temporary categories** for a trip or a one-off project. They disappear after the month you choose, and stay in the months you used them.
+- **Your own order**: drag categories into the order you like.
 
 ### Tracking spending
 - **Quick to add**: expenses and income, with a note, a date and the card or account you paid with.
@@ -34,10 +35,10 @@ I built it for myself with Claude in November and thought I'd share it with whoe
 - **Gas pumps**: take a photo of the pump's display after filling up.
 - **It learns**: once you've put an item in a category, it remembers for next time, so reviewing gets quicker.
 - **You always check before anything is saved.** Entering a receipt by hand works without any AI at all.
-- Scanning uses AI models on your own [Ollama](https://ollama.com) server, so receipts stay on your network. See [Receipt scanning](docs/receipts.md).
+- Scanning uses AI models on your own [Ollama](https://ollama.com) server, so receipts stay on your network. No graphics card? Use an online AI instead, such as Google Gemini or ChatGPT. See [Receipt scanning](docs/receipts.md).
 
 ### Seeing where it goes
-- **Overview**: what's left this month, income, what you saved, and every category at a glance.
+- **Overview**: what's left this month, income, what you saved, and every category at a glance. Tap one to see what you bought.
 - **Stats**: trends month by month, spending by category, store, item and day of the week, your largest purchases, and spending on each account.
 
 ### Sharing
@@ -60,7 +61,7 @@ I built it for myself with Claude in November and thought I'd share it with whoe
 
 - **A small Debian 12+ or Ubuntu 22.04+ machine with systemd**: a virtual machine, a container (such as a Proxmox LXC), or a spare computer. Ledger is light: 512 MB of memory is plenty, and it needs only a little disk space, plus room for your receipt photos and backups.
 - **Optional, for HTTPS and your own web address**: a domain name and a reverse proxy such as [Caddy](https://caddyserver.com). Ledger works without one on your home network. You'll want one for passkeys, Face ID and notifications, and before letting it be reached from outside your home.
-- **Optional, for receipt scanning**: an [Ollama](https://ollama.com) server, ideally on a computer with a graphics card.
+- **Optional, for receipt scanning**: an [Ollama](https://ollama.com) server, ideally on a computer with a graphics card, or an API key for an online AI such as Google Gemini.
 
 ## Setting it up
 
@@ -80,7 +81,7 @@ It installs what Ledger needs, sets it up as a service, and starts it on port 80
 
 **5. Give it HTTPS (recommended).** Point a reverse proxy at Ledger and tell Ledger your domain. The [reverse proxy guide](docs/reverse-proxy.md) has a ready-made Caddy setup, and covers nginx and Cloudflare.
 
-**6. Set up receipt scanning (optional).** Install [Ollama](https://ollama.com) on a machine with a graphics card, and let it accept connections from your network (`OLLAMA_HOST=0.0.0.0`). Then in Ledger, open Settings > Receipts and press *Set up scanning*, enter Ollama's address, and press Install on the recommended models. Ledger asks Ollama to download them. See [Receipt scanning](docs/receipts.md).
+**6. Set up receipt scanning (optional).** Install [Ollama](https://ollama.com) on a machine with a graphics card, and let it accept connections from your network (`OLLAMA_HOST=0.0.0.0`). Then in Ledger, open Settings > Receipts and press *Set up scanning*, enter Ollama's address, and press Install on the recommended models. Ledger asks Ollama to download them. To use an online AI instead, choose it there and paste its API key. See [Receipt scanning](docs/receipts.md).
 
 ## Keeping it up to date
 
@@ -96,7 +97,7 @@ Every update backs up your data first. If the new version doesn't start, Ledger 
 
 - **It stays on your server.** Ledger doesn't track you or report back to anyone. It only reaches out to:
   - GitHub, once a day, to check for a new release;
-  - your Ollama server, if you set up scanning;
+  - the AI you choose, if you set up scanning: your own Ollama server, or an online service such as Google Gemini or OpenAI, which then receives your receipt photos;
   - your phone's notification service, if you turn notifications on. Messages are encrypted, so Apple or Google can't read them.
 - **Backups** are made every day in `/var/lib/ledger/backups`. They're on the same disk as your data, so copy them somewhere else too, such as a NAS. `sudo ledger restore` brings one back.
 - **Forgot a password?** If encryption is off, the administrator can run `sudo ledger reset-password USERNAME`. If it's on, only your recovery code can get you back in. That's the point of encryption, so keep the code somewhere safe.

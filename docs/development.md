@@ -2,7 +2,7 @@
 
 Ledger is Python 3 and SQLite on the server, and plain JavaScript and CSS in the browser, with no build step. The server needs only `python3-cryptography` beyond the standard library.
 
-- `server.py`: the web server, the API and the database. `receipts.py` reads receipts with Ollama, `passkeys.py`, `twofactor.py` and `push.py` do what they say.
+- `server.py`: the web server, the API and the database. `receipts.py` reads receipts with Ollama or an online AI, `passkeys.py`, `twofactor.py` and `push.py` do what they say.
 - `static/`: the app itself (`app.js`, `app.css`, `index.html`).
 - `install.sh` and `ops/ledger`: the installer and the `ledger` command.
 - `tests/`: run them all with `python3 -m unittest discover -s tests`.

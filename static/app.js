@@ -30,7 +30,8 @@ const P = {
   trends: '<path d="M5 20V11M12 20V4M19 20v-6"/>', search: '<circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/>', filter: '<path d="M4 6h16M7 12h10M10 18h4"/>',
   plus: '<path d="M12 5v14M5 12h14"/>', left: '<path d="M14 6l-6 6 6 6"/>', right: '<path d="M10 6l6 6-6 6"/>', x: '<path d="M6 6l12 12M18 6L6 18"/>',
   out: '<path d="M10 4H5v16h5M15 8l4 4-4 4M19 12H9"/>', sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.5 1.5M17.5 17.5L19 19M5 19l1.5-1.5M17.5 6.5L19 5"/>',
-  moon: '<path d="M20 14.5A8.5 8.5 0 0 1 9.5 4 8.5 8.5 0 1 0 20 14.5z"/>'
+  moon: '<path d="M20 14.5A8.5 8.5 0 0 1 9.5 4 8.5 8.5 0 1 0 20 14.5z"/>',
+  grip: '<path d="M5 8h14M5 12h14M5 16h14"/>'
 };
 const icon = n => `<svg class="i" viewBox="0 0 24 24" aria-hidden="true">${P[n]}</svg>`;
 const SETTABS = {general: 'General', sharing: 'Sharing', receipts: 'Receipts', admin: 'Admin'};
@@ -198,23 +199,43 @@ function lockView() {
   data = people = trash = stats = null;  // nothing of the budget stays in the page
   if ($('#sheet').open) $('#sheet').close();
   const pk = S.user.passkeys > 0 && PK.ok();
-  panel(`<div><h1>Ledger is locked</h1><p class="lead">${esc(S.user.name)}, ${pk ? `use ${PK.how()} or your password to carry on.` : 'enter your password to carry on.'}</p></div>
-    ${pk ? `<button type="button" class="btn" id="pkunlock">Unlock with ${PK.how()}</button>` : ''}
+  panel(`<div><h1>Ledger is locked</h1><p class="lead">${esc(S.user.name)}, ${pk ? 'use biometrics or your password to carry on.' : 'enter your password to carry on.'}</p></div>
     <form><label>Password<input name="password" type="password" autocomplete="current-password" required maxlength="200"></label><p class="err" role="alert"></p>
-    <button type="submit" class="${pk ? 'ghost' : 'btn'}">Unlock</button><button type="button" class="link" id="lockout">Sign out</button></form>`);
+    <button type="submit" class="${pk ? 'ghost' : 'btn'}">Unlock</button><button type="button" class="link" id="lockout">Sign out</button></form>
+    ${pk ? '<button type="button" class="btn thumb" id="pkunlock">Unlock with Biometrics</button>' : ''}`);
+  if (pk) $('.center').classList.add('hasthumb');
   const f = $('form');
   wire(f, async fd => { await api('POST', 'unlock', {password: fd.get('password')}); boot(); });
   $('#lockout').onclick = signOut;
-  if ($('#pkunlock')) $('#pkunlock').onclick = async () => {
+  if (!pk) return;
+  const btn = $('#pkunlock');
+  let asking = null, pending = null;  // the request in progress, so a tap can replace the automatic one
+  const unlock = async auto => {
+    asking?.abort(); asking = new AbortController();
+    const {signal} = asking;
+    await pending;  // the browser allows one request at a time: let the cancelled one finish
+    if (signal.aborted) return;  // tapped again meanwhile: that one goes ahead
     $('.err', f).textContent = '';
+    let done;
+    pending = new Promise(r => done = r);
     try {
       const {options: o} = await api('POST', 'unlock/start');
-      const cred = await navigator.credentials.get({publicKey: {...o, challenge: PK.buf(o.challenge), allowCredentials: o.allowCredentials.map(x => ({...x, id: PK.buf(x.id)}))}});
+      const cred = await navigator.credentials.get({signal, publicKey: {...o, challenge: PK.buf(o.challenge), allowCredentials: o.allowCredentials.map(x => ({...x, id: PK.buf(x.id)}))}});
       const r = cred.response;
       await api('POST', 'unlock/passkey', {id: cred.id, authenticator: PK.b64(r.authenticatorData), client: PK.b64(r.clientDataJSON), signature: PK.b64(r.signature)});
       boot();
-    } catch (e) { if (!PK.quiet(e)) $('.err', f).textContent = e.message; }
+    } catch (e) { if (!auto && !signal.aborted && !PK.quiet(e)) $('.err', f).textContent = e.message; }
+    finally { done(); }
   };
+  btn.onclick = () => unlock(false);
+  // Ask straight away, once, while the lock screen is showing. Locked as the phone went to the background:
+  // wait until Ledger is back on screen. If the browser wants a tap first, the button is there.
+  const ask = () => { if (document.body.contains(btn)) unlock(true); };
+  if (!document.hidden) ask();
+  else document.addEventListener('visibilitychange', function back() {
+    if (document.hidden) return;
+    document.removeEventListener('visibilitychange', back); ask();
+  });
 }
 document.addEventListener('visibilitychange', () => {
   const after = S?.user?.lock_after;
@@ -511,10 +532,11 @@ const assignedNow = () => {
   return live.filter(c => !c.parent).reduce((t, c) => t + Math.max(c.limit_now, live.filter(k => k.parent === c.id).reduce((a, k) => a + k.limit_now, 0)), 0);
 };
 const assigned = () => tree().reduce((t, c) => t + (c.archived ? 0 : c.limit), 0);
-const meter = (spent, limit) => {
-  const p = limit ? spent / limit : 0, cls = p > 1 ? 'over' : p >= .9 && p < 1 ? 'near' : '';
+const meter = (spent, limit, kind = '') => {
+  const p = limit ? spent / limit : 0, cls = kind || (p > 1 ? 'over' : p >= .9 && p < 1 ? 'near' : '');
   return `<div class="meter ${cls}"><i style="width:${Math.min(100, p * 100)}%"></i></div>`;
 };
+const pctOf = (a, b) => { const p = a / b * 100; return `${p > 0 && p < 1 ? '<1' : Math.round(p)}%`; };
 const ofLimit = (s, l) => `<span class="amt">${money(s)}${l ? `<span class="sub"> / ${money(l)}</span>` : ''}</span>`;
 
 function overview() {
@@ -529,10 +551,12 @@ function overview() {
     ? `<span class="sub">${left < 0 ? '⚠ Over budget by' : 'Left to spend'}</span><strong>${money(Math.abs(left))}</strong><div>${meter(spent, budget)}<p class="sub" style="margin-top:8px">${money(spent)} of ${money(budget)}${fromIncome ? ' income' : ''} spent</p></div>`
     : `<span class="sub">Spent this month</span><strong>${money(spent)}</strong><button class="link" data-tab="budget">Set a spending budget</button>`;
   const rows = cats.map(c => {
-    const l = c.limit - c.spent, state = (c.archived ? (c.ended ? `Ended after ${monYear(c.until)}` : 'Removed category') : !c.limit ? 'No budget set' : l < 0 ? `⚠ ${money(-l)} over` : `${money(l)} left`)
+    // No budget of its own: the bar is its share of the month's spending budget instead
+    const share = !c.limit && budget > 0 && !(fromIncome && !income), l = c.limit - c.spent;
+    const state = (c.archived ? (c.ended ? `Ended after ${monYear(c.until)}` : 'Removed category') : !c.limit ? `No budget set${share && c.spent > 0 ? ` · ${pctOf(c.spent, budget)} of your ${fromIncome ? 'income' : 'monthly budget'}` : ''}` : l < 0 ? `⚠ ${money(-l)} over` : `${money(l)} left`)
       + (c.until && !c.archived ? ` · until ${monYear(c.until)}` : '');
-    return `<div class="row"><span class="ico">${esc(c.icon || '•')}</span><span class="grow"><span class="line"><span class="name">${esc(c.name)}</span>${ofLimit(c.spent, c.limit)}</span>${c.limit ? meter(c.spent, c.limit) : ''}<span class="sub">${state}</span></span></div>` +
-      c.kids.map(k => `<div class="row child"><span class="grow"><span class="line"><span class="name">${esc(k.name)}${k.limit_cents && k.spent > k.limit_cents ? ' ⚠' : ''}</span>${ofLimit(k.spent, k.limit_cents)}</span>${k.limit_cents ? meter(k.spent, k.limit_cents) : ''}</span></div>`).join('');
+    return `<button class="row" data-ovcat="${c.id}"><span class="ico">${esc(c.icon || '•')}</span><span class="grow"><span class="line"><span class="name">${esc(c.name)}</span>${ofLimit(c.spent, c.limit)}</span>${c.limit ? meter(c.spent, c.limit) : share ? meter(c.spent, budget, 'share') : ''}<span class="sub">${state}</span></span></button>` +
+      c.kids.map(k => `<button class="row child" data-ovcat="${k.id}"><span class="grow"><span class="line"><span class="name">${esc(k.name)}${k.limit_cents && k.spent > k.limit_cents ? ' ⚠' : ''}</span>${ofLimit(k.spent, k.limit_cents)}</span>${k.limit_cents ? meter(k.spent, k.limit_cents) : ''}</span></button>`).join('');
   }).join('');
   const recent = purchases(data.transactions).slice(0, 7);
   const warn = (backupBad(S.backup) ? '<div class="card pad notice"><span>⚠ Backups aren\'t working.</span><button class="link" data-tab="settings" data-set="admin">See details</button></div>' : '') + (S.updates?.available && !updBusy(S.updates) ? `<div class="card pad notice info"><span>Ledger ${esc(S.updates.latest)} is available.</span><button class="link" data-tab="settings" data-set="admin">Update</button></div>` : '');
@@ -540,6 +564,21 @@ function overview() {
   <div class="cols"><section class="card list"><div class="chead"><h2>Categories</h2><button class="link" data-tab="budget">Edit</button></div>${rows || '<div class="empty"><p>No categories yet.</p><button class="ghost" data-tab="budget">Add categories</button></div>'}</section>
   <div class="stack"><section class="card list"><div class="chead"><h2>Recent</h2>${recent.length ? '<button class="link" data-tab="activity">View all</button>' : ''}</div>${recent.map(t => txRow(t, true)).join('') || '<div class="empty"><p>No transactions this month.</p><button class="ghost" data-act="add">Add one</button></div>'}</section>${upcoming()}</div></div>`;
 }
+function catPurchases(id) {
+  const c = data.categories.find(x => x.id === id);
+  if (!c) return;
+  const ids = [id, ...data.categories.filter(k => k.parent === id).map(k => k.id)];
+  const list = purchases(data.transactions.filter(t => t.kind === 'expense' && ids.includes(t.category_id)));
+  const n = catName(id), total = data.transactions.filter(t => t.kind === 'expense' && ids.includes(t.category_id)).reduce((a, t) => a + t.amount_cents, 0);
+  sheet(`${esc(n.icon)} ${esc(n.name)}`, `<p class="sub">${mName(month, true)} · ${list.length} purchase${list.length === 1 ? '' : 's'} · ${exact(total)}</p>
+    <div class="card list catlist">${list.length ? dayList(list) : '<div class="empty"><p>Nothing spent in this category this month.</p></div>'}</div>`, {});
+  $('#sheet .catlist').onclick = e => {  // the sheet sits outside the page, so its rows need their own handler
+    const b = e.target.closest('[data-tx],[data-receipt]');
+    if (b) b.dataset.tx ? openTx(b.dataset.tx) : openReceipt(b.dataset.receipt);
+  };
+}
+// newest first, each with its date
+const dayList = list => [...list].sort((a, b) => b.date.localeCompare(a.date)).map(t => txRow(t, true)).join('');
 function catName(id) {
   const c = data.categories.find(x => x.id === id), p = c?.parent && data.categories.find(x => x.id === c.parent);
   return {icon: c?.icon || p?.icon || '•', name: c ? (p ? `${p.name} › ${c.name}` : c.name) : ''};
@@ -830,7 +869,7 @@ async function sendReceipt(parts, extra, b0, job = {b: b0, kind: extra.kind || '
 }
 function scanSheet(kind = '') {
   if (!S.scanning) {
-    sheet('Set up scanning first', `<p>To read photos, Ledger needs an Ollama server with AI models on your network. ${S.user.is_admin ? "It takes about a minute to connect one." : 'Ask your administrator to set it up in Settings.'}</p><p class="sub">Until then, you can enter a receipt by hand.</p>${S.user.is_admin ? '<button type="button" class="btn" id="goscan">Set up scanning</button>' : ''}<button type="button" class="ghost" id="gohand">Enter by hand</button>`, {});
+    sheet('Set up scanning first', `<p>To read photos, Ledger needs an AI: an Ollama server on your network, or an online service such as Google Gemini or ChatGPT. ${S.user.is_admin ? "It takes about a minute to connect one." : 'Ask your administrator to set it up in Settings.'}</p><p class="sub">Until then, you can enter a receipt by hand.</p>${S.user.is_admin ? '<button type="button" class="btn" id="goscan">Set up scanning</button>' : ''}<button type="button" class="ghost" id="gohand">Enter by hand</button>`, {});
     if ($('#goscan')) $('#goscan').onclick = scanningSheet;
     $('#gohand').onclick = manualReceipt;
     return;
@@ -839,7 +878,6 @@ function scanSheet(kind = '') {
   const shots = [], pump = kind === 'pump', most = pump ? 1 : MAX_PHOTOS, touch = matchMedia('(pointer:coarse)').matches;
   const f = sheet(pump ? 'Scan a gas pump' : 'Scan a receipt', `<p class="sub">${pump ? 'After fueling, fill the photo with the sale, gallons and price. Tilt to avoid glare.' : 'Lay it flat in good light and get the whole receipt in. For a long one, add photos from top to bottom. Screenshots of online orders work too.'}</p>
     <div class="shots"></div>${touch ? '' : '<p class="sub">You can also drag an image here or paste one.</p>'}
-    ${data.accounts.some(a => !a.archived) ? `<label>Account<select name="account"><option value="">${pump ? 'Use the default' : 'Work it out from the receipt'}</option>${acctOptions()}</select></label>` : ''}
     <div class="pick">${touch ? `<label class="ghost">${icon('camera')} Take photo<input type="file" accept="image/*" capture="environment" hidden></label>` : ''}<label class="ghost">${icon('upload')} Upload image<input type="file" accept="image/*" ${pump ? '' : 'multiple'} hidden></label></div>`, {
     label: 'Scan',
     save: async fd => {
@@ -847,7 +885,7 @@ function scanSheet(kind = '') {
       if (shots.reduce((n, x) => n + x.n, 0) > MAX_PIECES) throw Error('These screenshots are too long to read together. Remove one, or scan one order at a time.');
       // Closes straight away: the photos were prepared as they were added, and they're sent in the background.
       $('#sheet').close();
-      sendReceipt(shots.map(x => x.parts), {account_id: fd.get('account') || null, ...(pump ? {kind, taken} : {})}, bid);
+      sendReceipt(shots.map(x => x.parts), pump ? {kind, taken} : {}, bid);
       return true;
     }});
   const draw = () => {
@@ -934,7 +972,7 @@ async function openReceipt(id) {
   const photos = n => Array.from({length: n}, (_, i) => `<img src="/api/receipts/${id}/image/${i}${bid ? '?b=' + bid : ''}" alt="Receipt photo ${i + 1}" loading="lazy">`).join('');
   if (x.status === 'reading') return sheet('Reading receipt', `<div class="prog" data-progress="${id}">${bar(x.progress)}<span class="sub">${progressText(x.progress)}</span></div><p class="sub">You can close this and carry on. Ledger will tell you when it's ready.</p><details><summary>Show photo</summary><div class="photos">${photos(x.images)}</div></details>`, {del, delLabel: 'Discard', undo: `restore/receipts/${id}`});
   if (x.status === 'failed') {
-    sheet("Couldn't read receipt", `<p class="err">${esc(x.error)}</p>${S.user.is_admin && /Ollama server any more/.test(x.error) ? '<button type="button" class="ghost" id="fixmodel">Install or change models</button>' : ''}<button type="button" class="ghost" id="byhand">Enter it by hand</button><div class="photos">${photos(x.images)}</div>`, {
+    sheet("Couldn't read receipt", `<p class="err">${esc(x.error)}</p>${S.user.is_admin && /Ollama server any more|doesn't offer the model|refused the API key/.test(x.error) ? '<button type="button" class="ghost" id="fixmodel">Install or change models</button>' : ''}<button type="button" class="ghost" id="byhand">Enter it by hand</button><div class="photos">${photos(x.images)}</div>`, {
     label: 'Try again', done: 'Reading again', save: async () => { await api('POST', `receipts/${id}/scan`, {}); }, del, delLabel: 'Discard', undo: `restore/receipts/${id}`});
     if ($('#fixmodel')) $('#fixmodel').onclick = scanningSheet;
     $('#byhand').onclick = () => reviewReceipt({...blankReceipt(), status: 'failed', images: x.images, account_id: x.account_id, ...(x.kind === 'pump' ? {kind: 'pump', date: x.taken, items: [{k: -1, name: 'Fuel', amount_cents: 0, category_id: null}]} : {})}, id, b0, photos, del);
@@ -983,7 +1021,7 @@ function reviewReceipt(x, id, b0, photos, del) {
     ${x.images ? `<details><summary>Show photo</summary><div class="photos">${photos(x.images)}</div></details>` : ''}
     ${fuel ? `<p class="num">${[fuel.quantity && `${fuel.quantity.toFixed(3)} ${fuel.unit || 'units'}`, fuel.price && `$${fuel.price.toFixed(3)} each`, esc(fuel.grade)].filter(Boolean).join(' · ')}</p>${saved ? '' : fuel.checked === true ? '<p class="sub">✓ The numbers on the pump agree with each other.</p>' : `<p class="warn">⚠ ${fuel.checked === false ? "The sale, quantity and price don't agree. Check the amount against the photo." : fuel.total_read ? "The amount couldn't be confirmed from the other numbers, so check it." : "The sale amount couldn't be read, so this was worked out. Check it."}</p>`}` : ''}
     <div class="half"><label>${pump ? 'Station (optional)' : 'Store'}<input name="merchant" maxlength="60" autocomplete="off" value="${esc(x.merchant)}"></label><label><span>Date${!saved && !x.date_sure ? ' <b class="warn">check</b>' : ''}</span><input type="date" name="date" value="${x.date}"></label></div>
-    ${acctField(x.account_id ?? (x.status === 'saved' ? null : x.status === 'review' ? x.account_id : defaultAcct()))}${!saved && x.last4 && !x.account_id ? `<p class="sub">The receipt shows a card ending in ${esc(x.last4)}.</p>` : ''}
+    ${acctField(x.account_id ?? (x.status === 'saved' ? null : x.status === 'review' ? x.account_id : defaultAcct()))}${saved ? '' : x.last4 && !x.account_id ? `<p class="sub">The receipt shows a card ending in ${esc(x.last4)}, which isn't one of your accounts.</p>` : x.last4 && x.account_id ? `<p class="sub">Chosen from the card ending in ${esc(x.last4)}. Change it if that's wrong.</p>` : ''}
     <p id="unsure" aria-live="polite"></p><p id="allgood" class="sub"></p><div id="lines"></div>
     <button type="button" class="link" id="addline" ${pump ? 'hidden' : ''}>Add an item</button>
     <div class="thirds" ${pump && !x.extra_cents ? 'hidden' : ''}>${[['tax', 'Tax', part.tax], ['fees', 'Tips and fees', part.fees], ['discount', 'Discounts', part.discount]].map(([n, label, v]) =>
@@ -1082,14 +1120,17 @@ async function memorySheet() {
 async function scanningSheet() {
   let v;
   try { v = await api('GET', 'scanning'); } catch (e) { return toast(e.message); }
-  const f = sheet('Receipt scanning', `<p class="sub">Uses AI models on your own Ollama server. Receipt photos and your category names are sent there and nowhere else.</p>
-    <label>Ollama address<span class="inline"><input name="url" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="http://192.168.1.50:11434" value="${esc(v.url)}"><button type="button" class="ghost" id="connect">Connect</button></span></label>
+  const f = sheet('Receipt scanning', `<label>AI that reads receipts<select name="provider">${Object.entries(AIS).map(([k, a]) => `<option value="${k}" ${k === v.provider ? 'selected' : ''}>${a.label}</option>`).join('')}</select></label>
+    <p class="sub" id="ainote"></p>
+    <label id="urlf">${'Address'}<input name="url" autocomplete="off" autocapitalize="none" spellcheck="false" value="${esc(v.provider === 'gemini' || v.provider === 'openai' ? '' : v.url)}"></label>
+    <label id="keyf">API key<input name="key" type="password" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="300"><span class="sub hint" id="keyhint"></span></label>
+    <button type="button" class="ghost" id="connect">Connect</button>
     <div id="models" class="stack" hidden><label>Reads the photo<select name="model"></select></label><label>Chooses categories<select name="text_model"></select></label><label>Second opinion on categories<select name="check_model"></select></label><p class="sub" id="mnote"></p></div>
     <div id="installs" class="stack" hidden><h3>Install models</h3><div id="pulls"></div><div class="inline"><input id="other" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="120" placeholder="Another model, like qwen3.5:4b" aria-label="Another model to install"><button type="button" class="ghost" id="pullother">Install</button></div><p class="sub">Your Ollama server downloads these from the internet, several gigabytes each. You can close this while it works.</p></div>`, {
     save: async fd => {
       if ($('#models').hidden) throw Error('Connect first.');
       if (!fd.get('model')) throw Error('Choose a model that can read photos.');
-      await api('PUT', 'scanning', {url: fd.get('url'), model: fd.get('model'), text_model: fd.get('text_model'), check_model: fd.get('check_model')}); S = await api('GET', 'state');
+      await api('PUT', 'scanning', {provider: fd.get('provider'), url: fd.get('url'), key: fd.get('key'), model: fd.get('model'), text_model: fd.get('text_model'), check_model: fd.get('check_model')}); S = await api('GET', 'state');
     },
     del: v.url && (async () => { await api('PUT', 'scanning', {url: ''}); S = await api('GET', 'state'); }), delLabel: 'Turn off scanning', doneDel: 'Turned off'});
   // Installing: recommended models, any chosen one that's missing, and anything in progress.
@@ -1127,28 +1168,55 @@ async function scanningSheet() {
     if (keep === true) v = {...v, model: f.elements.model.value || v.model, text_model: f.elements.text_model.value, check_model: f.elements.check_model.value};
     const b = $('#connect'); b.disabled = true; $('.err', f).textContent = '';
     try {
-      const r = await api('POST', 'scanning/models', {url: f.elements.url.value}), eyes = r.models.filter(m => m.vision !== false);
-      f.elements.url.value = r.url;
+      const prov = f.elements.provider.value, cloud = prov !== 'ollama';
+      const r = await api('POST', 'scanning/models', {provider: prov, url: f.elements.url.value, key: f.elements.key.value}), eyes = r.models.filter(m => m.vision !== false);
+      if (!f.isConnected || f.elements.provider.value !== prov) return;  // closed, or another AI chosen meanwhile
+      if (prov === 'ollama' || prov === 'other') f.elements.url.value = r.url;
       const gone = cur => cur && !r.models.some(m => m.name === cur);
       const opts = (l, cur) => (gone(cur) ? `<option value="${esc(cur)}" selected>${esc(cur)} (not on the server)</option>` : '') + l.map(m => `<option ${m.name === cur ? 'selected' : ''}>${esc(m.name)}</option>`).join('');
       // Start with the recommended models where they're installed.
-      if (!v.url && keep !== true) {
+      if ((!v.url || v.provider !== prov) && keep !== true) {
         const pick = n => r.models.some(m => m.name === n) ? n : '';
-        v = {...v, model: pick('qwen3.5:9b'), text_model: pick('ministral-3:8b'), check_model: pick('ministral-3:8b') && pick('qwen3.5:9b')};
+        v = cloud ? {...v, provider: prov, model: r.suggested || '', text_model: '', check_model: ''}
+          : {...v, provider: prov, model: pick('qwen3.5:9b'), text_model: pick('ministral-3:8b'), check_model: pick('ministral-3:8b') && pick('qwen3.5:9b')};
       }
       f.elements.model.innerHTML = opts(eyes, v.model);
       f.elements.text_model.innerHTML = `<option value="">Same model</option>` + opts(r.models, v.text_model);
       f.elements.check_model.innerHTML = `<option value="">None (faster)</option>` + opts(r.models, v.check_model);
       server = r;
       const missing = [...new Set([v.model, v.text_model, v.check_model].filter(gone))];
-      $('#mnote').textContent = missing.length ? `⚠ No longer on the server: ${missing.join(', ')}. Install ${missing.length > 1 ? 'them' : 'it'} below or choose another.` : eyes.length ? 'Only models that can see photos are listed for reading. With a second opinion, you\'re asked about any item the two models disagree on.' : '⚠ None of the models there can read photos. Install one below.';
-      $('#models').hidden = $('#installs').hidden = false;
+      $('#mnote').textContent = cloud ? (missing.length ? `⚠ Not offered any more: ${missing.join(', ')}. Choose another.` : `${r.suggested ? `${r.suggested} is a good, inexpensive start. ` : ''}Choose a model that can read photos. With a second opinion, you're asked about any item the two models disagree on.`)
+        : missing.length ? `⚠ No longer on the server: ${missing.join(', ')}. Install ${missing.length > 1 ? 'them' : 'it'} below or choose another.` : eyes.length ? 'Only models that can see photos are listed for reading. With a second opinion, you\'re asked about any item the two models disagree on.' : '⚠ None of the models there can read photos. Install one below.';
+      $('#models').hidden = false; $('#installs').hidden = cloud;
       drawPulls(); watch();
     } catch (e) { $('.err', f).textContent = e.message; } finally { b.disabled = false; }
   };
   $('#connect').onclick = () => connect();
+  // What each service needs, and where photos go
+  const show = () => {
+    const prov = f.elements.provider.value, a = AIS[prov], same = prov === v.provider && v.url;
+    $('#urlf').hidden = !a.url; $('#keyf').hidden = !a.key;
+    $('#urlf').firstChild.textContent = prov === 'ollama' ? 'Ollama address' : 'Service address (OpenAI-compatible)';
+    f.elements.url.placeholder = prov === 'ollama' ? 'http://192.168.1.50:11434' : 'https://api.example.com/v1';
+    f.elements.key.placeholder = same && v.has_key ? 'Saved. Leave empty to keep it' : prov === 'other' ? 'If the service needs one' : '';
+    $('#keyhint').innerHTML = a.keyAt ? `Get one at <a href="${a.keyAt}" target="_blank" rel="noopener noreferrer">${a.keyAt.replace('https://', '')}</a>.${a.free ? ' ' + a.free : ''}` : '';
+    $('#ainote').innerHTML = a.note;
+    if (!same) { $('#models').hidden = $('#installs').hidden = true; }
+  };
+  f.elements.provider.onchange = show;
+  show();
   if (v.url) connect();
 }
+// The AIs that can read receipts. Online ones all take OpenAI's way of asking.
+const AIS = {
+  ollama: {label: 'Ollama, on your own network', url: true, note: 'Receipt photos and your category names go to your Ollama server and nowhere else.'},
+  gemini: {label: 'Google Gemini', key: true, keyAt: 'https://aistudio.google.com/apikey', free: 'Free to start, with a daily limit.',
+    note: '⚠ Receipt photos, the items on them and your category names are sent to Google to be read, for everyone on this Ledger, including accounts with encryption on. On the free tier, Google may use what\'s sent to improve its products and people may review it; with billing turned on, it doesn\'t.'},
+  openai: {label: 'OpenAI (ChatGPT)', key: true, keyAt: 'https://platform.openai.com/api-keys', free: 'Paid by use: a receipt costs a fraction of a cent with a mini model.',
+    note: '⚠ Receipt photos, the items on them and your category names are sent to OpenAI to be read, for everyone on this Ledger, including accounts with encryption on. OpenAI doesn\'t train on what\'s sent through its API by default.'},
+  other: {label: 'Another service (OpenAI-compatible)', url: true, key: true,
+    note: '⚠ Receipt photos, the items on them and your category names are sent to this service, for everyone on this Ledger. Works with OpenRouter, Groq, LM Studio and others that accept OpenAI\'s requests.'},
+};
 
 /* ---------- recently deleted ---------- */
 async function loadTrash() {
@@ -1203,7 +1271,7 @@ function budget() {
       ${fromIncome ? `<p class="sub">Each month, you can spend what's come in that month: ${money(income)} so far in ${mName(month, true)}. It grows as you record income, so it starts small until payday.</p>` : ''}
       <form data-form="budget" ${fromIncome ? 'hidden' : ''}><div class="inline"><input name="budget" inputmode="decimal" placeholder="$0" autocomplete="off" aria-label="Monthly spending budget" value="${plain(b)}"><button type="submit" class="btn">Save</button></div>${whenField()}${data.settings.budget_next !== b ? `<p class="sub">Changes to ${money(data.settings.budget_next)} next month.</p>` : ''}<p class="err" role="alert"></p></form>
       ${b ? meter(a, b).replace(' near', '') : ''}<p class="sub">${status}</p></section>
-    <section class="card list"><div class="chead"><h2>Categories</h2><button class="link" data-act="newcat">Add category</button></div>
+    <section class="card list"><div class="chead"><h2>Categories</h2><span class="links">${live.filter(c => !c.parent).length > 1 || live.some(k => k.parent && live.filter(x => x.parent === k.parent).length > 1) ? '<button class="link" data-act="reorder">Reorder</button>' : ''}<button class="link" data-act="newcat">Add category</button></span></div>
       ${live.filter(c => !c.parent).map(c => catRow(c) + live.filter(k => k.parent === c.id).map(k => catRow(k, true)).join('')).join('') || '<p class="empty">No categories yet.</p>'}</section>
     ${(() => {  // temporary categories that have ended, newest first, to extend if a trip runs long
       const ended = data.categories.filter(c => c.ended && c.archived && !c.parent).sort((x, y) => y.until.localeCompare(x.until)).slice(0, 5);
@@ -1244,7 +1312,7 @@ const setSharing = () => `<div class="settings even"><div class="stack">
       <button class="ghost" data-act="newshared">Create a shared budget</button><button class="ghost" data-act="join">Join with a link</button></section>
   </div></div>`;
 const setReceipts = () => `<div class="settings even"><div class="stack">
-    <section class="card pad"><div><h2>Scanning</h2><p class="sub">${S.scanning ? 'On. Use Add transaction, then Scan receipt or Gas pump.' : `Photograph receipts and gas pumps, and have Ledger fill them in. Needs an Ollama server with AI models.${S.user.is_admin ? '' : ' Ask your administrator to set it up.'}`}</p></div>${S.user.is_admin ? `<button class="${S.scanning ? 'ghost' : 'btn'}" data-act="scanning">${S.scanning ? 'Change scanning setup' : 'Set up scanning'}</button>` : ''}</section>
+    <section class="card pad"><div><h2>Scanning</h2><p class="sub">${S.scanning ? 'On. Use Add transaction, then Scan receipt or Gas pump.' : `Photograph receipts and gas pumps, and have Ledger fill them in. Needs an AI: an Ollama server on your network, or an online service such as Google Gemini.${S.user.is_admin ? '' : ' Ask your administrator to set it up.'}`}</p></div>${S.user.is_admin ? `<button class="${S.scanning ? 'ghost' : 'btn'}" data-act="scanning">${S.scanning ? 'Change scanning setup' : 'Set up scanning'}</button>` : ''}</section>
   </div><div class="stack">
     <section class="card pad"><div><h2>Remembered items</h2><p class="sub">What Ledger has learned from receipts you've saved, used to sort the next ones.</p></div><button class="ghost" data-act="memory">View remembered items</button></section>
   </div></div>`;
@@ -1375,6 +1443,48 @@ async function openTx(id) {
 }
 const monYear = m => { const [y, mo] = m.split('-'); return new Date(y, mo - 1, 1).toLocaleDateString('en-US', {month: 'short', year: 'numeric'}); };
 const addMonths = (m, n) => { const [y, mo] = m.split('-').map(Number), i = y * 12 + mo - 1 + n; return `${Math.floor(i / 12)}-${String(i % 12 + 1).padStart(2, '0')}`; };
+// Drag a category by its handle, or use the arrow keys on it. Sub-categories move with their category, and within it.
+function reorderSheet() {
+  const live = data.categories.filter(c => !c.archived), row = (c, kid) => `<div class="ritem" data-id="${c.id}"><div class="rrow ${kid ? 'kid' : ''}">
+      <button type="button" class="handle" aria-label="Move ${esc(c.name)}. Use the up and down arrow keys.">${icon('grip')}</button>${kid ? '' : `<span class="ico">${esc(c.icon || '•')}</span>`}<span class="name">${esc(c.name)}</span></div>
+      ${kid ? '' : `<div class="rlist">${live.filter(k => k.parent === c.id).map(k => row(k, true)).join('')}</div>`}</div>`;
+  const f = sheet('Reorder categories', `<p class="sub rhelp">Drag ${icon('grip')} to move a category. Its sub-categories move with it. This order is used everywhere${bid ? ', for everyone in this budget' : ''}.</p>
+    <div class="rlist rtop">${live.filter(c => !c.parent).map(c => row(c)).join('')}</div>`, {
+    save: async () => { await api('PUT', 'categories/order', {ids: [...f.querySelectorAll('.ritem')].map(x => x.dataset.id)}); }, done: 'Order saved'});
+  const move = (item, by) => {
+    const sib = by < 0 ? item.previousElementSibling : item.nextElementSibling;
+    if (sib) by < 0 ? sib.before(item) : sib.after(item);
+  };
+  f.addEventListener('keydown', e => {
+    const h = e.target.closest('.handle');
+    if (!h || !['ArrowUp', 'ArrowDown'].includes(e.key)) return;
+    e.preventDefault(); move(h.closest('.ritem'), e.key === 'ArrowUp' ? -1 : 1); h.focus();
+  });
+  f.addEventListener('pointerdown', e => {
+    const h = e.target.closest('.handle');
+    if (!h) return;
+    e.preventDefault();
+    const item = h.closest('.ritem'), box = $('#sheet');
+    item.classList.add('dragging');  // no pointer capture: moving the row in the page would lose it
+    let y = e.clientY, on = true;
+    const place = () => {  // past the middle of a neighbour: swap with it
+      const prev = item.previousElementSibling, next = item.nextElementSibling, mid = el => { const r = el.querySelector('.rrow').getBoundingClientRect(); return r.top + r.height / 2; };
+      if (prev && y < mid(prev)) prev.before(item);
+      else if (next && y > mid(next)) next.after(item);
+    };
+    const edge = () => {  // follow the finger; held near the top or bottom of the sheet: scroll it, faster closer to the edge
+      if (!on) return;
+      const r = box.getBoundingClientRect(), up = r.top + 70 - y, down = y - (r.bottom - 70);
+      if (up > 0 || down > 0) { box.scrollTop += up > 0 ? -Math.min(up, 70) / 4 : Math.min(down, 70) / 4; }
+      place();  // every frame, so it catches up after a quick flick
+      requestAnimationFrame(edge);
+    };
+    const id = e.pointerId, go = ev => { if (ev.pointerId === id) { y = ev.clientY; place(); } };
+    const stop = ev => { if (ev.pointerId !== id) return; on = false; item.classList.remove('dragging'); removeEventListener('pointermove', go); removeEventListener('pointerup', stop); removeEventListener('pointercancel', stop); };
+    addEventListener('pointermove', go); addEventListener('pointerup', stop); addEventListener('pointercancel', stop);
+    requestAnimationFrame(edge);
+  });
+}
 function catSheet(c, parent = c?.parent ?? null) {
   const p = parent && data.categories.find(x => x.id === parent);
   const hasKids = c && data.categories.some(k => k.parent === c.id && !k.archived);
@@ -1523,6 +1633,7 @@ $('#app').addEventListener('click', async e => {
   if (D.tab || D.set) { if (D.set) setTab = D.set; if (D.tab) tab = D.tab; history.replaceState(null, '', '#' + tab); render(); scrollTo(0, 0); opened(); }
   else if (D.shift) { const [y, m] = month.split('-'); month = iso(new Date(y, m - 1 + +D.shift, 1)).slice(0, 7); load(); }
   else if (D.tx) openTx(D.tx);
+  else if (D.ovcat) catPurchases(D.ovcat);
   else if (D.resend) { const x = sending.filter(y => y.b === bid)[D.resend]; if (x) sendReceipt(x.parts, x.extra, x.b, x); }
   else if (D.unsend) { const x = sending.filter(y => y.b === bid)[D.unsend]; sending = sending.filter(y => y !== x); render(); }
   else if (D.receipt) openReceipt(D.receipt);
@@ -1542,7 +1653,7 @@ $('#app').addEventListener('click', async e => {
   else if (D.invite) { try { await api('DELETE', 'invites/' + D.invite); loadPeople(); } catch (x) { toast(x.message); } }
   else if (D.act) ({add: () => data && txSheet(), scan: () => scanSheet(), memory: memorySheet, scanning: scanningSheet, newaccount: () => accountSheet(), on2fa: () => setup2fa(false), off2fa: off2faSheet, backupcodes: backupCodesSheet, require2fa: require2faSheet, pushon: pushOn, pushtest: pushTest, pushoff: async () => { await pushOff(); toast('Notifications are off'); render(); }, newrule: () => txSheet(null, null, 'monthly'), trash: () => trash && trashSheet(),
     filters: () => { filtersOpen = !filtersOpen; $('.filters').hidden = !filtersOpen; b.setAttribute('aria-expanded', filtersOpen); },
-    clearfilters: () => { F = {...NOFILTER}; render(); }, newcat: () => catSheet(), retry: load, signout: signOut, password: passwordSheet, backup: backupNow, name: nameSheet, recovery: recoverySheet, invite, newshared: newShared, join: joinShared, https: httpsSheet, encryption: encryptionSheet, addpasskey: addPasskeySheet, update: updateSheet, checkupdates: () => askUpdates('check'), channel: channelSheet,
+    clearfilters: () => { F = {...NOFILTER}; render(); }, newcat: () => catSheet(), reorder: reorderSheet, retry: load, signout: signOut, password: passwordSheet, backup: backupNow, name: nameSheet, recovery: recoverySheet, invite, newshared: newShared, join: joinShared, https: httpsSheet, encryption: encryptionSheet, addpasskey: addPasskeySheet, update: updateSheet, checkupdates: () => askUpdates('check'), channel: channelSheet,
     theme: () => { setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'); render(); }})[D.act]?.();
 });
 $('#app').addEventListener('change', e => {

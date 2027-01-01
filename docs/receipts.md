@@ -4,7 +4,7 @@ Scanning is optional. Without it, receipts can still be entered by hand, item by
 
 ## Setting it up
 
-Ledger reads photos with AI models on an [Ollama](https://ollama.com) server you run, so your receipts stay on your own network.
+Ledger can read photos with AI models on an [Ollama](https://ollama.com) server you run, so your receipts stay on your own network, or with an [online AI](#using-an-online-ai) such as Google Gemini.
 
 1. Install Ollama on a computer with a graphics card. It can be the same machine as Ledger, but a graphics card makes reading much faster.
 2. Let Ollama accept connections from Ledger's server: set `OLLAMA_HOST=0.0.0.0` in Ollama's settings and restart it.
@@ -24,6 +24,18 @@ Ledger only asks Ollama to download a model when the administrator presses Insta
 
 With a second opinion, a category is only filled in when both models agree; otherwise Ledger asks you. Only models that can see images are offered for reading photos.
 
+## Using an online AI
+
+If you can't run Ollama, the administrator can choose an online service in Settings > Receipts > *Set up scanning*:
+
+- **Google Gemini**: get a key at [aistudio.google.com/apikey](https://aistudio.google.com/apikey). It's free to start, with a daily limit.
+- **OpenAI (ChatGPT)**: get a key at [platform.openai.com/api-keys](https://platform.openai.com/api-keys). Paid by use.
+- **Another service** that accepts OpenAI's requests, such as OpenRouter, Groq or LM Studio: enter its address, and a key if it needs one.
+
+Paste the key, press Connect, and choose a model that can see images.
+
+**Receipt photos, their items and your category names then leave your network**, for everyone on your Ledger, including accounts with encryption on. On Gemini's free tier, Google may use what's sent to improve its products, and people may review it. The key is kept in Ledger's database and is never sent back to a browser.
+
 ## What it can read
 
 - **Paper receipts.** For a long one, add several photos from top to bottom (up to 4).
@@ -38,4 +50,4 @@ Ledger remembers the category you give each item, so familiar items are filled i
 
 ## Privacy
 
-Photos go from your browser to Ledger to your Ollama server, and nowhere else. They're stored encrypted like the rest of your budget (if your account has encryption on) and erased 60 days after scanning; the items stay.
+Photos go from your browser to Ledger to the AI you chose: your Ollama server, or an online service. They go nowhere else. They're stored encrypted like the rest of your budget (if your account has encryption on) and erased 60 days after scanning; the items stay.

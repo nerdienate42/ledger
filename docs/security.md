@@ -5,7 +5,7 @@
 Ledger doesn't track you or report back to anyone. It only connects to:
 
 - **GitHub**, once a day, to check for a new release (and to download one when you update);
-- **your Ollama server**, if you set up receipt scanning;
+- **the AI you choose**, if you set up receipt scanning: your own Ollama server, or an online service such as Google Gemini or OpenAI, which then receives receipt photos, their items and your category names, for encrypted accounts too;
 - **your devices' notification services** (Apple, Google, Mozilla or Microsoft), if you turn notifications on. Messages are encrypted for your device, so those services can't read them, though they can see that a message was sent and from which internet address.
 
 ## Encryption
